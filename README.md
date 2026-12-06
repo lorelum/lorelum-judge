@@ -24,7 +24,11 @@ The dependency graph and import rules are documented in
 
 ## Development
 
+The [local chat](apps/local-judge-chat/README.md) evaluates code or public
+GitHub PRs and generates suggestions from the current evaluation.
+
 ```sh
+bun run prepare:lumen
 bun install --frozen-lockfile
 bun run validate
 ```

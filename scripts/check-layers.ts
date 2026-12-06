@@ -48,6 +48,15 @@ const corePolicies: Readonly<Record<string, PackageDependencyPolicy>> = {
     runtime: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
     test: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
   },
+  "@lorelum/judge-local-chat": {
+    runtime: [
+      "@lorelum/judge",
+      "@lorelum/judge-protocol",
+      "@lorelum/judge-runtime",
+      "@lorelum/provider-openai-compatible",
+    ],
+    test: [],
+  },
 };
 
 function policyFor(packageName: string): PackageDependencyPolicy | undefined {
