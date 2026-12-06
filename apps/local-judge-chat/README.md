@@ -4,11 +4,14 @@
 
 ```sh
 bun install --frozen-lockfile
-bun run --cwd apps/local-judge-chat build
-bun run --cwd apps/local-judge-chat start
+cd apps/local-judge-chat
+bun run prepare:lumen
+bun install --frozen-lockfile
+bun run build
+bun run start
 ```
 
-从仓库根目录执行以上命令。`bun run validate` 同时检查核心包和本地对话页。
+从仓库根目录开始。根目录安装公开核心依赖。应用复用 LumenUI 的主题、消息、输入框和按钮，准备步骤需要读取固定版本的 `lorelum/lumen-ui`。在应用目录运行 `bun run validate`，可检查应用、运行宿主测试并构建页面。
 
 宿主仅监听 `127.0.0.1`，启动时打印地址。可用 `LORELUM_WORKSPACE_PORT` 固定端口。
 

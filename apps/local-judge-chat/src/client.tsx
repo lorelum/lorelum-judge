@@ -1,6 +1,13 @@
+import { Button } from "@lorelum/lumen-ui/components/button";
+import { Card } from "@lorelum/lumen-ui/components/card";
+import { Input } from "@lorelum/lumen-ui/components/input";
+import { Message } from "@lorelum/lumen-ui/pro/message";
+import { PromptInput } from "@lorelum/lumen-ui/pro/prompt-input";
+import { LumenProvider } from "@lorelum/lumen-ui/themes";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { ChatSnapshot } from "./session.js";
+import "./style.css";
 
 const localHeader = { "X-Local-Workspace": "1" };
 const activity = { chat: "等待模型回复", evaluation: "正在评价", suggestions: "正在生成修改建议" };
@@ -128,223 +135,221 @@ function App() {
 
   const canStart = !!token && !!state?.model && !busy && !running;
   return (
-    <div className="shell">
-      <header className="hero">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            L
+    <LumenProvider>
+      <div className="shell">
+        <header className="hero">
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              L
+            </span>
+            <div>
+              <h1>Lorelum Judge</h1>
+              <span className="brand-subtitle">本地代码评价</span>
+            </div>
+          </div>
+          <span className="state" data-active={!!running}>
+            <span className="state-dot" aria-hidden="true" />
+            {token ? (running ? "任务运行中" : "就绪") : "未连接"}
           </span>
-          <div>
-            <h1>Lorelum Judge</h1>
-            <span className="brand-subtitle">本地代码评价</span>
-          </div>
-        </div>
-        <span className="state" data-active={!!running}>
-          <span className="state-dot" aria-hidden="true" />
-          {token ? (running ? "任务运行中" : "就绪") : "未连接"}
-        </span>
-        <aside>
-          <button
-            type="button"
-            disabled={!token}
-            onClick={() => {
-              setEndpoint(state?.model?.endpoint ?? "");
-              setName(state?.model?.name ?? "");
-              setModelError("");
-              modelDialog.current?.showModal();
-            }}
-          >
-            模型设置
-          </button>
-        </aside>
-      </header>
-      <main className="chat-layout">
-        <section className="section conversation" aria-label="对话">
-          {!state?.model && (
-            <p className="notice model-notice">请先在模型设置中填写接收方和模型名称。</p>
-          )}
-          {error && (
-            <p className="notice error" role="alert">
-              {error}
-            </p>
-          )}
-          <div className="messages" ref={messages} aria-live="polite">
-            {!state?.turns.length && (
-              <div className="empty-chat">
-                <h3>有什么可以帮你？</h3>
-              </div>
-            )}
-            {state?.turns.map((turn) => (
-              <article key={turn.id} className={`chat-message ${turn.role}`}>
-                <header className="message-label">
-                  {turn.role === "user" ? "你" : turn.label}
-                </header>
-                <p className="message-content">{turn.text}</p>
-                {turn.report && (
-                  <details className="result-panel">
-                    <summary>查看完整报告</summary>
-                    <p className="result-text">{turn.report}</p>
-                    <button
-                      type="button"
-                      onClick={async (event) => {
-                        const button = event.currentTarget;
-                        try {
-                          await navigator.clipboard.writeText(turn.report ?? "");
-                          button.textContent = "已复制";
-                        } catch {
-                          button.textContent = "复制失败";
-                        }
-                      }}
-                    >
-                      复制报告
-                    </button>
-                  </details>
-                )}
-              </article>
-            ))}
-          </div>
-          {preview && (
-            <section className="chat-disclosure" aria-label="审核本次模型请求">
-              <h2>审核本次模型请求</h2>
-              <p className="muted">
-                接收方：{preview.recipient} · 模型：{preview.config.model}
-              </p>
-              <pre className="data">{JSON.stringify(preview.messages, null, 2)}</pre>
-              <div className="row">
-                <button
-                  type="button"
-                  disabled={busy || !token}
-                  onClick={() => void send("approve", { id: preview.id })}
-                >
-                  同意本次发送
-                </button>
-                <button type="button" onClick={stop}>
-                  拒绝并停止
-                </button>
-              </div>
-            </section>
-          )}
-          <div className="composer">
-            {running && !preview && (
-              <p className="muted" role="status">
-                {activity[running.kind]}
-              </p>
-            )}
-            <form
-              className="prompt-surface"
-              onSubmit={(event) => {
-                event.preventDefault();
-                if (!canStart || !draft.trim()) return;
-                void send("submit", { text: draft, snippet }).then((result) => {
-                  if (result?.id) setSubmitted({ id: result.id, text: draft });
-                });
+          <aside>
+            <Button
+              size="sm"
+              variant="flat"
+              type="button"
+              disabled={!token}
+              onClick={() => {
+                setEndpoint(state?.model?.endpoint ?? "");
+                setName(state?.model?.name ?? "");
+                setModelError("");
+                modelDialog.current?.showModal();
               }}
             >
-              <label className="prompt-label" htmlFor="conversation-message">
-                消息
-              </label>
-              <textarea
-                id="conversation-message"
-                rows={3}
-                value={draft}
-                onChange={(event) => setDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (
-                    event.key !== "Enter" ||
-                    event.shiftKey ||
-                    event.nativeEvent.isComposing ||
-                    event.nativeEvent.keyCode === 229
-                  )
-                    return;
-                  event.preventDefault();
-                  if (!event.repeat) event.currentTarget.form?.requestSubmit();
-                }}
-                placeholder="发送代码、公开 GitHub PR 链接，或进行普通对话"
-              />
-              <details>
-                <summary>代码输入选项</summary>
-                <label className="check">
-                  <input
-                    type="checkbox"
-                    checked={snippet}
-                    onChange={(event) => setSnippet(event.target.checked)}
-                  />
-                  整条消息是代码材料
-                </label>
-              </details>
-              <div className="composer-actions">
-                <div className="composer-recipient">
-                  <strong>接收方：</strong>
-                  {state?.model?.recipient ?? "尚未配置"}
+              模型设置
+            </Button>
+          </aside>
+        </header>
+        <main className="chat-layout">
+          <Card className="section conversation">
+            {!state?.model && (
+              <p className="notice model-notice">请先在模型设置中填写接收方和模型名称。</p>
+            )}
+            {error && (
+              <p className="notice error" role="alert">
+                {error}
+              </p>
+            )}
+            <div className="messages" ref={messages} aria-live="polite">
+              {!state?.turns.length && (
+                <div className="empty-chat">
+                  <h3>有什么可以帮你？</h3>
                 </div>
-                {canStart && state?.canSuggest && (
-                  <button type="button" onClick={() => void send("suggest", {})}>
-                    生成修改建议
-                  </button>
-                )}
-                <button type="submit" disabled={!canStart || !draft.trim()}>
-                  发送
-                </button>
-                {running && (
-                  <button
-                    type="button"
-                    className="danger"
-                    aria-keyshortcuts="Escape"
-                    onClick={stop}
+              )}
+              {state?.turns.map((turn) => (
+                <Message key={turn.id} from={turn.role} className={`chat-message ${turn.role}`}>
+                  <Message.Header className="message-label">
+                    {turn.role === "user" ? "你" : turn.label}
+                  </Message.Header>
+                  <Message.Content
+                    variant={turn.role === "user" ? "bubble" : "plain"}
+                    className="message-content"
                   >
-                    取消生成
-                  </button>
-                )}
-              </div>
-            </form>
+                    {turn.text}
+                  </Message.Content>
+                  {turn.report && (
+                    <details className="result-panel">
+                      <summary>查看完整报告</summary>
+                      <p className="result-text">{turn.report}</p>
+                      <Message.Actions>
+                        <Message.Copy value={turn.report} />
+                      </Message.Actions>
+                    </details>
+                  )}
+                </Message>
+              ))}
+            </div>
+            {preview && (
+              <section className="chat-disclosure" aria-label="审核本次模型请求">
+                <h2>审核本次模型请求</h2>
+                <p className="muted">
+                  接收方：{preview.recipient} · 模型：{preview.config.model}
+                </p>
+                <pre className="data">{JSON.stringify(preview.messages, null, 2)}</pre>
+                <div className="row">
+                  <Button
+                    type="button"
+                    disabled={busy || !token}
+                    onClick={() => void send("approve", { id: preview.id })}
+                  >
+                    同意本次发送
+                  </Button>
+                  <Button type="button" variant="flat" onClick={stop}>
+                    拒绝并停止
+                  </Button>
+                </div>
+              </section>
+            )}
+            <div className="composer">
+              {running && !preview && (
+                <p className="muted" role="status">
+                  {activity[running.kind]}
+                </p>
+              )}
+              <PromptInput
+                variant="flat"
+                className="prompt-surface"
+                submitDisabled={!canStart || !draft.trim()}
+                onSubmit={() => {
+                  if (!canStart || !draft.trim()) return;
+                  void send("submit", { text: draft, snippet }).then((result) => {
+                    if (result?.id) setSubmitted({ id: result.id, text: draft });
+                  });
+                }}
+              >
+                <label className="prompt-label" htmlFor="conversation-message">
+                  消息
+                </label>
+                <PromptInput.Textarea
+                  id="conversation-message"
+                  aria-label="消息"
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  placeholder="发送代码、公开 GitHub PR 链接，或进行普通对话"
+                />
+                <details>
+                  <summary>代码输入选项</summary>
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={snippet}
+                      onChange={(event) => setSnippet(event.target.checked)}
+                    />
+                    整条消息是代码材料
+                  </label>
+                </details>
+                <div className="composer-actions">
+                  <div className="composer-recipient">
+                    <strong>接收方：</strong>
+                    {state?.model?.recipient ?? "尚未配置"}
+                  </div>
+                  {canStart && state?.canSuggest && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="flat"
+                      onClick={() => void send("suggest", {})}
+                    >
+                      生成修改建议
+                    </Button>
+                  )}
+                  <PromptInput.Submit aria-label="发送" size="sm">
+                    发送
+                  </PromptInput.Submit>
+                  {running && (
+                    <Button
+                      type="button"
+                      variant="flat"
+                      color="danger"
+                      aria-keyshortcuts="Escape"
+                      onClick={stop}
+                    >
+                      取消生成
+                    </Button>
+                  )}
+                </div>
+              </PromptInput>
+            </div>
+          </Card>
+        </main>
+        <dialog className="settings-dialog" ref={modelDialog} aria-labelledby="model-title">
+          <div className="settings-heading">
+            <h2 id="model-title">模型设置</h2>
+            <Button
+              type="button"
+              size="sm"
+              variant="flat"
+              onClick={() => modelDialog.current?.close()}
+            >
+              关闭
+            </Button>
           </div>
-        </section>
-      </main>
-      <dialog className="settings-dialog" ref={modelDialog} aria-labelledby="model-title">
-        <div className="settings-heading">
-          <h2 id="model-title">模型设置</h2>
-          <button type="button" onClick={() => modelDialog.current?.close()}>
-            关闭
-          </button>
-        </div>
-        <form
-          className="section"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void send("configure", { endpoint, model: name }).then((result) => {
-              if (result?.ok) modelDialog.current?.close();
-            });
-          }}
-        >
-          <label className="field">
-            OpenAI-compatible 地址
-            <input
-              type="url"
-              value={endpoint}
-              onChange={(event) => setEndpoint(event.target.value)}
-              required
-            />
-          </label>
-          <label className="field">
-            模型名称
-            <input value={name} onChange={(event) => setName(event.target.value)} required />
-          </label>
-          <p className="muted">
-            如需 API 密钥，在启动环境设置 `LORELUM_MODEL_API_KEY`。启动凭据只发往对应地址。
-          </p>
-          {modelError && (
-            <p className="notice error" role="alert">
-              {modelError}
+          <form
+            className="section"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void send("configure", { endpoint, model: name }).then((result) => {
+                if (result?.ok) modelDialog.current?.close();
+              });
+            }}
+          >
+            <label className="field">
+              OpenAI-compatible 地址
+              <Input
+                value={endpoint}
+                onChange={(event) => setEndpoint(event.target.value)}
+                required
+              />
+            </label>
+            <label className="field">
+              模型名称
+              <Input value={name} onChange={(event) => setName(event.target.value)} required />
+            </label>
+            <p className="muted">
+              如需 API 密钥，在启动环境设置 `LORELUM_MODEL_API_KEY`。启动凭据只发往对应地址。
             </p>
-          )}
-          <div className="row">
-            <button type="submit" disabled={busy || !!running || !token}>
-              保存配置
-            </button>
-          </div>
-        </form>
-      </dialog>
-    </div>
+            {modelError && (
+              <p className="notice error" role="alert">
+                {modelError}
+              </p>
+            )}
+            <div className="row">
+              <Button type="submit" disabled={busy || !!running || !token}>
+                保存配置
+              </Button>
+            </div>
+          </form>
+        </dialog>
+      </div>
+    </LumenProvider>
   );
 }
 

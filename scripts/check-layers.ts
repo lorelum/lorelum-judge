@@ -245,13 +245,13 @@ function checkImports(
         continue;
       }
 
-      const declaredInEitherScope =
-        source.dependencies[target.name] === "workspace:*" ||
-        source.devDependencies[target.name] === "workspace:*";
+      const link =
+        source.name === "@lorelum/judge-local-chat"
+          ? `file:${relative(source.directory, target.directory).replaceAll("\\", "/")}`
+          : "workspace:*";
+      const declaredInRuntime = source.dependencies[target.name] === link;
       const declaredInAllowedScope =
-        scope === "runtime"
-          ? source.dependencies[target.name] === "workspace:*"
-          : declaredInEitherScope;
+        declaredInRuntime || (scope === "test" && source.devDependencies[target.name] === link);
 
       if (!declaredInAllowedScope) {
         recordFailure(
@@ -259,8 +259,8 @@ function checkImports(
           source,
           target,
           scope === "runtime"
-            ? "runtime import is not declared in dependencies with workspace:*"
-            : "test import is not declared in devDependencies or dependencies with workspace:*",
+            ? `runtime import is not declared in dependencies with ${link}`
+            : `test import is not declared in devDependencies or dependencies with ${link}`,
         );
       }
     }

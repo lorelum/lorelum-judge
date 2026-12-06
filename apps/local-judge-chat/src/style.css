@@ -1,3 +1,7 @@
+@import "tailwindcss";
+@import "@lorelum/lumen-ui/theme.css";
+@source "../node_modules/@lorelum/lumen-ui/dist";
+
 :root {
   --workspace-ink: #202c28;
   --workspace-muted: #53635b;
@@ -11,39 +15,6 @@ body {
   color: var(--workspace-ink);
   background: #f3f3eb;
   font-family: Inter, "Microsoft YaHei", system-ui, sans-serif;
-}
-* {
-  box-sizing: border-box;
-}
-button,
-input,
-textarea {
-  font: inherit;
-  color: inherit;
-}
-button {
-  padding: 6px 12px;
-  border: 1px solid var(--workspace-line);
-  border-radius: 8px;
-  background: var(--workspace-tint);
-  font-size: 13px;
-}
-button:enabled,
-summary {
-  cursor: pointer;
-}
-button:disabled {
-  opacity: 0.65;
-}
-button.danger {
-  color: #991b1b;
-}
-button:focus-visible,
-summary:focus-visible,
-input:focus-visible,
-textarea:focus-visible {
-  outline: 2px solid var(--workspace-accent);
-  outline-offset: 2px;
 }
 .shell {
   display: flex;
@@ -111,8 +82,6 @@ textarea:focus-visible {
   padding: 20px;
 }
 .section.conversation {
-  display: flex;
-  flex-direction: column;
   min-width: 0;
   overflow-y: auto;
   gap: 10px;
@@ -223,28 +192,22 @@ textarea:focus-visible {
 .chat-message {
   width: 100%;
 }
+.chat-message[data-from="system"] {
+  opacity: 0.82;
+}
 .message-label {
   color: #75847a;
   font-size: 11px;
   font-weight: 700;
 }
 .message-content {
-  margin: 4px 0 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   line-height: 1.75;
   color: var(--workspace-ink);
 }
 .chat-message.user .message-content {
-  width: fit-content;
-  max-width: 100%;
-  margin-inline-start: auto;
-  padding: 8px 12px;
-  border-radius: 12px;
   background: #eaf1e7;
-}
-.chat-message.user .message-label {
-  text-align: end;
 }
 .prompt-surface {
   padding: 10px 12px 12px;
@@ -263,12 +226,6 @@ textarea:focus-visible {
   padding: 2px 4px;
 }
 .composer textarea {
-  display: block;
-  width: 100%;
-  padding: 6px 4px;
-  border: 0;
-  background: transparent;
-  resize: vertical;
   min-height: 82px;
 }
 .composer details {
@@ -298,11 +255,8 @@ textarea:focus-visible {
   font-size: 13px;
   font-weight: 600;
 }
-.field input {
-  min-width: 0;
-  padding: 8px;
-  border: 1px solid var(--workspace-line);
-  border-radius: 8px;
+.field textarea {
+  min-height: 80px;
 }
 .row {
   display: flex;
