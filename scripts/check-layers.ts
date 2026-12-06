@@ -48,15 +48,6 @@ const corePolicies: Readonly<Record<string, PackageDependencyPolicy>> = {
     runtime: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
     test: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
   },
-  "@lorelum/judge-local-chat": {
-    runtime: [
-      "@lorelum/judge",
-      "@lorelum/judge-protocol",
-      "@lorelum/judge-runtime",
-      "@lorelum/provider-openai-compatible",
-    ],
-    test: [],
-  },
 };
 
 function policyFor(packageName: string): PackageDependencyPolicy | undefined {
@@ -112,30 +103,25 @@ function moduleSpecifiers(path: string): string[] {
 }
 
 function readWorkspacePackages(repositoryRoot: string): WorkspacePackage[] {
-  const workspaceRoots = [join(repositoryRoot, "packages"), join(repositoryRoot, "apps")];
-
-  return workspaceRoots.flatMap((workspaceRoot) =>
-    (statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory()
-      ? readdirSync(workspaceRoot)
-      : []
-    )
-      .map((entry) => join(workspaceRoot, entry))
-      .filter((path) => statSync(path).isDirectory())
-      .filter((path) => statSync(join(path, "package.json"), { throwIfNoEntry: false })?.isFile())
-      .map((directory) => {
-        const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as {
-          name: string;
-          dependencies?: Record<string, string>;
-          devDependencies?: Record<string, string>;
-        };
-        return {
-          directory,
-          name: manifest.name,
-          dependencies: manifest.dependencies ?? {},
-          devDependencies: manifest.devDependencies ?? {},
-        };
-      }),
-  );
+  const workspaceRoot = join(repositoryRoot, "packages");
+  if (!statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory()) return [];
+  return readdirSync(workspaceRoot)
+    .map((entry) => join(workspaceRoot, entry))
+    .filter((path) => statSync(path).isDirectory())
+    .filter((path) => statSync(join(path, "package.json"), { throwIfNoEntry: false })?.isFile())
+    .map((directory) => {
+      const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as {
+        name: string;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      return {
+        directory,
+        name: manifest.name,
+        dependencies: manifest.dependencies ?? {},
+        devDependencies: manifest.devDependencies ?? {},
+      };
+    });
 }
 
 function packageForPath(path: string, packages: readonly WorkspacePackage[]) {
