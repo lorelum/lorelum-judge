@@ -87,9 +87,13 @@ function App() {
   const [error, setError] = useState("");
   const [modelError, setModelError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState({ text: "" });
   const [snippet, setSnippet] = useState(false);
-  const [submitted, setSubmitted] = useState<{ id: string; text: string }>();
+  const [submitted, setSubmitted] = useState<{
+    id: string;
+    original: typeof draft;
+    cleared: typeof draft;
+  }>();
   const [endpoint, setEndpoint] = useState("");
   const [name, setName] = useState("");
   const modelDialog = useRef<HTMLDialogElement>(null);
@@ -141,8 +145,8 @@ function App() {
 
   useEffect(() => {
     if (!submitted || state?.last?.id !== submitted.id) return;
-    if (state.last.status === "completed" || state.last.status === "partial")
-      setDraft((current) => (current === submitted.text ? "" : current));
+    if (state.last.status === "cancelled")
+      setDraft((current) => (current === submitted.cleared ? submitted.original : current));
     setSubmitted(undefined);
   }, [state?.last, submitted]);
 
@@ -305,11 +309,14 @@ function App() {
               <PromptInput
                 variant="flat"
                 className="prompt-surface"
-                submitDisabled={!canStart || !draft.trim()}
+                submitDisabled={!canStart || !draft.text.trim()}
                 onSubmit={() => {
-                  if (!canStart || !draft.trim()) return;
-                  void send("submit", { text: draft, snippet }).then((result) => {
-                    if (result?.id) setSubmitted({ id: result.id, text: draft });
+                  if (!canStart || !draft.text.trim()) return;
+                  void send("submit", { text: draft.text, snippet }).then((result) => {
+                    if (!result?.id) return;
+                    const cleared = { text: "" };
+                    setDraft((current) => (current === draft ? cleared : current));
+                    setSubmitted({ id: result.id, original: draft, cleared });
                   });
                 }}
               >
@@ -319,8 +326,8 @@ function App() {
                 <PromptInput.Textarea
                   id="conversation-message"
                   aria-label="消息"
-                  value={draft}
-                  onChange={(event) => setDraft(event.target.value)}
+                  value={draft.text}
+                  onChange={(event) => setDraft({ text: event.target.value })}
                   placeholder="发送代码、公开 GitHub PR 链接，或进行普通对话"
                 />
                 <details>
