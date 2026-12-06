@@ -167,6 +167,38 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.review-activity {
+  align-self: stretch;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--workspace-line);
+  border-radius: 12px;
+  color: var(--workspace-muted);
+  background: var(--workspace-tint);
+  font-size: 12px;
+}
+.review-activity details {
+  margin-block-start: 4px;
+}
+.review-activity summary {
+  cursor: pointer;
+}
+.review-activity ol {
+  margin-block-start: 4px;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+.review-activity li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding-block: 2px;
+}
+.review-activity code {
+  min-width: 0;
+  color: var(--workspace-ink);
+  overflow-wrap: anywhere;
+}
 .model-notice {
   margin: 18px 0 0;
 }

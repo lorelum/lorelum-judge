@@ -6,11 +6,75 @@ import { PromptInput } from "@lorelum/lumen-ui/pro/prompt-input";
 import { LumenProvider } from "@lorelum/lumen-ui/themes";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import type { ActivitySnapshot } from "./activity.js";
 import type { ChatSnapshot } from "./session.js";
 import "./style.css";
 
 const localHeader = { "X-Local-Workspace": "1" };
 const activity = { chat: "等待模型回复", evaluation: "正在评价", suggestions: "正在生成修改建议" };
+const callGroups = [
+  ["github", "使用了 1 个工具 · GitHub API", "GitHub API 调用记录"],
+  ["model", "模型调用", "模型调用记录"],
+] as const;
+const callStatuses = {
+  running: "进行中",
+  completed: "已返回",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+function CallDetails({ trace }: { trace: ActivitySnapshot }) {
+  const { startedAt, endedAt, counts, calls } = trace;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (endedAt !== undefined) return;
+    const tick = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, [endedAt]);
+  const elapsed = Math.max(0, Math.floor(((endedAt ?? now) - startedAt) / 1000));
+  const stage = calls.some((call) => call.kind === "github" && call.status === "running")
+    ? "读取 GitHub"
+    : calls.some((call) => call.kind === "model" && call.status === "running")
+      ? "等待模型回复"
+      : "任务进行中";
+  return (
+    <section className="review-activity" aria-label="任务调用记录">
+      <p>
+        {endedAt === undefined ? stage : "任务结束"} · 用时 {elapsed} 秒
+      </p>
+      {endedAt !== undefined && counts.github + counts.model === 0 && (
+        <p>未调用 GitHub API 或模型。</p>
+      )}
+      {callGroups.map(([kind, name, label]) => {
+        const count = counts[kind];
+        if (!count) return null;
+        const group = calls.filter((call) => call.kind === kind);
+        return (
+          <details key={kind}>
+            <summary>
+              <strong>{name}</strong> · {count} 次
+            </summary>
+            {count > group.length && <p>保留了 {group.length} 条该类型的最近记录。</p>}
+            <ol aria-label={label}>
+              {group.map((call) => (
+                <li key={call.id}>
+                  <code>{call.label}</code>
+                  <span>
+                    {callStatuses[call.status]}
+                    {call.httpStatus !== undefined && ` · HTTP ${call.httpStatus}`}
+                    {call.durationMs !== undefined
+                      ? ` · ${(call.durationMs / 1000).toFixed(1)} 秒`
+                      : ` · ${Math.max(0, Math.floor((now - call.startedAt) / 1000))} 秒`}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </details>
+        );
+      })}
+    </section>
+  );
+}
 
 async function readJson<T>(response: Response): Promise<T> {
   if (!response.ok) throw new Error("无法连接本地工作区。");
@@ -184,28 +248,32 @@ function App() {
                   <h3>有什么可以帮你？</h3>
                 </div>
               )}
-              {state?.turns.map((turn) => (
-                <Message key={turn.id} from={turn.role} className={`chat-message ${turn.role}`}>
-                  <Message.Header className="message-label">
-                    {turn.role === "user" ? "你" : turn.label}
-                  </Message.Header>
-                  <Message.Content
-                    variant={turn.role === "user" ? "bubble" : "plain"}
-                    className="message-content"
-                  >
-                    {turn.text}
-                  </Message.Content>
-                  {turn.report && (
-                    <details className="result-panel">
-                      <summary>查看完整报告</summary>
-                      <p className="result-text">{turn.report}</p>
-                      <Message.Actions>
-                        <Message.Copy value={turn.report} />
-                      </Message.Actions>
-                    </details>
-                  )}
-                </Message>
-              ))}
+              {state?.turns.map((turn) => {
+                const trace = running?.id === turn.id ? running.activity : turn.activity;
+                return (
+                  <Message key={turn.id} from={turn.role} className={`chat-message ${turn.role}`}>
+                    <Message.Header className="message-label">
+                      {turn.role === "user" ? "你" : turn.label}
+                    </Message.Header>
+                    <Message.Content
+                      variant={turn.role === "user" ? "bubble" : "plain"}
+                      className="message-content"
+                    >
+                      {turn.text}
+                    </Message.Content>
+                    {trace && <CallDetails trace={trace} />}
+                    {turn.report && (
+                      <details className="result-panel">
+                        <summary>查看完整报告</summary>
+                        <p className="result-text">{turn.report}</p>
+                        <Message.Actions>
+                          <Message.Copy value={turn.report} />
+                        </Message.Actions>
+                      </details>
+                    )}
+                  </Message>
+                );
+              })}
             </div>
             {preview && (
               <section className="chat-disclosure" aria-label="审核本次模型请求">

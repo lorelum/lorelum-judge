@@ -10,6 +10,7 @@ import {
   PROVIDER_LABEL,
 } from "@lorelum/provider-openai-compatible";
 
+import { type ActivitySnapshot, CallActivity } from "./activity.js";
 import { ApprovalModel, type Preview } from "./approval.js";
 import {
   type Kind,
@@ -32,8 +33,15 @@ type Turn = {
   text: string;
   label?: string;
   report?: string;
+  activity?: ActivitySnapshot;
 };
-type Job = { id: string; kind: Kind; controller: AbortController; model: ApprovalModel };
+type Job = {
+  id: string;
+  kind: Kind;
+  controller: AbortController;
+  model: ApprovalModel;
+  activity: CallActivity;
+};
 interface Selection {
   provider: ModelPort;
   recipient: string;
@@ -46,7 +54,13 @@ export interface ChatSnapshot {
   revision: number;
   model: { endpoint: string; name: string; recipient: string } | null;
   turns: readonly Turn[];
-  active: { id: string; kind: Kind; preview: Preview | null; stopping: boolean } | null;
+  active: {
+    id: string;
+    kind: Kind;
+    preview: Preview | null;
+    stopping: boolean;
+    activity: ActivitySnapshot;
+  } | null;
   last: { id: string; status: Outcome } | null;
   canSuggest: boolean;
 }
@@ -153,6 +167,7 @@ export class ChatSession {
             kind: active.kind,
             preview: active.model.preview,
             stopping: active.controller.signal.aborted,
+            activity: active.activity.snapshot(),
           }
         : null,
       last: this.#last,
@@ -160,9 +175,15 @@ export class ChatSession {
     };
   }
 
-  #append(role: Turn["role"], text: string, label?: string, report?: string) {
+  #append(
+    role: Turn["role"],
+    text: string,
+    label?: string,
+    report?: string,
+    id: string = crypto.randomUUID(),
+  ) {
     this.#turns.push({
-      id: crypto.randomUUID(),
+      id,
       role,
       text: this.#secret(text) ? "[已隐藏凭据]" : text,
       ...(label ? { label } : {}),
@@ -179,6 +200,9 @@ export class ChatSession {
       (result.status === "completed" || result.status === "partial")
     )
       this.#evaluation = result.evaluation;
+    const activity = job.activity.finish(result.status === "cancelled");
+    const userTurn = this.#turns.at(-1);
+    if (userTurn?.id === job.id) this.#turns[this.#turns.length - 1] = { ...userTurn, activity };
     this.#current = undefined;
     this.#last = { id: job.id, status: result.status };
     this.#append("assistant", result.text, labels[job.kind], result.report);
@@ -202,7 +226,12 @@ export class ChatSession {
           break;
         }
         case "evaluation":
-          result = await runEvaluation(work.input, ports);
+          result = await runEvaluation(work.input, {
+            ...ports,
+            ...(typeof work.input.target === "object" && work.input.target.kind === "github"
+              ? { sources: { github: { fetch: job.activity.github(this.#secret) } } }
+              : {}),
+          });
           break;
         case "suggestions":
           result = await runSuggestions(work.evaluation, ports);
@@ -257,12 +286,14 @@ export class ChatSession {
       }
       if (work.kind === "evaluation") this.#evaluation = undefined;
       const controller = new AbortController();
+      const activity = new CallActivity(() => this.#emit());
       const job: Job = {
         id: crypto.randomUUID(),
         kind: work.kind,
         controller,
+        activity,
         model: new ApprovalModel(
-          selection.provider,
+          activity.model(selection.provider, selection.config.model, work.kind),
           selection.recipient,
           selection.config,
           controller.signal,
@@ -271,7 +302,7 @@ export class ChatSession {
         ),
       };
       this.#current = job;
-      this.#append("user", text);
+      this.#append("user", text, undefined, undefined, job.id);
       this.#emit();
       void this.#run(job, selection, work);
       return { ok: true as const, id: job.id };

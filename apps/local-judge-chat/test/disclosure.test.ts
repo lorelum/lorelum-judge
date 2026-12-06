@@ -34,12 +34,17 @@ test("approval is single-use and model redirects cannot forward the payload", as
     if (!preview) throw new Error("missing disclosure preview");
     expect(preview.recipient).toBe(new URL("/chat/completions", provider.url).href);
     expect(paths).toEqual([]);
+    expect(session.snapshot().active?.activity.counts).toEqual({ github: 0, model: 0 });
     expect(session.dispatch("approve", { id: "stale" }).ok).toBe(false);
     expect(session.dispatch("approve", { id: preview.id }).ok).toBe(true);
     expect(session.dispatch("approve", { id: preview.id }).ok).toBe(false);
     const failed = await until(session, ({ active }) => !active);
     expect(failed.last).toEqual({ id: started.id, status: "failed" });
     expect(paths).toEqual(["/chat/completions"]);
+    expect(failed.turns.find(({ id }) => id === started.id)?.activity).toMatchObject({
+      counts: { github: 0, model: 1 },
+      calls: [{ kind: "model", label: "model.generate(test-model) · 普通对话", status: "failed" }],
+    });
   } finally {
     provider.stop(true);
   }
@@ -82,6 +87,10 @@ test("a cross-origin request cannot approve a preview and cancelling prevents di
     expect(stopped.last).toEqual({ id: active.id, status: "cancelled" });
     expect(session.dispatch("approve", { id }).ok).toBe(false);
     expect(outbound).toBe(0);
+    expect(stopped.turns.find((turn) => turn.id === active.id)?.activity).toMatchObject({
+      counts: { github: 0, model: 0 },
+      calls: [],
+    });
   } finally {
     server.stop();
     provider.stop(true);
