@@ -24,6 +24,13 @@ export function createConfiguredModel(options: {
   const provider = createOpenAiCompatibleModel({
     endpoint: endpoint.url,
     ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
+    // A non-streaming request can be quiet while the model is still generating.
+    // The session owns cancellation; do not let Bun's socket idle timer cancel it.
+    fetch: Object.assign(
+      (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+        fetch(input, { ...init, redirect: "error", timeout: false }),
+      { preconnect: fetch.preconnect },
+    ),
   });
   const model: ModelPort = Object.freeze({
     async generate(request: ModelRequest) {

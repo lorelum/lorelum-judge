@@ -86,4 +86,37 @@ describe("local workspace model ports", () => {
       server.stop(true);
     }
   });
+
+  test("configured port sends the approved message only to the configured URL", async () => {
+    const visited: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        visited.push(url.pathname);
+        return url.pathname === "/v1/chat/completions"
+          ? Response.redirect(new URL("/other", url), 307)
+          : Response.json({ choices: [{ message: { content: "unexpected redirect" } }] });
+      },
+    });
+    try {
+      const { model } = createConfiguredModel({
+        endpoint: new URL("/v1", server.url).href,
+        config: { model: "demo" },
+      });
+      await expect(
+        model.generate({
+          runId: "redirect",
+          stepIndex: 0,
+          signal,
+          tools: [],
+          messages: [{ role: "user", content: "approved message" }],
+        }),
+      ).rejects.toThrow();
+      expect(visited).toEqual(["/v1/chat/completions"]);
+    } finally {
+      server.stop(true);
+    }
+  });
 });

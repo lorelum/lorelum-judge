@@ -1,0 +1,52 @@
+name: Local Judge workspace
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  local-workspace:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.21.0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run --filter '@lorelum/judge-workflow' build
+      - uses: actions/checkout@v4
+        with:
+          repository: lorelum/lumen-ui
+          ref: b95a5409bfaba0e0f8db65c7a82257425f2ca99e
+          path: apps/local-workspace/.lumen-cache/source
+          token: ${{ secrets.LUMEN_UI_READ_TOKEN }}
+          persist-credentials: false
+      - run: bun run prepare:lumen
+        working-directory: apps/local-workspace
+      - run: bun install --frozen-lockfile
+        working-directory: apps/local-workspace
+      # GitHub's disposable runner restricts user namespaces and ships
+      # user-writable files in /usr/local. Mask that tree only inside a private
+      # mount namespace; the actual validation runs as the unprivileged runner.
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Validate the app with a trusted toolchain
+        working-directory: apps/local-workspace
+        run: |
+          sudo unshare --mount --propagation private /usr/bin/bash -c '
+            set -e
+            mount -t tmpfs -o mode=0755 tmpfs /usr/local
+            exec runuser -u "$1" -- env "PATH=$2" bun run validate
+          ' -- "$(id -un)" "$PATH"

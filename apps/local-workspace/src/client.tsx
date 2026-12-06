@@ -1,3 +1,4 @@
+import type { CodeEvaluationReport, CodeSuggestionReport } from "@lorelum/judge-protocol";
 import { Button } from "@lorelum/lumen-ui/components/button";
 import { Card } from "@lorelum/lumen-ui/components/card";
 import { Input } from "@lorelum/lumen-ui/components/input";
@@ -34,7 +35,34 @@ type Plan = {
     conflicts: { description: string; sourceIds: string[] }[];
   };
 };
+
+function portablePlan({ plan }: Plan): string {
+  const sections: [string, string[]][] = [
+    ["范围", plan.scope],
+    ["修改步骤", plan.steps.map((step) => step.description)],
+    ["验证", plan.checks.map((check) => check.description)],
+    ["完成标准", plan.task.acceptance.map((item) => item.text)],
+    ["不在范围内", plan.nonGoals],
+    ["待确认", [...plan.missing, ...plan.conflicts.map((item) => item.description)]],
+  ];
+  return [
+    `# ${plan.goal}`,
+    ...sections
+      .filter(([, items]) => items.length)
+      .map(([heading, items]) => `## ${heading}\n${items.map((item) => `- ${item}`).join("\n")}`),
+  ].join("\n\n");
+}
 type ChatMessage = { role: "user" | "assistant"; content: string };
+type ConversationMessage = ChatMessage & {
+  label?: string;
+  analysis?: AnalysisResult;
+  diagnostic?: string;
+};
+type AnalysisKind = "evaluation" | "suggestions";
+type TrackedAnalysis = {
+  sequence: number;
+  pending: AnalysisKind[];
+};
 type AnalysisResult = {
   status: "idle" | "running" | "completed" | "partial" | "failed" | "cancelled";
   report: unknown | null;
@@ -51,10 +79,33 @@ type WorkspaceState = {
     candidates: Candidate[];
   } | null;
   diagnostics: unknown;
-  model: { mode: string; recipient: string; config: unknown } | null;
-  evaluation: AnalysisResult;
+  model: {
+    mode: string;
+    recipient: string;
+    config: { model: string } | null;
+    selectionId?: string;
+  } | null;
+  evaluation: AnalysisResult & { identity: string | null };
+  reviewProgress?: {
+    startedAt: number;
+    githubRequests: number;
+    githubPending: number;
+    modelRequests: number;
+    modelPending: boolean;
+    endedAt?: number;
+    operations?: {
+      id: number;
+      kind: "github" | "model";
+      label: string;
+      startedAt?: number;
+      durationMs?: number;
+      status: "running" | "completed" | "failed" | "cancelled";
+      httpStatus?: number;
+    }[];
+  } | null;
   suggestions: AnalysisResult;
   plan: Plan | null;
+  planningRunning?: boolean;
   disclosure: {
     identity: string;
     recipient: string;
@@ -128,6 +179,359 @@ const lines = (value: string): string[] =>
 const pretty = (value: unknown): string => JSON.stringify(value, null, 2) ?? "未知";
 const pullRequestPattern =
   /(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*)\/?(?:[?#/][^\s]*)?/i;
+const connectionTestMessages: ChatMessage[] = [
+  { role: "user", content: "连接检查：请回复“连接成功”。" },
+];
+const ordinaryReplyLabel = "模型回复";
+const analysisLabels = { evaluation: "代码评价", suggestions: "修改建议" };
+const analysisStatuses = {
+  idle: "尚未开始",
+  running: "进行中",
+  completed: "已完成",
+  partial: "部分完成",
+  failed: "未完成",
+  cancelled: "已取消",
+};
+
+const urlPattern = /\b(?:[a-z][a-z\d+.-]*:\/\/|www\.)[^\s<>()[\]`"'，。；！？、：]+/gi;
+const inlineCodePattern = /(`+)([\s\S]*?[^`])\1(?!`)/g;
+const suggestionExclusions = [
+  /(?:不需要|不必|不用|不要|别|无需)[^\n，。！？；、,.;!?]{0,8}(?:建议|修改意见)/,
+  /\b(?:no|without|skip)\s+(?:any\s+)?(?:suggestions?|recommendations?)\b/i,
+  /\b(?:don['’]t|do not)\s+(?:suggest\b|(?:offer|give|provide|include|need|want)\s+(?:\w+\s+){0,3}(?:suggestions?|recommendations?))/i,
+];
+const suggestionRequests = [
+  /(?:修改|改进|改善|改良|优化|改动|修复|重构|整改|改写)\s*(?:的\s*)?(?:具体\s*)?(?:建议|意见|方案|方向)/,
+  /(?:给|提|提供|想听|需要|有)[^\n，。！？；、,.;!?]{0,8}(?:建议|修改意见)/,
+  /(?:怎么|怎样|如何)(?:才能|可以)?(?:改|修|优化|重构)|(?:哪些|什么|哪里|哪儿|有何|有没有)[^\n，。！？；、,.;!?]{0,12}(?:改进|优化|修改)|(?:改进|优化|修改)的地方/,
+  /^(?:请\s*)?建议(?:一下)?[呢吗？?。！!]*$/,
+  /\b(?:suggest|recommend)\s+(?:\w+\s+){0,3}(?:improvements?|changes?|fixes|ways|edits?|refactors?|optimizations?|what|how)\b/i,
+  /\b(?:give|provide|offer|share|include|add|make|generate|list|want|need|with|and|any|your)\s+(?:[\w-]+\s+){0,4}(?:suggestions?|recommendations?)\b/i,
+  /\b(?:how|where|ways?)\s+(?:(?:can|could|should|would)\s+\w+\s+|to\s+)(?:improve|fix|refactor|optimi[sz]e|change)\b/i,
+  /\bwhat\s+(?:(?:can|could|should|would)\s+\w+\s+(?:improve|fix|refactor|change)|(?:needs?|could use)\s+(?:improvement|changing))\b/i,
+  /^(?:(?:code|change|improvement|fix|refactor)\s+)?(?:suggestions?|recommendations?)[?.!\s]*$/i,
+];
+
+function wantsSuggestions(request: string): boolean {
+  const prose = request.replace(urlPattern, " ").trim();
+  return (
+    !suggestionExclusions.some((pattern) => pattern.test(prose)) &&
+    suggestionRequests.some((pattern) => pattern.test(prose))
+  );
+}
+
+function startsWithCode(line: string): boolean {
+  return /^(?:import\s+(?:[\w*{]|["'])|(?:export\s+)?(?:async\s+)?(?:function|class|interface|const|let|var|def|fn|func|struct|package)\s+[A-Za-z_$]|(?:SELECT|INSERT INTO|CREATE TABLE)\s|(?:public|private)\s+(?:static\s+)?\w+\s+\w+|#!\/|<\/?[A-Za-z][\w-]*[\s/>]|\{(?:\s*$|\s*"[^"]+"\s*:)|\w+(?:\.\w+)*\s*\([^)]*\);)/.test(
+    line.trim(),
+  );
+}
+
+function readReviewInput(text: string) {
+  const inputLines = text.trim().split(/\r?\n/);
+  const codeStart = inputLines.findIndex(startsWithCode);
+  const intro = inputLines.slice(0, codeStart).join("\n").trim();
+  if (codeStart >= 0 && !/^\s*(?:```|~~~)/m.test(intro) && !pullRequestPattern.test(intro)) {
+    return {
+      request: intro,
+      pullRequests: [],
+      snippet: inputLines.slice(codeStart).join("\n"),
+      unclosedFence: false,
+      includeSuggestions: wantsSuggestions(intro),
+    };
+  }
+  const prose: string[] = [];
+  const snippets: string[] = [];
+  let fence: { marker: string; code: string[] } | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (fence) {
+      const closingMarker = line.trim();
+      if (
+        closingMarker.length >= fence.marker.length &&
+        closingMarker[0] === fence.marker[0] &&
+        /^(?:`+|~+)$/.test(closingMarker)
+      ) {
+        snippets.push(fence.code.join("\n"));
+        fence = null;
+      } else {
+        fence.code.push(line);
+      }
+      continue;
+    }
+    const openingMarker = /^ {0,3}(`{3,}(?!`)[^`]*|~{3,}.*)$/.exec(line)?.[1];
+    const marker = openingMarker?.match(/^(`+|~+)/)?.[0];
+    if (marker) {
+      fence = { marker, code: [] };
+      prose.push("");
+    } else {
+      prose.push(line);
+    }
+  }
+  const request = prose.join("\n").trim();
+  const naturalRequest = request.replace(inlineCodePattern, " ");
+  const urls = naturalRequest.match(urlPattern) ?? [];
+  const pullRequests = new Set<string>();
+  for (const url of urls) {
+    const cleanUrl = url.replace(/[.,;:!?]+$/, "");
+    const match = pullRequestPattern.exec(cleanUrl);
+    if (match?.[0] === cleanUrl && match[1]) pullRequests.add(match[1]);
+  }
+  return {
+    request,
+    pullRequests: [...pullRequests],
+    snippet: snippets.length ? snippets.join("\n\n") : null,
+    unclosedFence: !!fence,
+    includeSuggestions: wantsSuggestions(naturalRequest),
+  };
+}
+
+function analysisMessage(
+  kind: AnalysisKind,
+  result: AnalysisResult,
+  progress: WorkspaceState["reviewProgress"],
+): string {
+  const recordedIssues = Array.isArray(result.issues) ? result.issues : [];
+  const timedOut = recordedIssues.some((issue) => issue?.code === "review_timeout");
+  const issues = recordedIssues
+    .filter((issue) => issue?.code !== "review_timeout" && typeof issue?.message === "string")
+    .map((issue) => issue.message as string);
+  const status = timedOut
+    ? `${analysisLabels[kind]}超时（3 分钟）。`
+    : `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
+  const summary: string[] = [];
+  if (kind === "evaluation") {
+    const report = result.report as CodeEvaluationReport | null;
+    const findings = report?.result;
+    if (!findings && result.status !== "running") {
+      const lastModel = progress?.operations?.findLast((call) => call.kind === "model");
+      const lastError = progress?.operations?.findLast((call) => call.status === "failed");
+      const files = new Set(
+        report?.source.items.filter((item) => item.role === "target").map((item) => item.path),
+      );
+      const context: string[] = [];
+      if (progress?.githubRequests && files.size)
+        context.push(`已从 GitHub 读到 ${files.size} 个目标文件的内容。`);
+      else if (report?.source.comparisons.length && progress?.githubRequests)
+        context.push("已取得 PR 的版本对比。");
+      if (lastModel?.status === "cancelled")
+        context.push(`第 ${progress?.modelRequests} 次模型请求在返回前被取消。`);
+      else if (progress?.githubRequests && !progress.modelRequests)
+        context.push("任务停在读取 PR 资料这一步，还没开始模型评价。");
+      const reason = timedOut
+        ? "审查达到 3 分钟时限，未能得出结论。"
+        : result.status === "cancelled"
+          ? "审查已停止，未能得出结论。"
+          : "这次审查未能得出结论。";
+      const detail = issues.at(-1);
+      if (detail) context.push(detail);
+      else if (lastError?.httpStatus !== undefined)
+        context.push(
+          `${lastError.kind === "model" ? "模型服务" : "GitHub"}曾返回 HTTP ${lastError.httpStatus}。`,
+        );
+      if (lastError?.kind === "github" && lastError.httpStatus === 404)
+        context.push("请核对 PR 链接，并确认基础仓库和来源仓库均可公开访问。");
+      if (timedOut)
+        context.push(
+          progress?.githubRequests
+            ? "可以贴出最关心的那段 diff，先审这部分。"
+            : "可以稍后重新发送这段代码，再试一次。",
+        );
+      return [reason, context.join("")].filter(Boolean).join("\n\n");
+    }
+    const answers = findings?.summary.filter((item) => item.problemIds.length === 0) ?? [];
+    const allProblems = findings?.problems ?? [];
+    const comparison = Boolean(report?.source.comparisons.length);
+    const problems = comparison
+      ? allProblems.filter(
+          (item) => item.attribution === "introduced" || item.attribution === "amplified",
+        )
+      : allProblems;
+    const rank = { high: 0, medium: 1, low: 2 };
+    for (const item of [...problems]
+      .sort((a, b) => rank[a.severity] - rank[b.severity])
+      .slice(0, 5)) {
+      const location = item.locations[0];
+      const source = report?.source.items.find((entry) => entry.id === location?.itemId);
+      summary.push(
+        [
+          item.title,
+          item.condition,
+          item.impact,
+          source && location ? `${source.path}:${location.startLine}` : undefined,
+          item.attribution === "pre_existing"
+            ? "归因：已有问题"
+            : item.attribution === "undetermined"
+              ? "归因：与本次变更的关系待核实"
+              : undefined,
+        ]
+          .filter(Boolean)
+          .join("\n"),
+      );
+    }
+    if (problems.length > 5) summary.push(`另有 ${problems.length - 5} 项，见完整报告。`);
+    if (findings && comparison && !problems.length)
+      summary.push("在已检查的改动中，暂未确认这次变更新增或加重了问题。");
+    if (!problems.length && !allProblems.length)
+      summary.push(...answers.slice(0, 2).map((item) => item.text));
+    const otherCount = allProblems.length - problems.length;
+    if (otherCount) summary.push(`另有 ${otherCount} 条观察，完整报告保留了它们的位置和依据。`);
+    if (result.status === "partial" && report) {
+      if (!summary.length) summary.push("本次检查未形成可核实的问题结论。");
+      const attempt = report.execution?.attempts.at(-1);
+      const limits: string[] = [];
+      if (
+        report.source.omitted.length ||
+        attempt?.evidenceBundle?.items.some(
+          (item) => item.render?.state === "withheld" || item.render?.state === "truncated",
+        )
+      )
+        limits.push("部分材料未进入评价");
+      if (findings?.pending.length) limits.push(`${findings.pending.length} 个疑点待核实`);
+      if (attempt?.issues?.length) limits.push("部分模型判断未通过证据校验");
+      else if (
+        findings?.verdicts.some(
+          (item) => item.verdict === "unknown" || item.verdict === "insufficient",
+        )
+      )
+        limits.push("部分判断缺少证据");
+      if (!limits.length) limits.push("评价有未完成的环节");
+      summary.push(`检查范围有限。${limits.join("，")}，详见完整报告。`);
+      return [...summary, ...[...new Set(issues)].slice(0, 3)].join("\n\n");
+    }
+    if (result.status === "completed" && findings && !summary.length) {
+      const strong =
+        findings.verdicts.length > 0 &&
+        findings.verdicts.every((item) => item.verdict === "strong" || item.verdict === "met");
+      summary.push(
+        strong
+          ? "在已检查范围内，没有发现有充分依据的问题。"
+          : "没有可单独列出的问题；逐项判断见完整报告。",
+      );
+    }
+  } else {
+    const report = result.report as CodeSuggestionReport | null;
+    const suggestions = report?.result?.suggestions ?? [];
+    for (const item of suggestions.slice(0, 5))
+      summary.push(`${item.problem}\n建议：${item.direction}\n预期影响：${item.impact}`);
+    if (suggestions.length > 5) summary.push(`另有 ${suggestions.length - 5} 条建议，见完整报告。`);
+    if (!suggestions.length && report?.gaps.length)
+      issues.push(...report.gaps.map((item) => item.message));
+  }
+  return [status, ...summary, ...[...new Set(issues)].slice(0, 3)].join("\n\n");
+}
+
+function reviewReply(
+  kind: AnalysisKind,
+  result: AnalysisResult,
+  progress: WorkspaceState["reviewProgress"],
+): ConversationMessage {
+  const reply: ConversationMessage = {
+    role: "assistant",
+    label: analysisLabels[kind],
+    content: analysisMessage(kind, result, progress),
+    analysis: result,
+  };
+  if (result.status === "completed") return reply;
+  const report = result.report as CodeEvaluationReport | CodeSuggestionReport | null;
+  const lines = [`${analysisLabels[kind]} · ${result.status}`];
+  for (const [label, issues] of [
+    ["宿主错误码", result.issues],
+    ["评价记录", report && "source" in report ? report.issues : null],
+  ] as const) {
+    if (!Array.isArray(issues)) continue;
+    const codes = new Set<string>();
+    for (const issue of issues) if (typeof issue?.code === "string") codes.add(issue.code);
+    if (codes.size) lines.push(`${label}：${[...codes].join(", ")}`);
+  }
+  if (Array.isArray(result.issues)) {
+    for (const issue of result.issues) {
+      if (
+        (issue?.code === "network_error" || issue?.code === "timeout") &&
+        typeof issue.message === "string"
+      )
+        lines.push(`传输诊断：${issue.message}`);
+    }
+  }
+  if (report && "execution" in report) {
+    for (const attempt of report.execution?.attempts ?? []) {
+      if (!attempt.startedAt || !attempt.finishedAt) continue;
+      const ms = Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt);
+      if (Number.isFinite(ms))
+        lines.push(`正式评价：${(ms / 1000).toFixed(1)} 秒（${attempt.status}）`);
+    }
+  }
+  if (progress) {
+    lines.push(`任务开始：${new Date(progress.startedAt).toISOString()}`);
+    if (progress.endedAt) lines.push(`总用时：${progress.endedAt - progress.startedAt} ms`);
+    lines.push(`GitHub 请求 ${progress.githubRequests} 次，模型请求 ${progress.modelRequests} 次`);
+    for (const call of progress.operations ?? []) {
+      if (call.kind !== "model" && call.status !== "failed" && call.status !== "cancelled")
+        continue;
+      lines.push(
+        `#${call.id} ${call.label} ${call.status}${call.httpStatus === undefined ? "" : ` HTTP ${call.httpStatus}`}${call.durationMs === undefined ? "" : ` · ${(call.durationMs / 1000).toFixed(1)} 秒`}`,
+      );
+    }
+  }
+  reply.diagnostic = lines.join("\n");
+  return reply;
+}
+
+function CopyReportText({ text, label }: { text: string; label: string }) {
+  const [notice, setNotice] = useState("");
+  return (
+    <>
+      <Button
+        size="sm"
+        variant="flat"
+        onClick={() =>
+          void navigator.clipboard.writeText(text).then(
+            () => setNotice("已复制"),
+            () => setNotice("复制失败，可选中上方文字复制。"),
+          )
+        }
+      >
+        {label}
+      </Button>
+      <span role="status">{notice}</span>
+    </>
+  );
+}
+
+function ReviewDiagnostic({ text }: { text: string }) {
+  return (
+    <details className="result-panel">
+      <summary>查看诊断</summary>
+      <pre className="result-text">{text}</pre>
+      <CopyReportText text={text} label="复制诊断" />
+    </details>
+  );
+}
+
+function AnalysisDetails({ result }: { result: AnalysisResult }) {
+  const [open, setOpen] = useState(false);
+  const report = result.report as CodeEvaluationReport | CodeSuggestionReport | null;
+  if (!report?.result || !result.text) return null;
+  return (
+    <details className="result-panel" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>查看完整报告与证据</summary>
+      {open && (
+        <>
+          <CopyReportText text={result.text} label="复制完整报告" />
+          <p className="result-text">{result.text}</p>
+        </>
+      )}
+    </details>
+  );
+}
+
+function skippedAdvice(kind: AnalysisKind, result: AnalysisResult): boolean {
+  return (
+    kind === "suggestions" &&
+    Array.isArray(result.issues) &&
+    result.issues.some(
+      (issue) => issue?.code === "evaluation_unusable" || issue?.code === "evaluation_cancelled",
+    )
+  );
+}
 
 function DisclosureView({ value }: { value: unknown }) {
   if (value === null || value === undefined) return <span>无</span>;
@@ -166,40 +570,39 @@ function App() {
   const [state, setState] = useState<WorkspaceState | null>(null);
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
+  const [settingsError, setSettingsError] = useState("");
   const [busy, setBusy] = useState(false);
   const [events, setEvents] = useState<WorkflowEvent[]>([]);
   const [stream, setStream] = useState("未连接");
   const [root, setRoot] = useState("");
   const [excluded, setExcluded] = useState("");
-  const [feature, setFeature] = useState<"evaluation" | "suggestions" | "planning">("evaluation");
+  const [planningMode, setPlanningMode] = useState(false);
   const [conversationInput, setConversationInput] = useState("");
-  const [explicitSnippet, setExplicitSnippet] = useState(false);
-  const [conversation, setConversation] = useState<(ChatMessage & { label?: string })[]>([]);
+  const [conversation, setConversation] = useState<ConversationMessage[]>([]);
+  const ordinaryChat = useRef<{ sessionId: string; messages: ChatMessage[] } | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
+  const modelDialog = useRef<HTMLDialogElement>(null);
+  const projectDialog = useRef<HTMLDialogElement>(null);
   const conversationScopeStart = useRef(0);
   const activePullRequest = useRef<string | null>(null);
-  const [trackedAnalysis, setTrackedAnalysis] = useState<"evaluation" | "suggestions" | null>(null);
+  const [trackedAnalysis, setTrackedAnalysis] = useState<TrackedAnalysis | null>(null);
   const seenCancelledReport = useRef("");
   const [trackingPlan, setTrackingPlan] = useState(false);
   const seenPlan = useRef("");
   const seenDisclosure = useRef("");
-  const [analysisBusy, setAnalysisBusy] = useState<"evaluation" | "suggestions" | null>(null);
-  const [chatInput, setChatInput] = useState("");
-  const [chatContext, setChatContext] = useState<ChatMessage[]>([]);
+  const [analysisBusy, setAnalysisBusy] = useState<AnalysisKind | null>(null);
   const [endpoint, setEndpoint] = useState("");
   const [modelName, setModelName] = useState("");
   const [apiKey, setApiKey] = useState("");
-  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
-  const [selectedWorkspaceIdentity, setSelectedWorkspaceIdentity] = useState<string | null>(null);
   const [chatBusy, setChatBusy] = useState(false);
-  const [chatGenerating, setChatGenerating] = useState(false);
+  const [chatGenerating, setChatGenerating] = useState<"ordinary" | "test" | null>(null);
+  const [testResult, setTestResult] = useState<{
+    selectionId: string | undefined;
+    status: "completed" | "failed" | "cancelled";
+  } | null>(null);
   const [planningBusy, setPlanningBusy] = useState(false);
-  const [planDirty, setPlanDirty] = useState(false);
   const [newPlan, setNewPlan] = useState(false);
-  const [materials, setMaterials] = useState("");
-  const materialsFresh = useRef(false);
-  const materialsTarget = useRef<string | null>(null);
-  const [instructions, setInstructions] = useState("");
+  const [executionReview, setExecutionReview] = useState(false);
   const [offlineTarget, setOfflineTarget] = useState("");
   const [offlineReplacement, setOfflineReplacement] = useState("");
   const [offlineCheck, setOfflineCheck] = useState("独立检查修改后的文件");
@@ -229,34 +632,22 @@ function App() {
   });
   const [proposalInputs, setProposalInputs] = useState<string | null>(null);
   const tokenRef = useRef("");
-  const submittedChat = useRef<{ messages: string; input: string } | null>(null);
-  const conversationChat = useRef(false);
+  const [progressNow, setProgressNow] = useState(0);
+  const [activityAfter, setActivityAfter] = useState<number | null>(null);
+  const chatCancelRequested = useRef(false);
+  const planningStopRequested = useRef(false);
+  const stopInFlight = useRef(false);
+  const [stopping, setStopping] = useState(false);
 
   useEffect(() => {
     const container = messagesRef.current;
     if (container && conversation.length) container.scrollTop = container.scrollHeight;
   }, [conversation.length]);
 
+  const needsProject = planningMode && executionReview && !state?.workspace;
   useEffect(() => {
-    const submitted = submittedChat.current;
-    const chat = state?.chat;
-    if (!submitted || chat?.status !== "completed" || chat.messages.length < 2) return;
-    const last = chat.messages[chat.messages.length - 1];
-    if (
-      last?.role !== "assistant" ||
-      JSON.stringify(chat.messages.slice(0, -1)) !== submitted.messages
-    )
-      return;
-    if (conversationChat.current) {
-      setConversation((messages) => [
-        ...messages,
-        { role: "assistant", label: "真实模型回复", content: last.content },
-      ]);
-      conversationChat.current = false;
-    }
-    setChatInput((current) => (current === submitted.input ? "" : current));
-    submittedChat.current = null;
-  }, [state?.chat]);
+    if (needsProject) projectDialog.current?.showModal();
+  }, [needsProject]);
 
   useEffect(() => {
     void fetch("/api/bootstrap", { headers: clientHeader })
@@ -268,6 +659,23 @@ function App() {
         tokenRef.current = data.token;
         setToken(data.token);
         setState(data.state);
+        const messages = data.state.chat?.messages ?? [];
+        ordinaryChat.current = { sessionId: data.state.sessionId, messages };
+        const restored: ConversationMessage[] = messages.map((message) =>
+          message.role === "assistant" ? { ...message, label: ordinaryReplyLabel } : message,
+        );
+        const pending: AnalysisKind[] = [];
+        for (const kind of ["evaluation", "suggestions"] as const) {
+          const result = data.state[kind];
+          if (result.status === "running") pending.push(kind);
+          else if (result.status !== "idle" && !skippedAdvice(kind, result)) {
+            restored.push(reviewReply(kind, result, data.state.reviewProgress));
+            if (kind === "evaluation" && result.status === "cancelled" && result.report)
+              seenCancelledReport.current = JSON.stringify(result.report);
+          }
+        }
+        setConversation(restored);
+        if (pending.length) setTrackedAnalysis({ sequence: data.state.sequence, pending });
       })
       .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "连接失败"));
   }, []);
@@ -330,8 +738,19 @@ function App() {
   }, [token]);
 
   const action = useCallback(
-    async (name: string, payload: unknown, long = false): Promise<WorkspaceState | null> => {
+    async (
+      name: string,
+      payload: unknown,
+      long = false,
+      cancelRequested?: { current: boolean },
+    ): Promise<WorkspaceState | null> => {
       setError("");
+      const dialog = modelDialog.current?.open
+        ? modelDialog.current
+        : projectDialog.current?.open
+          ? projectDialog.current
+          : null;
+      if (dialog) setSettingsError("");
       if (!long) setBusy(true);
       try {
         const response = await fetch(`/api/action/${name}`, {
@@ -355,7 +774,20 @@ function App() {
         if (!body.result.ok) throw new Error(body.result.error?.message ?? "操作未完成");
         return body.result.state;
       } catch (reason) {
-        setError(reason instanceof Error ? reason.message : "操作失败");
+        if (!cancelRequested?.current) {
+          const message = reason instanceof Error ? reason.message : "操作失败";
+          let detail = message;
+          if (message.startsWith("Action rejected:")) {
+            if (name === "model.configure")
+              detail =
+                "模型配置未保存。请检查 API Base URL 和模型名称；不要在地址或名称中包含密钥。";
+            else if (name === "workspace.discover")
+              detail =
+                "未能打开项目。请确认路径指向已有提交的本机 Git 工作区，并用相对路径填写排除项。";
+          }
+          if (dialog?.open) setSettingsError(detail);
+          else setError(detail);
+        }
         return null;
       } finally {
         if (!long) setBusy(false);
@@ -398,14 +830,13 @@ function App() {
       exclusions: lines(excluded).map((path) => ({ path, reason: "用户排除" })),
     });
     if (result) {
-      setSelectedPaths([]);
-      setSelectedWorkspaceIdentity(null);
       setReadPaths("");
       setWritePaths("");
       setWritablePaths("");
+      projectDialog.current?.close();
     }
   }
-  async function startPlanning(text: string) {
+  async function startPlanning(text: string, submit: () => void) {
     if (!text.trim()) {
       setError("请先填写修改意见。");
       return;
@@ -414,16 +845,18 @@ function App() {
       setError("请先选择模型或离线演示。");
       return;
     }
-    const explicitUrl = text.match(pullRequestPattern)?.[1];
+    const targets = readReviewInput(text).pullRequests;
+    if (targets.length > 1) {
+      setError("请指出这次计划以哪个 PR 为准。");
+      return;
+    }
+    submit();
+    setExecutionReview(false);
+    planningStopRequested.current = false;
+    const target = targets[0];
     const url =
-      explicitUrl ??
-      (!state.plan && !newPlan && !/```/.test(text) ? activePullRequest.current : null);
-    if (explicitUrl || newPlan) activePullRequest.current = null;
+      target && (newPlan || !state.plan || target !== activePullRequest.current) ? target : null;
     if (state.plan && !url && !newPlan) {
-      if (planDirty) {
-        setError("项目选择已变化，请先新建计划并重新确认。");
-        return;
-      }
       if (state.disclosure && !(await action("planning.revokeDisclosure", {}))) {
         setConversation((messages) => [
           ...messages,
@@ -431,7 +864,6 @@ function App() {
         ]);
         return;
       }
-      setInstructions(text);
       setTrackingPlan(true);
       const preview = await action("planning.preview", { instructions: text });
       if (!preview)
@@ -444,24 +876,13 @@ function App() {
         ]);
       return;
     }
-    const newSource = !!url || newPlan || /```/.test(text);
-    const targetKey = url ?? "new-plan";
-    const currentMaterials =
-      materialsFresh.current && (!materialsTarget.current || materialsTarget.current === targetKey)
-        ? materials.trim()
-        : "";
-    if (currentMaterials) materialsTarget.current = targetKey;
-    if (newSource) {
-      conversationScopeStart.current = conversation.length;
-      if (!currentMaterials) setMaterials("");
-    }
+    if (url || newPlan) conversationScopeStart.current = conversation.length;
     if (url) {
       setConversation((messages) => [
         ...messages,
         {
           role: "assistant",
-          content:
-            "正在读取公开 PR 及其讨论，创建独立计划；旧评价、对话和项目路径不会自动带入，本次新填写的参考资料会展示在发送前披露中。PR 仅作参考，实际执行仍需选择项目并独立授权。",
+          content: "正在读取这个公开 PR，作为讨论修改方案的依据。",
         },
       ]);
     }
@@ -469,39 +890,33 @@ function App() {
     const evaluation = state.evaluation.report as { id?: string; sourceIdentity?: string } | null;
     const hasEvaluation =
       !newPlan &&
-      !/```/.test(text) &&
+      (/(?:按|根据|基于|结合|参考).{0,12}(?:评价|评审|修改建议)/.test(text) ||
+        /(?:based on|use) (?:the |this )?(?:review|findings)/i.test(text)) &&
       !!evaluation?.id &&
       !!evaluation.sourceIdentity &&
       ["completed", "partial"].includes(state.evaluation.status);
     const history = conversation
       .slice(conversationScopeStart.current)
-      .filter((message) => message.role === "user" || message.label === "真实模型回复")
+      .filter((message) => message.role === "user" || message.label === ordinaryReplyLabel)
       .map(({ role, content }) => ({ role, content }));
     const conversationContext =
-      !newPlan && !/```/.test(text) && history.length ? JSON.stringify(history) : "";
-    const paths = selectedWorkspaceIdentity === state.workspace?.identity ? selectedPaths : [];
+      !newPlan &&
+      /(?:刚才|前面|上述|这段对话|之前讨论|earlier discussion|above)/i.test(text) &&
+      history.length
+        ? JSON.stringify(history)
+        : "";
     const created = url
-      ? await action("planning.fromPullRequest", {
-          id,
-          text,
-          url,
-          ...(currentMaterials ? { materials: currentMaterials } : {}),
-        })
+      ? await action("planning.fromPullRequest", { id, text, url }, false, planningStopRequested)
       : hasEvaluation
         ? await action("planning.fromEvaluation", {
             id,
             text,
             evaluationId: evaluation?.id,
             sourceIdentity: evaluation?.sourceIdentity,
-            paths,
-            workspaceIdentity: selectedWorkspaceIdentity,
             ...(conversationContext ? { conversation: conversationContext } : {}),
-            ...(currentMaterials ? { materials: currentMaterials } : {}),
           })
         : await action("planning.create", {
             id,
-            paths,
-            workspaceIdentity: selectedWorkspaceIdentity,
             inputs: {
               task: {
                 schema: "lorelum.judge.task-contract/v1",
@@ -518,18 +933,6 @@ function App() {
                   content: text,
                   status: "available",
                 },
-                ...(currentMaterials
-                  ? [
-                      {
-                        id: "material",
-                        kind: "reference",
-                        locator: "local-user-material",
-                        version: "1",
-                        content: currentMaterials,
-                        status: "available",
-                      },
-                    ]
-                  : []),
                 ...(conversationContext
                   ? [
                       {
@@ -547,19 +950,15 @@ function App() {
           });
     if (created) {
       activePullRequest.current = url ?? null;
-      materialsFresh.current = false;
-      materialsTarget.current = null;
-      setPlanDirty(false);
       setNewPlan(false);
       setTrackingPlan(true);
-      setInstructions("");
       const preview = await action("planning.preview", { instructions: "" });
       if (!preview)
         setConversation((messages) => [
           ...messages,
           { role: "assistant", content: "无法预览规划请求，请查看错误并重试。" },
         ]);
-    } else {
+    } else if (!planningStopRequested.current) {
       setConversation((messages) => [
         ...messages,
         {
@@ -574,8 +973,9 @@ function App() {
 
   async function consentAndGeneratePlan() {
     const pending = state?.disclosure;
-    if (!pending || planDirty) return;
+    if (!pending) return;
     const request = JSON.stringify(pending.request);
+    planningStopRequested.current = false;
     setPlanningBusy(true);
     try {
       const authorized = await action("planning.authorize", { identity: pending.identity });
@@ -588,7 +988,12 @@ function App() {
         setError("披露已变化，请重新预览并授权。");
         return;
       }
-      await action("planning.generate", { identity: pending.identity }, true);
+      await action(
+        "planning.generate",
+        { identity: pending.identity },
+        true,
+        planningStopRequested,
+      );
     } finally {
       setPlanningBusy(false);
     }
@@ -646,55 +1051,158 @@ function App() {
   }
   const proposal = state?.execution.proposal;
   const ready = Object.values(approvals).every(Boolean);
-  const chatMessages = state?.chat?.messages ?? [];
-  const chatRunning = chatGenerating || state?.chat?.status === "running";
-  const pendingMessages: ChatMessage[] = [...chatContext, { role: "user", content: chatInput }];
+  const chatRunning = !!chatGenerating || state?.chat?.status === "running";
   const chatDisclosure = state?.chatDisclosure;
   const previewMatches =
     !!chatDisclosure &&
-    JSON.stringify(chatDisclosure.request.messages) === JSON.stringify(pendingMessages);
-  const analysisRunning =
-    !!analysisBusy ||
-    state?.evaluation?.status === "running" ||
-    state?.suggestions?.status === "running";
+    JSON.stringify(chatDisclosure.request.messages) === JSON.stringify(connectionTestMessages);
+  const runningAnalysis =
+    state?.suggestions.status === "running"
+      ? "suggestions"
+      : state?.evaluation.status === "running"
+        ? "evaluation"
+        : analysisBusy;
+  const reviewRunning =
+    state?.evaluation.status === "running" || state?.suggestions.status === "running";
+  useEffect(() => {
+    if (!token || !reviewRunning) return;
+    const controller = new AbortController();
+    let pending = false;
+    const refresh = async () => {
+      setProgressNow(Date.now());
+      if (pending) return;
+      pending = true;
+      try {
+        const response = await fetch("/api/state", {
+          headers: { ...clientHeader, "X-CSRF-Token": token },
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const { state: next } = (await response.json()) as { state: WorkspaceState };
+        if (!controller.signal.aborted)
+          setState((current) =>
+            current?.sessionId === next.sessionId && current.sequence <= next.sequence
+              ? next
+              : current,
+          );
+      } catch {
+        // A missed progress sample does not change the task state.
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 1000);
+    return () => {
+      window.clearInterval(interval);
+      controller.abort();
+    };
+  }, [token, reviewRunning]);
+  const progress = state?.reviewProgress;
+  const progressStage = progress?.modelPending
+    ? "等待模型回复"
+    : progress?.githubPending
+      ? "读取 GitHub"
+      : runningAnalysis === "suggestions"
+        ? "整理修改建议"
+        : "准备评价材料";
+  const operations = progress?.operations ?? [];
+  const elapsed = progress
+    ? Math.max(0, Math.floor(((progress.endedAt ?? progressNow) - progress.startedAt) / 1000))
+    : 0;
+  const activity =
+    runningAnalysis || progress?.endedAt ? (
+      <div className="review-activity" key={progress?.startedAt ?? "submitting"}>
+        <span role="status">
+          {runningAnalysis ? (reviewRunning ? progressStage : "正在提交") : "任务结束"}
+          {progress && ` · 用时 ${elapsed} 秒`}
+        </span>
+        {(["github", "model"] as const).map((kind) => {
+          const calls = operations.filter((operation) => operation.kind === kind);
+          const count =
+            (kind === "github" ? progress?.githubRequests : progress?.modelRequests) ?? 0;
+          if (!count) return null;
+          const example = calls.find((call) => call.status === "running") ?? calls[0];
+          return (
+            <details key={kind}>
+              <summary>
+                <strong>{kind === "github" ? "使用了 1 个工具 · GitHub API" : "模型调用"}</strong>
+                {` · ${count} 次`}
+                {example && <code>{example.label}</code>}
+              </summary>
+              {count > calls.length && <p>显示最近 {calls.length} 次调用</p>}
+              <ol aria-label={kind === "github" ? "GitHub API 调用记录" : "模型调用记录"}>
+                {calls.map((call) => (
+                  <li key={call.id}>
+                    <code>{call.label}</code>
+                    <span className="activity-status">
+                      {call.httpStatus !== undefined
+                        ? `HTTP ${call.httpStatus}`
+                        : {
+                            running: "进行中",
+                            completed: "已返回",
+                            failed: "失败",
+                            cancelled: "已取消",
+                          }[call.status]}
+                      {call.durationMs !== undefined
+                        ? ` · ${(call.durationMs / 1000).toFixed(1)} 秒`
+                        : call.status === "running" && call.startedAt !== undefined
+                          ? ` · ${Math.max(0, Math.floor((progressNow - call.startedAt) / 1000))} 秒`
+                          : ""}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          );
+        })}
+      </div>
+    ) : null;
 
   useEffect(() => {
-    if (!trackedAnalysis || !state) return;
-    const result = state[trackedAnalysis];
-    if (!["completed", "partial", "failed", "cancelled"].includes(result.status)) return;
-    if (trackedAnalysis === "evaluation" && result.status === "cancelled" && result.report)
-      seenCancelledReport.current = JSON.stringify(result.report);
-    const label = trackedAnalysis === "evaluation" ? "评价" : "修改建议";
+    if (!trackedAnalysis || !state || state.sequence < trackedAnalysis.sequence) return;
+    const finished = trackedAnalysis.pending.filter(
+      (kind) => !["running", "idle"].includes(state[kind].status),
+    );
+    if (!finished.length) return;
+    const evaluation = state.evaluation;
+    if (finished.includes("evaluation") && evaluation.status === "cancelled" && evaluation.report)
+      seenCancelledReport.current = JSON.stringify(evaluation.report);
     setConversation((messages) => [
       ...messages,
-      {
-        role: "assistant",
-        label: "真实结果",
-        content: `${label} · ${result.status}\n${result.text ?? ""}${result.issues !== null ? `\n问题与限制：\n${pretty(result.issues)}` : ""}`,
-      },
+      ...finished
+        .filter((kind) => !skippedAdvice(kind, state[kind]))
+        .map((kind) => reviewReply(kind, state[kind], state.reviewProgress)),
     ]);
-    setTrackedAnalysis(null);
+    const pending = trackedAnalysis.pending.filter((kind) => !finished.includes(kind));
+    setTrackedAnalysis(pending.length ? { ...trackedAnalysis, pending } : null);
   }, [state, trackedAnalysis]);
 
   useEffect(() => {
     const result = state?.evaluation;
-    if (result?.status !== "cancelled" || !result.report || trackedAnalysis === "evaluation")
+    if (
+      result?.status !== "cancelled" ||
+      !result.report ||
+      trackedAnalysis?.pending.includes("evaluation")
+    )
       return;
     const key = JSON.stringify(result.report);
     if (seenCancelledReport.current === key) return;
     seenCancelledReport.current = key;
-    setConversation((messages) => [
-      ...messages,
-      {
-        role: "assistant",
-        label: "真实结果",
-        content: `评价已取消；以下保留取消前已完成的评价事实：\n${result.text ?? ""}`,
-      },
-    ]);
-  }, [state?.evaluation, trackedAnalysis]);
+    setConversation((messages) => {
+      const reply = reviewReply("evaluation", result, state?.reviewProgress);
+      const index = messages.findLastIndex(
+        (message) => message.label === analysisLabels.evaluation,
+      );
+      if (index >= 0 && messages[index]?.analysis?.status === "cancelled") {
+        return messages.map((message, i) => (i === index ? reply : message));
+      }
+      return [...messages, reply];
+    });
+  }, [state?.evaluation, state?.reviewProgress, trackedAnalysis]);
 
   useEffect(() => {
-    if (!trackingPlan || !state?.plan) return;
+    if (!(trackingPlan || planningMode) || !state?.plan) return;
     const plan = state.plan;
     const key = `${plan.identity}:${plan.revision}`;
     if (seenPlan.current === key) return;
@@ -703,14 +1211,24 @@ function App() {
       ...messages,
       {
         role: "assistant",
-        label: "真实计划",
-        content: `修改计划 · 版本 ${plan.revision}\n目标：${plan.plan.goal}\n步骤：\n${plan.plan.steps.map((item) => `- ${item.description}`).join("\n")}\n检查：\n${plan.plan.checks.map((item) => `- ${item.description}`).join("\n")}\n请在下方审核完整计划并确认或拒绝。`,
+        label: "修改计划",
+        content: [
+          `第 ${plan.revision} 版 · ${plan.plan.goal}`,
+          `怎么改\n${plan.plan.steps.map((item, index) => `${index + 1}. ${item.description}`).join("\n")}`,
+          `怎么验证\n${plan.plan.checks.map((item) => `- ${item.description}`).join("\n")}`,
+          ...(plan.plan.missing.length || plan.plan.conflicts.length
+            ? [
+                `还需确认\n${[...plan.plan.missing, ...plan.plan.conflicts.map((item) => item.description)].map((item) => `- ${item}`).join("\n")}`,
+              ]
+            : []),
+          "可以直接回复不同意见，我会据此修订；满意后再确认这一版。",
+        ].join("\n\n"),
       },
     ]);
-  }, [state?.plan, trackingPlan]);
+  }, [state?.plan, trackingPlan, planningMode]);
 
   useEffect(() => {
-    const pending = state?.executionDisclosure ?? state?.disclosure;
+    const pending = state?.executionDisclosure;
     if (!pending || seenDisclosure.current === pending.identity) return;
     seenDisclosure.current = pending.identity;
     setConversation((messages) => [
@@ -720,108 +1238,124 @@ function App() {
         content: `有一项发往 ${pending.recipient} 的模型请求等待审核。请在下方查看完整披露并单独决定是否同意。`,
       },
     ]);
-  }, [state?.executionDisclosure, state?.disclosure]);
+  }, [state?.executionDisclosure]);
 
   async function sendConversation() {
     const text = conversationInput.trim();
-    if (!text) return;
-    setConversation((messages) => [...messages, { role: "user", content: text }]);
-    setConversationInput("");
+    if (!canSend || !text || !state) return;
     const respond = (content: string) =>
       setConversation((messages) => [...messages, { role: "assistant", content }]);
-    if (
-      state?.model?.mode !== "configured" &&
-      !(feature === "planning" && state?.model?.mode === "offline")
-    ) {
-      respond("请先配置真实模型；规划模式也可选择离线演示。");
+    const submit = () => {
+      setConversation((messages) => [...messages, { role: "user", content: text }]);
+      setConversationInput("");
+    };
+    if (planningMode) {
+      await startPlanning(text, submit);
       return;
     }
-    if (feature === "planning") {
-      await startPlanning(text);
+    const input = readReviewInput(conversationInput);
+    const { snippet, pullRequests, includeSuggestions } = input;
+    if (input.unclosedFence) {
+      setError("代码块未关闭，请补上结尾的围栏。");
       return;
     }
-    let payload: unknown = {};
-    if (feature === "evaluation") {
-      const pr = text.match(pullRequestPattern);
-      const fence = text.match(/```[^\n]*\n([\s\S]*?)```/);
-      if (pr && fence && !explicitSnippet) {
-        respond(
-          "消息同时包含 PR 链接和代码块。请只保留要评价的一种材料；若整条消息都是代码，请勾选“整条消息是代码材料”。",
-        );
-        return;
-      }
-      if (fence || explicitSnippet) {
-        const code = explicitSnippet ? text : (fence?.[1] ?? "");
-        const request = !explicitSnippet && fence ? text.replace(fence[0], "").trim() : "";
-        if (!code.trim()) {
-          respond("代码材料为空，请提供代码或 GitHub PR 链接。");
-          return;
-        }
-        payload = { target: { kind: "snippet", text: code }, ...(request ? { request } : {}) };
-      } else if (pr) {
-        const url = pr[1];
-        const request = text.replace(pr[0], "").trim();
-        payload = { target: url, ...(request ? { request } : {}) };
-      } else {
-        const context: ChatMessage[] = conversation
-          .filter(
-            (message) =>
-              message.role === "user" ||
-              message.label === "真实结果" ||
-              message.label === "真实计划" ||
-              message.label === "真实模型回复",
-          )
-          .map(({ role, content }) => ({ role, content }));
-        respond(
-          "普通对话不会自动读取项目；当前评价、建议和普通对话可能作为上下文，发送前请审核完整请求。",
-        );
-        conversationChat.current = true;
-        setChatContext(context);
-        setChatInput(text);
-        setChatBusy(true);
-        const preview = await action("chat.preview", {
-          messages: [...context, { role: "user", content: text }],
-        });
-        if (!preview) {
-          conversationChat.current = false;
-          respond("无法预览对话请求，请查看错误后重试。");
-        }
-        setChatBusy(false);
-        return;
-      }
-    } else {
-      if (!state.evaluation.report || !["completed", "partial"].includes(state.evaluation.status)) {
-        respond("当前没有可用的真实评价报告，请先完成评价。");
-        return;
-      }
-      respond(
-        "将基于当前评价生成建议。此接口不接收本条消息中的自定义指导，因此这些文字不会发送给模型。",
-      );
+    if (pullRequests.length > 1 || (pullRequests.length && snippet !== null)) {
+      setError("每次只能评价一个来源，请只保留一个 PR 链接或代码。");
+      return;
     }
-    setAnalysisBusy(feature);
+    if (snippet !== null && !snippet.trim()) {
+      setError("代码块是空的，请粘贴代码或提供公开 GitHub PR 链接。");
+      return;
+    }
+
+    const url = pullRequests[0];
+    let review: { kind: AnalysisKind; payload: object } | undefined;
+    if (url || snippet !== null) {
+      const request = url ? input.request.replace(pullRequestPattern, "").trim() : input.request;
+      review = {
+        kind: "evaluation",
+        payload: {
+          target: url ?? { kind: "snippet", text: snippet },
+          ...(request ? { request } : {}),
+          ...(includeSuggestions ? { includeSuggestions: true } : {}),
+        },
+      };
+    } else if (includeSuggestions) {
+      const evaluationIdentity = state.evaluation.identity;
+      if (!evaluationIdentity || !["completed", "partial"].includes(state.evaluation.status)) {
+        submit();
+        respond("请先贴上代码或公开 GitHub PR 链接，我可以评价后给出修改建议。");
+        return;
+      }
+      review = { kind: "suggestions", payload: { evaluationIdentity } };
+    }
+
+    if (state.model?.mode !== "configured" || !state.model.selectionId) {
+      setError("请先在模型设置中选择模型。");
+      return;
+    }
+    const { selectionId } = state.model;
+    submit();
+    if (!review) {
+      const context =
+        ordinaryChat.current?.sessionId === state.sessionId ? ordinaryChat.current.messages : [];
+      const messages: ChatMessage[] = [...context, { role: "user", content: text }];
+      chatCancelRequested.current = false;
+      setChatGenerating("ordinary");
+      try {
+        const result = await action(
+          "chat.send",
+          { selectionId, messages },
+          true,
+          chatCancelRequested,
+        );
+        const chat = result?.chat;
+        const reply = chat?.messages.at(-1);
+        if (
+          result?.sessionId === state.sessionId &&
+          chat?.status === "completed" &&
+          reply?.role === "assistant"
+        ) {
+          ordinaryChat.current = { sessionId: result.sessionId, messages: chat.messages };
+          setConversation((messages) => [...messages, { ...reply, label: ordinaryReplyLabel }]);
+        } else {
+          respond(
+            chatCancelRequested.current ? "已取消本次对话。" : "未收到模型回复，请查看错误后重试。",
+          );
+        }
+      } finally {
+        setChatGenerating(null);
+      }
+      return;
+    }
+    setActivityAfter(conversation.length);
+
+    const { kind, payload } = review;
+    setAnalysisBusy(kind);
     try {
-      const started = await action(`${feature}.start`, payload, true);
+      const started = await action(`${kind}.start`, { selectionId, ...payload }, true);
       if (started) {
-        if (feature === "evaluation") {
+        if (kind === "evaluation") {
           conversationScopeStart.current = conversation.length;
           activePullRequest.current = null;
-          if (materials.trim())
-            respond("已切换评价对象；先前填写的规划参考资料已清除，请按需为新对象重新填写。");
-          setMaterials("");
-          materialsFresh.current = false;
-          materialsTarget.current = null;
         }
-        setTrackedAnalysis(feature);
-      } else respond("操作未能开始，请查看错误后重试。");
+        setTrackedAnalysis({
+          sequence: started.sequence,
+          pending: kind === "evaluation" && includeSuggestions ? [kind, "suggestions"] : [kind],
+        });
+      } else {
+        respond(`${analysisLabels[kind]}未能启动，请查看错误后重试。`);
+      }
     } finally {
       setAnalysisBusy(null);
     }
   }
 
-  async function consentAndSendChat() {
+  async function consentAndRunConnectionTest() {
     if (!chatDisclosure || !previewMatches) return;
-    const identity = chatDisclosure.identity;
+    const { identity } = chatDisclosure;
     const request = JSON.stringify(chatDisclosure.request);
+    const selectionId = state?.model?.selectionId;
     setChatBusy(true);
     try {
       const authorized = await action("chat.authorize", { identity });
@@ -831,37 +1365,86 @@ function App() {
         authorized.chatDisclosure.identity !== identity ||
         JSON.stringify(authorized.chatDisclosure.request) !== request
       ) {
-        setError("披露已变化，请重新预览并授权。");
+        setError("连接检查的请求已变化，请重新预览并授权。");
         return;
       }
-      submittedChat.current = {
-        messages: JSON.stringify(chatDisclosure.request.messages),
-        input: chatInput,
-      };
-      setChatGenerating(true);
-      const result = await action("chat.generate", { identity }, true);
-      if (result) setChatInput("");
-      else if (conversationChat.current) {
-        conversationChat.current = false;
-        submittedChat.current = null;
-        setConversation((messages) => [
-          ...messages,
-          { role: "assistant", content: "真实模型对话未完成，请查看错误后重试。" },
-        ]);
-      }
+      chatCancelRequested.current = false;
+      setChatGenerating("test");
+      const result = await action("chat.generate", { identity }, true, chatCancelRequested);
+      setTestResult({
+        selectionId,
+        status:
+          result?.chat?.status === "completed"
+            ? "completed"
+            : chatCancelRequested.current
+              ? "cancelled"
+              : "failed",
+      });
     } finally {
-      setChatGenerating(false);
+      setChatGenerating(null);
       setChatBusy(false);
     }
   }
+
+  function cancelChat() {
+    chatCancelRequested.current = !!chatGenerating;
+    void action("chat.cancel", {});
+  }
+  const stopAction =
+    state?.execution.status === "running"
+      ? "execution.cancel"
+      : reviewRunning
+        ? "review.cancel"
+        : state?.planningRunning
+          ? "planning.stop"
+          : state?.chat?.status === "running"
+            ? "chat.cancel"
+            : null;
+  const stopTask = useCallback(async () => {
+    if (!stopAction || stopInFlight.current) return;
+    stopInFlight.current = true;
+    setStopping(true);
+    if (stopAction === "chat.cancel") chatCancelRequested.current = true;
+    if (stopAction === "planning.stop") planningStopRequested.current = true;
+    try {
+      const result = await action(stopAction, {}, true);
+      if (result && stopAction === "planning.stop" && !result.planningRunning)
+        setConversation((messages) => [
+          ...messages,
+          { role: "assistant", content: "已停止规划。" },
+        ]);
+    } finally {
+      stopInFlight.current = false;
+      setStopping(false);
+    }
+  }, [action, stopAction]);
+  useEffect(() => {
+    if (!stopAction) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.repeat ||
+        document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')
+      )
+        return;
+      event.preventDefault();
+      void stopTask();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stopAction, stopTask]);
   const canSend =
     !!token &&
     !busy &&
     !chatBusy &&
     !chatRunning &&
-    !chatDisclosure &&
-    !analysisRunning &&
+    !runningAnalysis &&
     !planningBusy &&
+    !stopAction &&
+    !stopping &&
     !!conversationInput.trim();
 
   return (
@@ -872,49 +1455,314 @@ function App() {
             <div className="brand-mark" aria-hidden="true">
               L
             </div>
-            <h1>Lorelum Judge</h1>
-            <span className="brand-divider">/</span>
-            <span className="brand-subtitle">本地工作区</span>
+            <div>
+              <h1>Lorelum Judge</h1>
+              <span className="brand-subtitle">本地工作区</span>
+            </div>
           </div>
-          <span className="state">
+          <span className="state" data-active={!!stopAction}>
             <span className="state-dot" />
-            {state ? `会话 ${state.execution.status}` : "正在连接"}
+            {state ? (stopAction ? "任务运行中" : "就绪") : "正在连接"}
           </span>
+          <aside aria-label="工作区设置">
+            <Button size="sm" variant="flat" onClick={() => modelDialog.current?.showModal()}>
+              模型设置
+            </Button>
+            <dialog
+              ref={modelDialog}
+              className="settings-dialog"
+              aria-labelledby="model-title"
+              onClose={() => {
+                setSettingsError("");
+                setApiKey("");
+              }}
+            >
+              <div className="settings-heading">
+                <h2 id="model-title">模型设置</h2>
+                <span>
+                  {state?.model?.mode === "configured"
+                    ? `当前：${state.model.config?.model ?? "已配置"}`
+                    : state?.model?.mode === "offline"
+                      ? "离线演示"
+                      : "未配置"}
+                </span>
+                <Button size="sm" variant="flat" onClick={() => modelDialog.current?.close()}>
+                  关闭
+                </Button>
+              </div>
+              <Card className="section">
+                {settingsError && (
+                  <p role="alert" className="notice error">
+                    {settingsError}
+                  </p>
+                )}
+                <label className="field">
+                  OpenAI-compatible API Base URL
+                  <Input
+                    value={endpoint}
+                    onChange={(event) => setEndpoint(event.target.value)}
+                    placeholder="https://api.example.com/v1"
+                  />
+                </label>
+                <p className="muted">
+                  保留服务商要求的路径前缀（如 /v1）；应用会自动追加 /chat/completions。
+                </p>
+                <label className="field">
+                  模型名称
+                  <Input value={modelName} onChange={(event) => setModelName(event.target.value)} />
+                </label>
+                <label className="field">
+                  API 密钥（可留空，仅保存在宿主内存）
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    value={apiKey}
+                    onChange={(event) => setApiKey(event.target.value)}
+                  />
+                </label>
+                <Button
+                  disabled={!token || busy || chatBusy || !endpoint.trim() || !modelName.trim()}
+                  onClick={() => {
+                    const credential = apiKey;
+                    setApiKey("");
+                    void action("model.configure", {
+                      endpoint: endpoint.trim(),
+                      model: modelName.trim(),
+                      apiKey: credential,
+                    });
+                  }}
+                >
+                  保存并选择模型
+                </Button>
+                <Button
+                  variant="flat"
+                  disabled={
+                    !token ||
+                    busy ||
+                    chatBusy ||
+                    chatRunning ||
+                    !!runningAnalysis ||
+                    state?.model?.mode !== "configured"
+                  }
+                  onClick={() => {
+                    setTestResult(null);
+                    setChatBusy(true);
+                    void action("chat.preview", { messages: connectionTestMessages }).finally(() =>
+                      setChatBusy(false),
+                    );
+                  }}
+                >
+                  预览连接检查
+                </Button>
+                {chatDisclosure && (
+                  <div className="chat-disclosure">
+                    <h3>连接检查预览</h3>
+                    {previewMatches ? (
+                      <>
+                        <p className="muted">接收方：{chatDisclosure.recipient}</p>
+                        <DisclosureView value={chatDisclosure.request} />
+                        <div className="row">
+                          <Button
+                            disabled={busy || chatBusy || chatRunning || !!runningAnalysis}
+                            onClick={() => void consentAndRunConnectionTest()}
+                          >
+                            同意并检查
+                          </Button>
+                          <Button variant="flat" disabled={busy || chatBusy} onClick={cancelChat}>
+                            取消检查
+                          </Button>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <p className="muted">这不是固定测试消息，请取消并重新预览。</p>
+                        <Button variant="flat" disabled={busy || chatBusy} onClick={cancelChat}>
+                          取消旧请求
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )}
+                {chatGenerating === "test" && (
+                  <div className="row">
+                    <span className="muted" role="status">
+                      正在检查连接…
+                    </span>
+                    <Button variant="flat" color="danger" disabled={busy} onClick={cancelChat}>
+                      取消连接检查
+                    </Button>
+                  </div>
+                )}
+                {testResult && testResult.selectionId === state?.model?.selectionId && (
+                  <p
+                    role="status"
+                    className={testResult.status === "failed" ? "notice error" : "muted"}
+                  >
+                    {testResult.status === "completed"
+                      ? "连接检查完成，模型服务已响应。"
+                      : testResult.status === "cancelled"
+                        ? "已取消连接检查。"
+                        : "连接检查未完成。请检查模型设置后重试。"}
+                  </p>
+                )}
+                <Button
+                  variant="flat"
+                  onClick={() => void action("model.configured", {})}
+                  disabled={busy}
+                >
+                  使用宿主配置的模型
+                </Button>
+                <details>
+                  <summary>离线演示（不调用真实模型）</summary>
+                  <p className="muted">
+                    仅用于可重复验收：将指定文件替换为以下完整文本，不理解自然语言，不代表真实模型效果。执行仍需审核计划和权限。
+                  </p>
+                  <label className="field">
+                    目标文件相对路径
+                    <Input
+                      value={offlineTarget}
+                      onChange={(event) => setOfflineTarget(event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    替换后的完整文本
+                    <Textarea
+                      value={offlineReplacement}
+                      onChange={(event) => setOfflineReplacement(event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    检查说明
+                    <Input
+                      value={offlineCheck}
+                      onChange={(event) => setOfflineCheck(event.target.value)}
+                    />
+                  </label>
+                  <Button
+                    variant="flat"
+                    disabled={busy || !offlineTarget.trim()}
+                    onClick={() => {
+                      void action("model.offline", {
+                        targetPath: offlineTarget,
+                        replacement: offlineReplacement,
+                        checkDescription: offlineCheck,
+                      }).then((result) => {
+                        if (result) {
+                          setReadPaths(offlineTarget);
+                          setWritePaths(offlineTarget);
+                          setArgs(offlineTarget);
+                        }
+                      });
+                    }}
+                  >
+                    选择离线演示
+                  </Button>
+                </details>
+              </Card>
+            </dialog>
+            {planningMode && executionReview && (
+              <>
+                <Button size="sm" variant="flat" onClick={() => projectDialog.current?.showModal()}>
+                  项目设置
+                </Button>
+                <dialog
+                  ref={projectDialog}
+                  className="settings-dialog"
+                  aria-labelledby="project-title"
+                  onClose={() => {
+                    setSettingsError("");
+                    if (!state?.workspace) setExecutionReview(false);
+                  }}
+                >
+                  <div className="settings-heading">
+                    <h2 id="project-title">项目设置</h2>
+                    <Button size="sm" variant="flat" onClick={() => projectDialog.current?.close()}>
+                      关闭
+                    </Button>
+                  </div>
+                  <Card className="section">
+                    <h2>项目文件夹</h2>
+                    {settingsError && (
+                      <p role="alert" className="notice error">
+                        {settingsError}
+                      </p>
+                    )}
+                    {state?.workspace && <p className="muted">更换项目会清除当前执行准备。</p>}
+                    <p className="notice">
+                      发现会列出 Git
+                      已跟踪、未跟踪和忽略文件的路径。请先排除凭据、密钥及其他敏感文件；发现不会发送内容给模型。
+                    </p>
+                    <label className="field">
+                      项目路径（支持 WSL 路径及 Windows 盘符路径）
+                      <Input
+                        value={root}
+                        onChange={(event) => setRoot(event.target.value)}
+                        placeholder="例如 E:\project 或 /home/user/project"
+                      />
+                    </label>
+                    <details>
+                      <summary>排除敏感文件（选择项目前设置）</summary>
+                      <label className="field">
+                        排除相对路径（每行一个）
+                        <Textarea
+                          value={excluded}
+                          onChange={(event) => setExcluded(event.target.value)}
+                          placeholder=".env"
+                        />
+                      </label>
+                    </details>
+                    <Button
+                      disabled={!token || busy || !root.trim()}
+                      onClick={() => void discover()}
+                    >
+                      选择项目
+                    </Button>
+                    {state?.workspace && <p className="muted">已选择：{state.workspace.root}</p>}
+                  </Card>
+                </dialog>
+              </>
+            )}
+          </aside>
         </header>
         {error && (
           <p role="alert" className="notice error">
             {error}
           </p>
         )}
-        <div className="chat-layout">
+        <main>
           <Card className="section conversation">
             <div className="conversation-heading">
-              <span>对话</span>
-              <span className="privacy-note">本地会话</span>
-            </div>
-            <div className="row feature-choices">
-              {(
-                [
-                  ["evaluation", "代码 / PR 评价"],
-                  ["suggestions", "修改建议"],
-                  ["planning", "修改计划与执行"],
-                ] as const
-              ).map(([key, label]) => (
+              <div className="conversation-mode">
                 <Button
-                  key={key}
-                  aria-pressed={feature === key}
-                  variant={feature === key ? "solid" : "flat"}
-                  onClick={() => setFeature(key)}
+                  size="sm"
+                  aria-pressed={!planningMode}
+                  variant={planningMode ? "flat" : "solid"}
+                  onClick={() => setPlanningMode(false)}
                 >
-                  {label}
+                  对话
                 </Button>
-              ))}
+                <Button
+                  size="sm"
+                  aria-pressed={planningMode}
+                  variant={planningMode ? "solid" : "flat"}
+                  onClick={() => setPlanningMode(true)}
+                >
+                  修改计划与执行
+                </Button>
+              </div>
+              {planningMode && state?.plan && (
+                <Button
+                  size="sm"
+                  variant="flat"
+                  aria-pressed={newPlan}
+                  disabled={busy || planningBusy}
+                  onClick={() => setNewPlan((selected) => !selected)}
+                >
+                  {newPlan ? "取消新计划" : "新计划"}
+                </Button>
+              )}
             </div>
-            {!state?.model && (
-              <p className="notice model-notice">
-                请先在模型设置中选择真实模型或离线演示。配置本身不会发送请求。
-              </p>
-            )}
+            {!state?.model && <p className="notice model-notice">请先在模型设置中选择模型。</p>}
             <div
               className={`messages${conversation.length ? " has-messages" : ""}`}
               aria-live="polite"
@@ -922,11 +1770,7 @@ function App() {
             >
               {conversation.length === 0 && (
                 <div className="empty-chat">
-                  <div className="empty-icon" aria-hidden="true">
-                    L
-                  </div>
-                  <h3>有什么可以帮你？</h3>
-                  <p>发送代码、PR 链接或你想完成的修改。</p>
+                  <h3>{planningMode ? "想怎么改？" : "有什么可以帮你？"}</h3>
                 </div>
               )}
               {conversation.map((message, index) => (
@@ -945,215 +1789,41 @@ function App() {
                     >
                       {message.content}
                     </Message.Content>
+                    {message.analysis && <AnalysisDetails result={message.analysis} />}
+                    {message.diagnostic && <ReviewDiagnostic text={message.diagnostic} />}
                     {message.role === "assistant" && message.label && (
                       <Message.Actions>
                         <Message.Copy value={message.content} />
                       </Message.Actions>
                     )}
                   </Message>
+                  {activityAfter === index && activity}
                 </div>
               ))}
-            </div>
-            <div className="composer">
-              <p className="muted">
-                {feature === "evaluation"
-                  ? "发送含 GitHub PR 链接的自然语言，或用代码块提供代码。PR 会读取公开信息及相关仓库内容；私有仓库认证暂未接入。"
-                  : feature === "suggestions"
-                    ? "发送消息以根据当前真实评价生成建议；此接口不接收自定义指导，不会修改代码。"
-                    : "描述修改需求或提供公开 GitHub PR 链接；输入 PR 将创建独立计划，不携带先前对话或评价。PR 及其讨论仅作参考，不会自动更新 PR。已有计划时普通消息用于调整，发送前仍需单独授权。实际执行须选择本地项目并独立授权。"}
-              </p>
-              <PromptInput
-                variant="flat"
-                className="prompt-surface"
-                submitDisabled={!canSend}
-                onSubmit={() => void sendConversation()}
-              >
-                <label className="prompt-label" htmlFor="conversation-message">
-                  消息
-                </label>
-                <PromptInput.Textarea
-                  id="conversation-message"
-                  aria-label="消息"
-                  value={conversationInput}
-                  onChange={(event) => setConversationInput(event.target.value)}
-                  placeholder={
-                    feature === "evaluation"
-                      ? "请审核 https://github.com/owner/repo/pull/123，重点关注安全性"
-                      : feature === "suggestions"
-                        ? "请根据当前评价生成修改建议"
-                        : "请描述希望如何修改"
-                  }
-                />
-                {feature === "evaluation" && (
-                  <details>
-                    <summary>代码输入选项</summary>
-                    <label className="check">
-                      <input
-                        type="checkbox"
-                        checked={explicitSnippet}
-                        onChange={(event) => setExplicitSnippet(event.target.checked)}
-                      />
-                      整条消息是代码材料
-                    </label>
-                  </details>
-                )}
-                {feature === "planning" && state?.plan && (
-                  <label className="check">
-                    <input
-                      type="checkbox"
-                      checked={newPlan}
-                      disabled={busy || planningBusy}
-                      onChange={(event) => setNewPlan(event.target.checked)}
-                    />
-                    下次发送新建计划，替换当前计划（保留对话记录）
-                  </label>
-                )}
-                {feature === "planning" && (
-                  <details>
-                    <summary>添加新计划参考资料（可选）</summary>
-                    <label className="field">
-                      新建计划时使用的参考资料（发送前会完整展示；调整现有计划请在消息中提供）
-                      <Textarea
-                        value={materials}
-                        onChange={(event) => {
-                          materialsFresh.current = true;
-                          materialsTarget.current = null;
-                          setMaterials(event.target.value);
-                        }}
-                      />
-                    </label>
-                  </details>
-                )}
-                <div className="row">
-                  <PromptInput.Submit aria-label="发送" size="sm">
-                    发送
-                  </PromptInput.Submit>
-                  <span className="muted">Enter 发送 · Shift+Enter 换行</span>
-                  {chatRunning && chatInput !== "连接检查：请回复“连接成功”。" && (
-                    <Button
-                      variant="flat"
-                      color="danger"
-                      onClick={() => {
-                        conversationChat.current = false;
-                        void action("chat.cancel", {});
-                        setConversation((messages) => [
-                          ...messages,
-                          { role: "assistant", content: "已取消普通对话请求。" },
-                        ]);
-                      }}
-                    >
-                      取消对话
-                    </Button>
-                  )}
-                  {analysisRunning && (
-                    <Button
-                      variant="flat"
-                      color="danger"
-                      onClick={() =>
-                        void action(
-                          `${analysisBusy ?? (state?.evaluation.status === "running" ? "evaluation" : "suggestions")}.cancel`,
-                          {},
-                        )
-                      }
-                    >
-                      取消生成
-                    </Button>
-                  )}
-                </div>
-              </PromptInput>
-            </div>
-            {(["evaluation", "suggestions"] as const).map((kind) => {
-              const result = state?.[kind];
-              if (!result || result.status === "idle") return null;
-              return (
-                <details className="result-panel" key={kind}>
-                  <summary>
-                    宿主当前{kind === "evaluation" ? "评价" : "建议"}状态 · {result.status}
-                    （不一定对应最近发送的消息）
-                  </summary>
-                  {result.text && <p className="result-text">{result.text}</p>}
-                  {result.report !== null && <DisclosureView value={result.report} />}
-                  {result.issues !== null && <DisclosureView value={result.issues} />}
-                </details>
-              );
-            })}
-            {chatDisclosure && previewMatches && (
-              <div className="chat-disclosure">
-                <h3>本次发送披露</h3>
-                <p className="muted">
-                  接收方：{chatDisclosure.recipient} · 模式：{chatDisclosure.mode}
+              {activityAfter === null && activity}
+              {chatGenerating === "ordinary" && !runningAnalysis && (
+                <p className="review-activity" role="status">
+                  等待模型回复
                 </p>
-                <p className="muted">以下为完整消息和有效配置；请确认不含不愿发送的敏感内容。</p>
-                <DisclosureView value={chatDisclosure.request} />
-                <details>
-                  <summary>查看原始请求</summary>
-                  <pre className="data">{pretty(chatDisclosure.request)}</pre>
-                </details>
-                <div className="row">
-                  <Button onClick={() => void consentAndSendChat()} disabled={busy || chatBusy}>
-                    同意并发送
-                  </Button>
+              )}
+              {stopAction && (
+                <div className="task-control">
                   <Button
+                    type="button"
+                    size="sm"
                     variant="flat"
-                    disabled={busy || chatBusy}
-                    onClick={() => {
-                      conversationChat.current = false;
-                      void action("chat.cancel", {});
-                    }}
+                    aria-keyshortcuts="Escape"
+                    disabled={stopping}
+                    onClick={() => void stopTask()}
                   >
-                    取消本次请求
+                    {stopping ? "正在停止…" : "停止"}
                   </Button>
+                  <kbd>Esc</kbd>
                 </div>
-              </div>
-            )}
-            {chatDisclosure && !previewMatches && (
-              <div className="notice">
-                消息已变化或页面已刷新，请取消旧请求并重新预览。
-                <Button
-                  variant="flat"
-                  disabled={busy || chatBusy}
-                  onClick={() => {
-                    conversationChat.current = false;
-                    void action("chat.cancel", {});
-                  }}
-                >
-                  取消旧请求
-                </Button>
-              </div>
-            )}
-            {(state?.disclosure || (feature === "planning" && state?.plan) || planningBusy) && (
+              )}
+            </div>
+            {planningMode && (state?.disclosure || state?.plan || planningBusy) && (
               <Card className="section workflow-card">
-                <h2>03 · 计划和披露</h2>
-                <p className="muted">
-                  先查看本次接收方、任务、资料、旧计划和修改意见，再单独授权请求。新版本使旧确认失效；模型提出的标准仅为提议。
-                </p>
-                {state?.plan && (
-                  <>
-                    <label className="field">
-                      要求调整的意见
-                      <Textarea
-                        value={instructions}
-                        disabled={busy || planningBusy}
-                        onChange={(event) => {
-                          setInstructions(event.target.value);
-                          if (state.disclosure) {
-                            void action("planning.revokeDisclosure", {});
-                          }
-                        }}
-                      />
-                    </label>
-                    <Button
-                      variant="flat"
-                      disabled={busy || planningBusy || planDirty || !instructions.trim()}
-                      onClick={() => {
-                        setPlanDirty(false);
-                        void action("planning.preview", { instructions });
-                      }}
-                    >
-                      预览调整请求
-                    </Button>
-                  </>
-                )}
                 {planningBusy && (
                   <p role="status" className="muted">
                     正在生成计划，请稍候…
@@ -1161,378 +1831,380 @@ function App() {
                 )}
                 {state?.disclosure && (
                   <>
+                    <h3>{state.plan ? "修订计划" : "拟定计划"}</h3>
                     <p className="muted">
-                      接收方：{state.disclosure.recipient} ·{" "}
-                      {state.disclosure.authorized ? "已授权该次请求" : "尚未授权"}
+                      {state.disclosure.mode === "offline"
+                        ? "使用离线演示，不向外发送内容。"
+                        : `将把这次意见和相关资料发送给 ${state.disclosure.recipient}。这一步只生成计划，不修改代码。`}
                     </p>
-                    <DisclosureView value={state.disclosure.request} />
                     <details>
-                      <summary>查看原始请求</summary>
-                      <pre className="data">{pretty(state.disclosure.request)}</pre>
+                      <summary>查看本次发送的完整内容</summary>
+                      <DisclosureView value={state.disclosure.request} />
                     </details>
                     <Button
-                      disabled={busy || planningBusy || planDirty}
+                      disabled={busy || planningBusy}
                       onClick={() => void consentAndGeneratePlan()}
                     >
-                      同意本次发送并生成计划
+                      {state.plan ? "发送意见并修订计划" : "发送意见并拟定计划"}
                     </Button>
                   </>
                 )}
                 {state?.plan && (
                   <>
                     <p className="muted">
-                      版本 {state.plan.revision} · {state.plan.status} ·{" "}
-                      {state.plan.acceptanceProposed ? "完成标准为模型提议" : "完成标准来自任务"}
+                      第 {state.plan.revision} 版 ·{" "}
+                      {state.plan.status === "draft"
+                        ? "待你决定"
+                        : state.plan.eligible
+                          ? "已确认"
+                          : "已失效或撤回"}
                     </p>
-                    <h3>目标</h3>
-                    <p>{state.plan.plan.goal}</p>
-                    <h3>完成标准</h3>
-                    <ul>
-                      {state.plan.plan.task.acceptance.map((item) => (
-                        <li key={item.id}>
-                          {item.id}：{item.text}（来源：{item.source.origin} / {item.source.ref}）
-                        </li>
-                      ))}
-                    </ul>
-                    <h3>范围</h3>
-                    <ul>
-                      {state.plan.plan.scope.map((item) => (
-                        <li key={item}>{item}</li>
-                      ))}
-                    </ul>
-                    <h3>步骤</h3>
-                    <ul>
-                      {state.plan.plan.steps.map((item) => (
-                        <li key={item.id}>
-                          {item.description}（对应：{item.acceptanceIds.join("、")}）
-                        </li>
-                      ))}
-                    </ul>
-                    <h3>检查</h3>
-                    <ul>
-                      {state.plan.plan.checks.map((item) => (
-                        <li key={item.id}>
-                          {item.description}（对应：{item.acceptanceIds.join("、")}）
-                        </li>
-                      ))}
-                    </ul>
-                    <h3>不包含 / 待澄清</h3>
-                    <p>
-                      {[...state.plan.plan.nonGoals, ...state.plan.plan.missing].join("；") || "无"}
-                    </p>
-                    {state.plan.plan.conflicts.length > 0 && (
-                      <>
-                        <h3>待解决冲突</h3>
-                        <ul>
-                          {state.plan.plan.conflicts.map((item) => (
-                            <li key={`${item.description}:${item.sourceIds.join(",")}`}>
-                              {item.description}（来源：{item.sourceIds.join("、")}）
-                            </li>
-                          ))}
-                        </ul>
-                      </>
-                    )}
                     <details>
-                      <summary>查看完整计划</summary>
+                      <summary>查看范围、完成标准与完整计划</summary>
+                      <h3>完成标准{state.plan.acceptanceProposed ? "（提议）" : ""}</h3>
+                      <ul>
+                        {state.plan.plan.task.acceptance.map((item) => (
+                          <li key={item.id}>{item.text}</li>
+                        ))}
+                      </ul>
                       <pre className="data">{pretty(state.plan.plan)}</pre>
                     </details>
                     <div className="row">
                       <Button
-                        onClick={() =>
-                          void action("planning.confirm", {
+                        variant="flat"
+                        onClick={() => {
+                          const plan = state.plan;
+                          if (plan)
+                            void navigator.clipboard
+                              .writeText(portablePlan(plan))
+                              .catch(() => setError("无法访问剪贴板。可展开完整计划后手动复制。"));
+                        }}
+                      >
+                        复制计划
+                      </Button>
+                      <Button
+                        onClick={async () => {
+                          const confirmed = await action("planning.confirm", {
                             identity: state.plan?.identity,
                             revision: state.plan?.revision,
-                          })
+                          });
+                          if (confirmed?.plan?.eligible)
+                            setConversation((messages) => [
+                              ...messages,
+                              {
+                                role: "assistant",
+                                content:
+                                  "计划已确认。还没有改动代码；可以继续审核执行，也可以回复修改意见。",
+                              },
+                            ]);
+                        }}
+                        disabled={
+                          busy ||
+                          planningBusy ||
+                          !!state.disclosure ||
+                          state.plan.status !== "draft"
                         }
-                        disabled={busy || planDirty || state.plan.status !== "draft"}
                       >
-                        确认此版本计划
+                        同意此计划
                       </Button>
                       <Button
                         variant="flat"
                         color="danger"
-                        onClick={() => void action("planning.reject", {})}
+                        onClick={async () => {
+                          const rejected = await action("planning.reject", {});
+                          if (rejected) {
+                            setExecutionReview(false);
+                            setConversation((messages) => [
+                              ...messages,
+                              {
+                                role: "assistant",
+                                content: "这版不执行。直接回复你不同意的地方，我会按你的意见调整。",
+                              },
+                            ]);
+                          }
+                        }}
                         disabled={busy}
                       >
-                        拒绝 / 撤销计划
+                        {state.plan.eligible ? "撤回同意" : "拒绝此计划"}
                       </Button>
                     </div>
+                    {state.plan.eligible && !state.disclosure && (
+                      <Button onClick={() => setExecutionReview(true)}>在此执行</Button>
+                    )}
                   </>
                 )}
               </Card>
             )}
-            {feature === "planning" && !planDirty && state?.plan?.eligible && (
-              <Card className="section workflow-card">
-                <h2>04 · 审核执行权限</h2>
-                <p className="muted">
-                  计划确认不授权执行。填写具体文件和命令；命令在隔离副本中执行，读取整个副本。配置改变后须重新生成提案并审核。
-                </p>
-                <p className="muted">
-                  分别勾选模型在候选副本中可读取、可修改的具体文件，初始不授予任何文件权限。检查命令可读取整个候选副本。
-                </p>
-                <div className="path-list">
-                  {state.workspace?.candidates
-                    .filter((candidate) => !candidate.exclusionReason)
-                    .map((candidate) => (
-                      <div className="permission-path" key={candidate.path}>
-                        <span>{candidate.path}</span>
-                        {(
-                          [
-                            ["读取", readPaths, setReadPaths],
-                            ["写入", writePaths, setWritePaths],
-                          ] as const
-                        ).map(([label, value, setter]) => (
-                          <label className="check" key={label}>
-                            <input
-                              type="checkbox"
-                              checked={lines(value).includes(candidate.path)}
-                              onChange={(event) => {
-                                const paths = lines(value).filter(
-                                  (path) => path !== candidate.path,
-                                );
-                                if (event.target.checked) paths.push(candidate.path);
-                                setter(paths.join("\n"));
-                              }}
-                            />
-                            {label}
-                          </label>
-                        ))}
-                      </div>
-                    ))}
-                </div>
-                <details>
-                  <summary>手动指定其他相对路径及命令可写子目录</summary>
-                  <label className="field">
-                    可读取文件（每行一个）
-                    <Textarea
-                      value={readPaths}
-                      onChange={(event) => setReadPaths(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    可写文件（每行一个）
-                    <Textarea
-                      value={writePaths}
-                      onChange={(event) => setWritePaths(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    命令可写子目录（每行一个，可留空）
-                    <Textarea
-                      value={writablePaths}
-                      onChange={(event) => setWritablePaths(event.target.value)}
-                    />
-                  </label>
-                </details>
-                <p className="muted">
-                  请选择真实的检查程序和参数；同一命令将用于计划中的每项独立检查。运行后才会显示实际结果，不代表模型已经执行过检查。
-                </p>
-                <div className="grid2">
-                  <label className="field">
-                    检查程序绝对路径
-                    <Input
-                      value={executable}
-                      onChange={(event) => setExecutable(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    工作目录
-                    <Input value={cwd} onChange={(event) => setCwd(event.target.value)} />
-                  </label>
-                </div>
-                <label className="field">
-                  命令参数（每行一个参数；不经过 shell）
-                  <Textarea value={args} onChange={(event) => setArgs(event.target.value)} />
-                </label>
-                <p className="muted">
-                  资源限制：总计 {seconds} 秒、单命令 {commandSeconds} 秒；最多模型调用 {maxCalls}{" "}
-                  次、动作 {maxActions} 次、命令 {maxCommands} 次，输出 {maxOutput} 字节。
-                </p>
-                <details>
-                  <summary>调整资源限制</summary>
+            {planningMode &&
+              executionReview &&
+              !!state?.workspace &&
+              !state?.disclosure &&
+              state?.plan?.eligible && (
+                <Card className="section workflow-card">
+                  <h2>审核执行权限</h2>
+                  <p className="muted">勾选允许读写的文件。检查命令可读取整个隔离副本。</p>
+                  <div className="path-list">
+                    {state.workspace?.candidates
+                      .filter((candidate) => !candidate.exclusionReason)
+                      .map((candidate) => (
+                        <div className="permission-path" key={candidate.path}>
+                          <span>{candidate.path}</span>
+                          {(
+                            [
+                              ["读取", readPaths, setReadPaths],
+                              ["写入", writePaths, setWritePaths],
+                            ] as const
+                          ).map(([label, value, setter]) => (
+                            <label className="check" key={label}>
+                              <input
+                                type="checkbox"
+                                checked={lines(value).includes(candidate.path)}
+                                onChange={(event) => {
+                                  const paths = lines(value).filter(
+                                    (path) => path !== candidate.path,
+                                  );
+                                  if (event.target.checked) paths.push(candidate.path);
+                                  setter(paths.join("\n"));
+                                }}
+                              />
+                              {label}
+                            </label>
+                          ))}
+                        </div>
+                      ))}
+                  </div>
+                  <details>
+                    <summary>手动指定其他相对路径及命令可写子目录</summary>
+                    <label className="field">
+                      可读取文件（每行一个）
+                      <Textarea
+                        value={readPaths}
+                        onChange={(event) => setReadPaths(event.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      可写文件（每行一个）
+                      <Textarea
+                        value={writePaths}
+                        onChange={(event) => setWritePaths(event.target.value)}
+                      />
+                    </label>
+                    <label className="field">
+                      命令可写子目录（每行一个，可留空）
+                      <Textarea
+                        value={writablePaths}
+                        onChange={(event) => setWritablePaths(event.target.value)}
+                      />
+                    </label>
+                  </details>
+                  <p className="muted">
+                    请选择真实的检查程序和参数；同一命令将用于计划中的每项独立检查。运行后才会显示实际结果，不代表模型已经执行过检查。
+                  </p>
                   <div className="grid2">
                     <label className="field">
-                      总时间 / 秒
+                      检查程序绝对路径
                       <Input
-                        type="number"
-                        value={seconds}
-                        onChange={(event) => setSeconds(event.target.value)}
+                        value={executable}
+                        onChange={(event) => setExecutable(event.target.value)}
                       />
                     </label>
                     <label className="field">
-                      单命令时间 / 秒
-                      <Input
-                        type="number"
-                        value={commandSeconds}
-                        onChange={(event) => setCommandSeconds(event.target.value)}
-                      />
-                    </label>
-                    <label className="field">
-                      模型调用次数
-                      <Input
-                        type="number"
-                        value={maxCalls}
-                        onChange={(event) => setMaxCalls(event.target.value)}
-                      />
-                    </label>
-                    <label className="field">
-                      动作次数
-                      <Input
-                        type="number"
-                        value={maxActions}
-                        onChange={(event) => setMaxActions(event.target.value)}
-                      />
-                    </label>
-                    <label className="field">
-                      命令次数
-                      <Input
-                        type="number"
-                        value={maxCommands}
-                        onChange={(event) => setMaxCommands(event.target.value)}
-                      />
-                    </label>
-                    <label className="field">
-                      输出预算 / 字节
-                      <Input
-                        type="number"
-                        value={maxOutput}
-                        onChange={(event) => setMaxOutput(event.target.value)}
-                      />
+                      工作目录
+                      <Input value={cwd} onChange={(event) => setCwd(event.target.value)} />
                     </label>
                   </div>
-                </details>
-                <p className="muted">
-                  数据披露项：真实模型可能产生费用；此处不能保证硬费用、内存或文件读写字节上限。不支持联网安装。
-                </p>
-                {Object.entries({
-                  plan: "计划",
-                  "file-content": "文件内容",
-                  "command-output": "命令输出",
-                  review: "评审资料",
-                }).map(([key, label]) => (
-                  <label className="check" key={key}>
-                    <input
-                      type="checkbox"
-                      checked={disclosures[key as keyof typeof disclosures]}
-                      onChange={(event) =>
-                        setDisclosures({ ...disclosures, [key]: event.target.checked })
-                      }
-                    />
-                    允许向选定模型披露{label}
+                  <label className="field">
+                    命令参数（每行一个参数；不经过 shell）
+                    <Textarea value={args} onChange={(event) => setArgs(event.target.value)} />
                   </label>
-                ))}
-                <div className="row">
-                  <Button
-                    variant="flat"
-                    onClick={() => void propose()}
-                    disabled={
-                      busy ||
-                      !state?.plan?.eligible ||
-                      !state.workspace ||
-                      (!!proposal &&
-                        proposalChanged &&
-                        ["proposed", "authorized", "running"].includes(state.execution.status))
-                    }
-                  >
-                    生成待审核提案
-                  </Button>
-                </div>
-                {proposal && (
-                  <>
-                    {proposalChanged && (
-                      <p className="notice">权限或命令已变化，请重新生成提案并审核。</p>
-                    )}
-                    <h3>当前提案与独立检查</h3>
-                    <p>
-                      模型可读取：{proposal.permission.readPaths.join("、") || "无"}；可修改：
-                      {proposal.permission.writePaths.join("、") || "无"}。
-                    </p>
-                    <p>
-                      命令可读取：{proposal.permission.commandReadPaths.join("、") || "无"}
-                      ；可写目录：{proposal.permission.writablePaths.join("、") || "无"}。
-                    </p>
-                    <p>
-                      接收方：{proposal.permission.modelRecipient}；允许披露：
-                      {proposal.permission.disclosures.join("、") || "无"}。
-                    </p>
-                    <p>独立检查命令：</p>
-                    <ul>
-                      {proposal.permission.commands.map((command) => (
-                        <li key={JSON.stringify(command)}>
-                          {JSON.stringify([command.executable, ...command.args])}（工作目录：
-                          {command.cwd}）
-                        </li>
-                      ))}
-                    </ul>
-                    <p>
-                      授权有效至：{new Date(proposal.permission.expiresAt).toLocaleString()}
-                      ；资源上限：
-                    </p>
-                    <DisclosureView value={proposal.permission.limits} />
-                    <details>
-                      <summary>查看原始提案</summary>
-                      <pre className="data">
-                        {pretty({
-                          permission: proposal.permission,
-                          verification: state?.execution.verification,
-                        })}
-                      </pre>
-                    </details>
-                    {Object.entries({
-                      files: "已审核文件读写范围",
-                      commands: "已审核具体命令与全副本读取",
-                      disclosure: "已审核接收方和分别列出的资料披露",
-                      limits: "已审核可实施资源上限、期限及费用风险",
-                    }).map(([key, label]) => (
-                      <label className="check" key={key}>
-                        <input
-                          type="checkbox"
-                          checked={approvals[key as keyof typeof approvals]}
-                          onChange={(event) =>
-                            setApprovals({ ...approvals, [key]: event.target.checked })
-                          }
+                  <p className="muted">
+                    资源限制：总计 {seconds} 秒、单命令 {commandSeconds} 秒；最多模型调用 {maxCalls}{" "}
+                    次、动作 {maxActions} 次、命令 {maxCommands} 次，输出 {maxOutput} 字节。
+                  </p>
+                  <details>
+                    <summary>调整资源限制</summary>
+                    <div className="grid2">
+                      <label className="field">
+                        总时间 / 秒
+                        <Input
+                          type="number"
+                          value={seconds}
+                          onChange={(event) => setSeconds(event.target.value)}
                         />
-                        {label}
                       </label>
-                    ))}
-                    <div className="row">
-                      <Button
-                        onClick={() =>
-                          void action("execution.authorize", {
-                            identity: proposal.identity,
-                            decisionRef: `local-user-${crypto.randomUUID()}`,
-                          })
-                        }
-                        disabled={busy || !ready || proposalChanged}
-                      >
-                        分别授权此提案
-                      </Button>
-                      <Button
-                        onClick={() => void action("execution.run", {}, true)}
-                        disabled={state?.execution.status !== "authorized" || proposalChanged}
-                      >
-                        开始受控执行
-                      </Button>
-                      <Button
-                        variant="flat"
-                        color="danger"
-                        onClick={() => void action("execution.cancel", {})}
-                        disabled={
-                          !state || !["authorized", "running"].includes(state.execution.status)
-                        }
-                      >
-                        撤销 / 停止
-                      </Button>
+                      <label className="field">
+                        单命令时间 / 秒
+                        <Input
+                          type="number"
+                          value={commandSeconds}
+                          onChange={(event) => setCommandSeconds(event.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        模型调用次数
+                        <Input
+                          type="number"
+                          value={maxCalls}
+                          onChange={(event) => setMaxCalls(event.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        动作次数
+                        <Input
+                          type="number"
+                          value={maxActions}
+                          onChange={(event) => setMaxActions(event.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        命令次数
+                        <Input
+                          type="number"
+                          value={maxCommands}
+                          onChange={(event) => setMaxCommands(event.target.value)}
+                        />
+                      </label>
+                      <label className="field">
+                        输出预算 / 字节
+                        <Input
+                          type="number"
+                          value={maxOutput}
+                          onChange={(event) => setMaxOutput(event.target.value)}
+                        />
+                      </label>
                     </div>
-                  </>
-                )}
-              </Card>
-            )}
+                  </details>
+                  <p className="muted">
+                    数据披露项：真实模型可能产生费用；此处不能保证硬费用、内存或文件读写字节上限。不支持联网安装。
+                  </p>
+                  {Object.entries({
+                    plan: "计划",
+                    "file-content": "文件内容",
+                    "command-output": "命令输出",
+                    review: "评审资料",
+                  }).map(([key, label]) => (
+                    <label className="check" key={key}>
+                      <input
+                        type="checkbox"
+                        checked={disclosures[key as keyof typeof disclosures]}
+                        onChange={(event) =>
+                          setDisclosures({ ...disclosures, [key]: event.target.checked })
+                        }
+                      />
+                      允许向选定模型披露{label}
+                    </label>
+                  ))}
+                  <div className="row">
+                    <Button
+                      variant="flat"
+                      onClick={() => void propose()}
+                      disabled={
+                        busy ||
+                        !state?.plan?.eligible ||
+                        !state.workspace ||
+                        (!!proposal &&
+                          proposalChanged &&
+                          ["proposed", "authorized", "running"].includes(state.execution.status))
+                      }
+                    >
+                      生成待审核提案
+                    </Button>
+                  </div>
+                  {proposal && (
+                    <>
+                      {proposalChanged && (
+                        <p className="notice">权限或命令已变化，请重新生成提案并审核。</p>
+                      )}
+                      <h3>当前提案与独立检查</h3>
+                      <p>
+                        模型可读取：{proposal.permission.readPaths.join("、") || "无"}；可修改：
+                        {proposal.permission.writePaths.join("、") || "无"}。
+                      </p>
+                      <p>
+                        命令可读取：{proposal.permission.commandReadPaths.join("、") || "无"}
+                        ；可写目录：{proposal.permission.writablePaths.join("、") || "无"}。
+                      </p>
+                      <p>
+                        接收方：{proposal.permission.modelRecipient}；允许披露：
+                        {proposal.permission.disclosures.join("、") || "无"}。
+                      </p>
+                      <p>独立检查命令：</p>
+                      <ul>
+                        {proposal.permission.commands.map((command) => (
+                          <li key={JSON.stringify(command)}>
+                            {JSON.stringify([command.executable, ...command.args])}（工作目录：
+                            {command.cwd}）
+                          </li>
+                        ))}
+                      </ul>
+                      <p>
+                        授权有效至：{new Date(proposal.permission.expiresAt).toLocaleString()}
+                        ；资源上限：
+                      </p>
+                      <DisclosureView value={proposal.permission.limits} />
+                      <details>
+                        <summary>查看原始提案</summary>
+                        <pre className="data">
+                          {pretty({
+                            permission: proposal.permission,
+                            verification: state?.execution.verification,
+                          })}
+                        </pre>
+                      </details>
+                      {Object.entries({
+                        files: "已审核文件读写范围",
+                        commands: "已审核具体命令与全副本读取",
+                        disclosure: "已审核接收方和分别列出的资料披露",
+                        limits: "已审核可实施资源上限、期限及费用风险",
+                      }).map(([key, label]) => (
+                        <label className="check" key={key}>
+                          <input
+                            type="checkbox"
+                            checked={approvals[key as keyof typeof approvals]}
+                            onChange={(event) =>
+                              setApprovals({ ...approvals, [key]: event.target.checked })
+                            }
+                          />
+                          {label}
+                        </label>
+                      ))}
+                      <div className="row">
+                        <Button
+                          onClick={() =>
+                            void action("execution.authorize", {
+                              identity: proposal.identity,
+                              decisionRef: `local-user-${crypto.randomUUID()}`,
+                            })
+                          }
+                          disabled={busy || !ready || proposalChanged}
+                        >
+                          分别授权此提案
+                        </Button>
+                        <Button
+                          onClick={() => void action("execution.run", {}, true)}
+                          disabled={state?.execution.status !== "authorized" || proposalChanged}
+                        >
+                          开始受控执行
+                        </Button>
+                        {state?.execution.status === "authorized" && (
+                          <Button
+                            variant="flat"
+                            color="danger"
+                            onClick={() => void action("execution.cancel", {})}
+                          >
+                            撤销授权
+                          </Button>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </Card>
+              )}
             {(state?.executionDisclosure ||
-              (feature === "planning" && (proposal || state?.execution.result))) && (
+              (planningMode && (proposal || state?.execution.result))) && (
               <Card className="section workflow-card">
                 <h2>{state?.executionDisclosure ? "审核本次模型请求" : `实时执行 · ${stream}`}</h2>
-                {feature === "planning" && (
+                {planningMode && (
                   <p className="muted">
                     状态：{state?.execution.status ?? "未知"}
                     。断线期间事件不回放；下方仅展示本次连接观察到的事件。
@@ -1654,241 +2326,46 @@ function App() {
                 <pre className="data">{state?.execution.result?.report?.diff ?? "未显示"}</pre>
               </Card>
             )}
-          </Card>
-          <aside className="stack">
-            <details className="settings-panel">
-              <summary>
-                模型设置{" "}
-                <span>
-                  {state?.model?.mode === "configured"
-                    ? modelName || "已配置"
-                    : state?.model?.mode === "offline"
-                      ? "离线演示"
-                      : "未配置"}
-                </span>
-              </summary>
-              <Card className="section">
-                <h2>真实模型设置</h2>
-                <p className="muted">
-                  模型：
-                  {state?.model ? `${state.model.recipient} · ${state.model.mode}` : "尚未选择"}
-                </p>
-                <label className="field">
-                  OpenAI-compatible endpoint
-                  <Input
-                    value={endpoint}
-                    onChange={(event) => setEndpoint(event.target.value)}
-                    placeholder="https://api.example.com/v1"
-                  />
+            <div className="composer">
+              <PromptInput
+                variant="flat"
+                className="prompt-surface"
+                submitDisabled={!canSend}
+                onSubmit={() => void sendConversation()}
+              >
+                <label className="prompt-label" htmlFor="conversation-message">
+                  消息
                 </label>
-                <label className="field">
-                  模型名称
-                  <Input value={modelName} onChange={(event) => setModelName(event.target.value)} />
-                </label>
-                <label className="field">
-                  API 密钥（可留空，仅保存在宿主内存）
-                  <Input
-                    type="password"
-                    autoComplete="off"
-                    value={apiKey}
-                    onChange={(event) => setApiKey(event.target.value)}
-                  />
-                </label>
-                <Button
-                  disabled={!token || busy || chatBusy || !endpoint.trim() || !modelName.trim()}
-                  onClick={() => {
-                    const credential = apiKey;
-                    setApiKey("");
-                    void action("model.configure", {
-                      endpoint: endpoint.trim(),
-                      model: modelName.trim(),
-                      apiKey: credential,
-                    });
-                  }}
-                >
-                  保存并选择模型
-                </Button>
-                <p className="muted">保存不会发送模型请求，更换模型会使相关授权失效。</p>
-                <Button
-                  variant="flat"
-                  disabled={
-                    !token || busy || chatBusy || chatRunning || state?.model?.mode !== "configured"
+                <PromptInput.Textarea
+                  id="conversation-message"
+                  aria-label="消息"
+                  value={conversationInput}
+                  onChange={(event) => setConversationInput(event.target.value)}
+                  placeholder={
+                    planningMode
+                      ? newPlan
+                        ? "描述新计划的目标"
+                        : state?.plan
+                          ? "继续聊聊这份计划"
+                          : "描述目标，也可以贴上代码、讨论或 PR"
+                      : "例如：评价这段代码，并给出修改建议"
                   }
-                  onClick={() => {
-                    conversationChat.current = false;
-                    setChatContext(chatMessages);
-                    const content = "连接检查：请回复“连接成功”。";
-                    setChatInput(content);
-                    setChatBusy(true);
-                    void action("chat.preview", {
-                      messages: [...chatMessages, { role: "user", content }],
-                    }).finally(() => setChatBusy(false));
-                  }}
-                >
-                  预览连接检查
-                </Button>
-                <p className="muted">
-                  检查会发送“连接检查：请回复‘连接成功’。”及现有聊天记录；须先查看完整披露并同意。
-                </p>
-                {chatRunning && chatInput === "连接检查：请回复“连接成功”。" && (
-                  <Button
-                    variant="flat"
-                    color="danger"
-                    onClick={() => void action("chat.cancel", {})}
-                  >
-                    取消连接检查
-                  </Button>
-                )}
-                {state?.chat?.status === "failed" &&
-                  chatInput === "连接检查：请回复“连接成功”。" && (
-                    <p className="notice error">连接检查失败，请检查配置后重新预览。</p>
-                  )}
-                {state?.chat?.status === "completed" &&
-                  chatMessages.at(-2)?.content === "连接检查：请回复“连接成功”。" && (
-                    <div className="result-panel">
-                      <h3>连接检查结果</h3>
-                      <p className="result-text">
-                        {chatMessages[chatMessages.length - 1]?.content}
-                      </p>
-                    </div>
-                  )}
-                <Button
-                  variant="flat"
-                  onClick={() => void action("model.configured", {})}
-                  disabled={busy}
-                >
-                  使用宿主配置的模型
-                </Button>
-                <details>
-                  <summary>离线演示（不调用真实模型）</summary>
-                  <p className="muted">
-                    仅用于可重复验收：将指定文件替换为以下完整文本，不理解自然语言，不代表真实模型效果。执行仍需审核计划和权限。
-                  </p>
-                  <label className="field">
-                    目标文件相对路径
-                    <Input
-                      value={offlineTarget}
-                      onChange={(event) => setOfflineTarget(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    替换后的完整文本
-                    <Textarea
-                      value={offlineReplacement}
-                      onChange={(event) => setOfflineReplacement(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    检查说明
-                    <Input
-                      value={offlineCheck}
-                      onChange={(event) => setOfflineCheck(event.target.value)}
-                    />
-                  </label>
-                  <Button
-                    variant="flat"
-                    disabled={busy || !offlineTarget.trim()}
-                    onClick={() => {
-                      void action("model.offline", {
-                        targetPath: offlineTarget,
-                        replacement: offlineReplacement,
-                        checkDescription: offlineCheck,
-                      }).then((result) => {
-                        if (result) {
-                          setReadPaths(offlineTarget);
-                          setWritePaths(offlineTarget);
-                          setArgs(offlineTarget);
-                        }
-                      });
-                    }}
-                  >
-                    选择离线演示
-                  </Button>
-                </details>
-              </Card>
-            </details>
-            {feature === "planning" && (
-              <details className="settings-panel project-panel">
-                <summary>
-                  项目设置 <span>{state?.workspace ? "已选择" : "执行时需要"}</span>
-                </summary>
-                <Card className="section">
-                  <h2>项目文件夹</h2>
-                  <p className="muted">只有实际执行时需要选择项目。选择后请重新生成并确认计划。</p>
-                  <p className="notice">
-                    发现会列出 Git
-                    已跟踪、未跟踪和忽略文件的路径。请先排除凭据、密钥及其他敏感文件；发现不会发送内容给模型。
-                  </p>
-                  <label className="field">
-                    项目路径（支持 WSL 路径及 Windows 盘符路径）
-                    <Input
-                      value={root}
-                      onChange={(event) => setRoot(event.target.value)}
-                      placeholder="例如 E:\project 或 /home/user/project"
-                    />
-                  </label>
-                  <details>
-                    <summary>排除敏感文件（选择项目前设置）</summary>
-                    <label className="field">
-                      排除相对路径（每行一个）
-                      <Textarea
-                        value={excluded}
-                        onChange={(event) => setExcluded(event.target.value)}
-                        placeholder=".env"
-                      />
-                    </label>
-                  </details>
-                  <Button disabled={!token || busy || !root.trim()} onClick={() => void discover()}>
-                    选择项目
-                  </Button>
-                  {state?.workspace && (
-                    <>
-                      <p className="muted">
-                        已选择：{state.workspace.root}
-                        。勾选的路径及其身份作为规划参考，不发送文件内容；重新选择项目后须重新规划。
-                      </p>
-                      <div className="path-list">
-                        {state.workspace.candidates
-                          .filter((candidate) => !candidate.exclusionReason)
-                          .map((candidate) => (
-                            <label className="check" key={candidate.path}>
-                              <input
-                                type="checkbox"
-                                checked={
-                                  selectedWorkspaceIdentity === state.workspace?.identity &&
-                                  selectedPaths.includes(candidate.path)
-                                }
-                                onChange={(event) => {
-                                  const checked = event.target.checked;
-                                  const workspaceIdentity = state.workspace?.identity;
-                                  if (!workspaceIdentity) return;
-                                  setSelectedPaths((current) => {
-                                    const selected =
-                                      selectedWorkspaceIdentity === workspaceIdentity
-                                        ? current
-                                        : [];
-                                    return checked
-                                      ? [...selected, candidate.path]
-                                      : selected.filter((path) => path !== candidate.path);
-                                  });
-                                  setSelectedWorkspaceIdentity(workspaceIdentity);
-                                  if (!planDirty && (state.plan || state.disclosure)) {
-                                    setPlanDirty(true);
-                                    void action("planning.revokeDisclosure", {});
-                                  }
-                                }}
-                              />
-                              {candidate.path} ({candidate.status})
-                            </label>
-                          ))}
-                      </div>
-                    </>
-                  )}
-                </Card>
-              </details>
-            )}
-          </aside>
-        </div>
+                />
+                <div className="composer-actions">
+                  <div className="composer-recipient">
+                    <strong>接收方：</strong>
+                    {state?.model?.mode === "offline"
+                      ? "离线演示（不会发送到外部）"
+                      : (state?.model?.recipient ?? "尚未配置")}
+                  </div>
+                  <PromptInput.Submit aria-label={planningMode ? "提交计划意见" : "发送"} size="sm">
+                    {planningMode ? "提交计划意见" : "发送"}
+                  </PromptInput.Submit>
+                </div>
+              </PromptInput>
+            </div>
+          </Card>
+        </main>
       </div>
     </LumenProvider>
   );

@@ -18,11 +18,12 @@ test("cancelling during final PR verification preserves completed evaluation fac
   };
   const old = blob("export const value = 0;\n");
   const current = blob("export const value = 1;\n");
+  const githubToken = "fixture-github-credential";
   const pull = {
     title: "Change",
     body: "",
-    base: { sha: base, repo: { full_name: "up/project" } },
-    head: { sha: head, repo: { full_name: "up/project" } },
+    base: { sha: base, repo: { full_name: "up/project", private: false } },
+    head: { sha: head, repo: { full_name: "up/project", private: false } },
   };
   const tree = (item: typeof old) => ({
     tree: [{ path: "a.ts", type: "blob", mode: "100644", sha: item.sha, size: item.size }],
@@ -42,11 +43,15 @@ test("cancelling during final PR verification preserves completed evaluation fac
   const verificationStarted = Promise.withResolvers<void>();
   const releaseVerification = Promise.withResolvers<void>();
   let evaluated = false;
+  let verificationSignal: AbortSignal | null | undefined;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
     if (url.origin !== "https://api.github.com") return originalFetch(input, init);
+    expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${githubToken}`);
+    expect(init?.redirect).toBe("error");
     const key = url.pathname + url.search;
     if (evaluated && key === "/repos/up/project/pulls/3") {
+      verificationSignal = init?.signal;
       verificationStarted.resolve();
       await releaseVerification.promise;
     }
@@ -57,6 +62,8 @@ test("cancelling during final PR verification preserves completed evaluation fac
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      expect(request.headers.get("authorization")).toBeNull();
+      expect((await request.clone().text()).includes(githubToken)).toBe(false);
       const body = (await request.json()) as { messages: { role: string; content: string }[] };
       const user = body.messages.find((message) => message.role === "user")?.content ?? "";
       let response: unknown;
@@ -99,13 +106,16 @@ test("cancelling during final PR verification preserves completed evaluation fac
     },
   });
   const session = new SessionRouter({
+    githubToken,
     configuredModel: {
       endpoint: `http://127.0.0.1:${server.port}/v1`,
       config: { model: "review-model" },
     },
   });
   type State = {
+    model: { selectionId: string };
     executionDisclosure: { identity: string } | null;
+    suggestions: { status: string; issues: unknown };
     evaluation: {
       status: string;
       report: {
@@ -131,27 +141,30 @@ test("cancelling during final PR verification preserves completed evaluation fac
     return promise;
   };
   try {
-    await call("model.configured", {});
-    expect(
-      (await call("evaluation.start", { target: "https://github.com/up/project/pull/3" })).ok,
-    ).toBe(true);
-    let state = await next((value) => value.executionDisclosure !== null);
-    const first = state.executionDisclosure?.identity;
-    await call("execution.disclosure.allow", { identity: first });
-    state = await next(
-      (value) => value.executionDisclosure !== null && value.executionDisclosure.identity !== first,
-    );
-    await call("execution.disclosure.allow", { identity: state.executionDisclosure?.identity });
+    const selected = await call("model.configured", {});
+    const started = await call("evaluation.start", {
+      selectionId: selected.state.model.selectionId,
+      target: "https://github.com/up/project/pull/3",
+      includeSuggestions: true,
+    });
+    expect(started.ok).toBe(true);
+    expect(started.state.executionDisclosure).toBeNull();
+    expect(JSON.stringify(started)).not.toContain(githubToken);
     await verificationStarted.promise;
     const cancelled = await call("evaluation.cancel", {});
     expect(cancelled.state.evaluation.status).toBe("cancelled");
+    expect(cancelled.state.suggestions.status).toBe("cancelled");
+    expect(cancelled.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
+    expect(verificationSignal?.aborted).toBe(true);
     releaseVerification.resolve();
-    state = await next(
+    const state = await next(
       (value) => value.evaluation.status === "cancelled" && value.evaluation.report !== null,
     );
     expect(state.evaluation.report?.execution?.attempts[0]?.status).toBe("completed");
     expect(state.evaluation.report?.result?.verdicts[0]?.verdict).toBe("strong");
     expect(state.evaluation.text).toBeTruthy();
+    expect(state.suggestions.status).toBe("cancelled");
+    expect(state.executionDisclosure).toBeNull();
   } finally {
     releaseVerification.resolve();
     globalThis.fetch = originalFetch;

@@ -1,7 +1,7 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.5.14/schema.json",
   "files": {
-    "includes": ["**", "!**/dist", "!**/node_modules", "!**/generated", "!.lumen-cache"]
+    "includes": ["**", "!**/dist", "!**/node_modules", "!**/generated", "!apps"]
   },
   "formatter": {
     "enabled": true,
@@ -11,17 +11,8 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "preset": "recommended",
-      "a11y": {
-        "noLabelWithoutControl": {
-          "level": "error",
-          "options": { "inputComponents": ["Input", "Textarea"] }
-        }
-      }
+      "preset": "recommended"
     }
-  },
-  "css": {
-    "parser": { "tailwindDirectives": true }
   },
   "javascript": {
     "formatter": {

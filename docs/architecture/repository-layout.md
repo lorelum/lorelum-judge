@@ -32,9 +32,9 @@ non-streaming Chat Completions text transport with no judge dependency.
 
 The draft `apps/local-workspace` is a composition root that may consume the
 public protocol, runtime, judge, workflow, sandbox and provider packages. Core
-packages do not depend on the app. The local UI consumes the separately owned,
-private LumenUI component package; its acquisition and CI access limitations
-are documented in `apps/local-workspace/README.md`.
+packages do not depend on the app. The app links the public packages via local
+`file:` dependencies. Its LumenUI build and application CI are separate from
+the public core installation and CI. See `apps/local-workspace/README.md`.
 
 ## Package Responsibilities
 

@@ -35,7 +35,7 @@ if (!existing) {
     throw new Error("Existing LumenUI source is not a clean checkout of the pinned revision");
   }
 }
-bun(["install", "--frozen-lockfile"], source);
+bun(["install", "--frozen-lockfile", "--ignore-scripts"], source);
 bun(["run", "--cwd", "packages/theme", "build"], source);
 bun(["run", "--cwd", "packages/ui", "build"], source);
 const ui = resolve(source, "packages/ui");

@@ -7,9 +7,9 @@
 ## What Changes
 
 - 新增仅本机访问的单用户页面和受信任宿主，直接组合既有 PlanningSession、ControlledExecutionSession、Linux sandbox 和公开 judge。
-- 页面显式选择代码/PR 评价、基于评价的修改建议或计划与受控修改；前两项调用已合并的公开 judge API，第三项复用既有工作流。
+- 共享对话接入代码/PR 评价和基于评价的修改建议，分别调用已合并的公开 Judge API。计划与受控修改保留独立入口，复用既有工作流。
 - 将本地发现、副本纳入及模型披露分开；计划调整的披露身份覆盖旧计划和新意见。集中审核但分别记录计划确认、文件权限、命令、模型披露和资源上限。
-- 从真实操作检查点输出可安全投影的类型化会话事件；修复 UTF-8 输出字节预算。
+- 从真实操作检查点向本地宿主提供类型化会话事件，供页面展示运行进度。
 - 支持确定性离线演示及宿主配置的真实 provider，不在未经明确授权时发送数据。
 
 ## Capabilities
@@ -21,7 +21,7 @@
 ### Modified Capabilities
 
 - `workflow-task-planning`: 规划请求的披露身份覆盖实际请求，包括调整意见和旧计划。
-- `workflow-controlled-execution`: 暴露真实操作生命周期的类型化事件，并严格执行输出字节预算。
+- `workflow-controlled-execution` 暴露真实操作生命周期的类型化事件。
 
 ## Impact
 

@@ -4,7 +4,9 @@ import { access } from "node:fs/promises";
 import { release } from "node:os";
 import {
   collectCodeSources,
+  type EvaluateCodeResult,
   evaluateCode,
+  type GenerateCodeSuggestionsResult,
   generateCodeSuggestions,
   type ProgramChecker,
   type SourceSession,
@@ -42,6 +44,7 @@ import {
   OPENAI_CHAT_COMPLETIONS_PROTOCOL,
   PROVIDER_ADAPTER_VERSION,
   PROVIDER_LABEL,
+  ProviderTransportError,
 } from "@lorelum/provider-openai-compatible";
 import { createBubblewrapSandbox } from "@lorelum/runtime-bubblewrap";
 import { createConfiguredModel, createOfflineModel } from "./model.js";
@@ -59,14 +62,83 @@ type PendingDisclosure = {
   readonly mode: string;
   authorized: boolean;
 };
-type ModelSelection = {
-  readonly mode: "offline" | "configured";
+type ConfiguredSelection = {
+  readonly mode: "configured";
+  readonly selectionId: string;
   readonly recipient: string;
   readonly model: ModelPort;
-  readonly config?: ModelGenerationConfig;
-  readonly offline?: { readonly targetPath: string; readonly replacement: string };
+  readonly config: ModelGenerationConfig;
+  readonly endpoint: string;
+  readonly offline?: never;
 };
+type ModelSelection =
+  | ConfiguredSelection
+  | {
+      readonly mode: "offline";
+      readonly recipient: string;
+      readonly model: ModelPort;
+      readonly config?: never;
+      readonly offline: { readonly targetPath: string; readonly replacement: string };
+    };
 type ChatMessage = { readonly role: "user" | "assistant"; readonly content: string };
+const CONNECTION_TEST_MESSAGE = "连接检查：请回复“连接成功”。";
+
+function chatMessages(value: unknown): ChatMessage[] {
+  if (!Array.isArray(value) || value.length === 0)
+    throw new Error("Chat messages must be a nonempty array");
+  const messages: ChatMessage[] = value.map((entry: unknown) => {
+    const message = object(entry);
+    if (
+      (message.role !== "user" && message.role !== "assistant") ||
+      typeof message.content !== "string" ||
+      !message.content.trim() ||
+      Object.keys(message).some((key) => key !== "role" && key !== "content")
+    )
+      throw new Error("Invalid chat message");
+    return { role: message.role, content: message.content };
+  });
+  if (messages.at(-1)?.role !== "user") throw new Error("Chat must end with a user message");
+  return messages;
+}
+
+function chatFailureMessage(error: unknown): string {
+  if (!isModelPortError(error)) return "模型请求失败：宿主未能完成请求。";
+  switch (error.code) {
+    case "http_error": {
+      const status = error.httpStatus;
+      const detail =
+        status === 401 || status === 403
+          ? "请检查 API 密钥是否有效，以及令牌是否有权调用该模型。"
+          : status === 404 || status === 405
+            ? "请检查 API Base URL 和模型名。地址需包含服务商要求的前缀（如 /v1），不要附加 /chat/completions。"
+            : status === 429
+              ? "请检查请求限额、账户配额或稍后重试。"
+              : status !== undefined && status >= 500
+                ? "模型服务或网关处理失败，请检查服务状态。"
+                : "请检查模型名、请求配置和账户状态。";
+      return `模型服务拒绝或无法完成请求（HTTP ${status ?? "未知"}）：${detail}`;
+    }
+    case "network_error":
+    case "timeout": {
+      const detail = error instanceof ProviderTransportError ? `（${error.message}）` : "";
+      return error.code === "timeout"
+        ? `模型连接或请求超时${detail}。`
+        : `模型请求未收到 HTTP 响应${detail}。`;
+    }
+    case "invalid_response":
+      return "模型服务返回了不兼容的响应：请检查 API Base URL 是否指向 OpenAI-compatible 接口，而不是网页。";
+    case "empty_response":
+      return "模型服务返回了空回复：请检查模型是否支持文本聊天。";
+    case "invalid_endpoint":
+    case "unsupported_config":
+      return "模型请求配置无效或不受支持：请检查 API Base URL 与模型配置。";
+    case "cancelled":
+      return "模型请求已取消。";
+    default:
+      return "模型请求失败：宿主未能完成请求。";
+  }
+}
+
 type ChatDisclosure = {
   readonly identity: string;
   readonly recipient: string;
@@ -82,8 +154,7 @@ type ExecutionDisclosure = {
   readonly recipient: string;
   readonly request: { readonly messages: unknown; readonly config: ModelGenerationConfig };
   readonly decide: (allowed: boolean) => void;
-  readonly owner: "execution" | "review";
-  readonly expiresAt?: number;
+  readonly expiresAt: number;
 };
 type ReviewState = {
   status: "idle" | "running" | "completed" | "partial" | "failed" | "cancelled";
@@ -92,6 +163,46 @@ type ReviewState = {
   issues: unknown | null;
 };
 const emptyReview = (): ReviewState => ({ status: "idle", report: null, text: null, issues: null });
+const emptyEvaluation = () => ({ ...emptyReview(), identity: null as Identity | null });
+type ReviewOperation = {
+  id: number;
+  kind: "github" | "model";
+  label: string;
+  startedAt: number;
+  durationMs?: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  httpStatus?: number;
+};
+type ReviewProgress = {
+  startedAt: number;
+  githubRequests: number;
+  githubPending: number;
+  modelRequests: number;
+  modelPending: boolean;
+  operations: ReviewOperation[];
+  endedAt?: number;
+};
+type ActiveReview = {
+  readonly kind: "evaluation" | "suggestions";
+  readonly controller: AbortController;
+  readonly actionId: string;
+  readonly suggestionsActionId?: string;
+  readonly progress: ReviewProgress;
+  modelIssue?: { code: string; message: string };
+};
+
+function skippedSuggestions(cancelled: boolean): ReviewState {
+  return {
+    ...emptyReview(),
+    status: cancelled ? "cancelled" : "failed",
+    issues: [
+      {
+        code: cancelled ? "evaluation_cancelled" : "evaluation_unusable",
+        message: cancelled ? "评价已取消，未生成建议。" : "未获得可用的评价结果，未生成建议。",
+      },
+    ],
+  };
+}
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -117,9 +228,21 @@ const PROTOCOL_FIELDS = [
   "executionDisclosure",
   "evaluation",
   "suggestions",
+  "reviewProgress",
+  "planningRunning",
+  "operations",
+  "endedAt",
+  "httpStatus",
+  "label",
+  "startedAt",
+  "githubRequests",
+  "githubPending",
+  "modelRequests",
+  "modelPending",
   "issues",
   "status",
   "recipient",
+  "selectionId",
   "config",
   "identity",
   "request",
@@ -289,6 +412,7 @@ export class SessionRouter {
   readonly #listeners = new Set<(event: unknown) => void>();
   #sequence = 0;
   #generation = 0;
+  #reviewProgress: ReviewProgress | undefined;
   #workspace: WorkspaceCandidateReview | undefined;
   #sandboxAvailable: boolean | null = null;
   #model: ModelSelection | undefined;
@@ -296,10 +420,9 @@ export class SessionRouter {
   #disclosure: PendingDisclosure | undefined;
   #chatDisclosure: ChatDisclosure | undefined;
   #executionDisclosure: ExecutionDisclosure | undefined;
-  #evaluation: ReviewState = emptyReview();
+  #evaluation = emptyEvaluation();
   #suggestions: ReviewState = emptyReview();
-  #reviewController: AbortController | undefined;
-  #reviewKind: "evaluation" | "suggestions" | undefined;
+  #review: ActiveReview | undefined;
   #chatModel: ModelSelection | undefined;
   #chatMessages: readonly ChatMessage[] = [];
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
@@ -318,6 +441,7 @@ export class SessionRouter {
     | "timed_out" = "idle";
   #result: unknown = null;
   #controller: AbortController | undefined;
+  #planningController: AbortController | undefined;
   #verification: unknown = null;
   #checker: ProgramChecker | undefined;
   readonly #actionIds = new Map<string, string>();
@@ -326,14 +450,62 @@ export class SessionRouter {
   readonly #previousResults: unknown[] = [];
   #pendingDiff: string | null = null;
   #diffRevealed = false;
+  readonly #githubToken: string | undefined;
 
-  constructor(options: { readonly configuredModel?: HostModel } = {}) {
+  constructor(
+    options: { readonly configuredModel?: HostModel; readonly githubToken?: string } = {},
+  ) {
+    this.#githubToken = options.githubToken;
     this.#hostModel = options.configuredModel
       ? structuredClone(options.configuredModel)
       : undefined;
     if (this.#hostModel?.apiKey && conflictsWithProtocol(this.#hostModel.apiKey))
       throw new Error("API key conflicts with the session protocol");
     if (this.#hostModel?.apiKey) this.#secrets.add(this.#hostModel.apiKey);
+    if (this.#githubToken) this.#secrets.add(this.#githubToken);
+  }
+
+  async #pullRequestRepositories(url: string, signal: AbortSignal, request = fetch) {
+    const [, owner, repo, , number] = new URL(url).pathname.split("/");
+    const repository = `${owner}/${repo}`;
+    try {
+      const headers = new Headers({ Accept: "application/vnd.github+json" });
+      if (this.#githubToken) headers.set("Authorization", `Bearer ${this.#githubToken}`);
+      const response = await request(`https://api.github.com/repos/${repository}/pulls/${number}`, {
+        headers,
+        redirect: "error",
+        signal,
+      });
+      if (!response.ok) {
+        const status = response.status;
+        const reset = response.headers.get("x-ratelimit-reset");
+        const limited = response.headers.get("x-ratelimit-remaining") === "0";
+        const retryAfter = reset && /^\d{1,10}$/.test(reset) ? Number(reset) * 1000 : 0;
+        await response.body?.cancel();
+        const resetTime = retryAfter ? `（${new Date(retryAfter).toISOString()}）` : "";
+        return {
+          error:
+            limited && (status === 403 || status === 429)
+              ? `GitHub API 配额已用完${resetTime}。`
+              : `GitHub 无法读取 PR（HTTP ${status}）。`,
+        };
+      }
+      const metadata = object(await response.json());
+      const base = object(object(metadata.base).repo);
+      const head = object(object(metadata.head).repo);
+      if (this.#githubToken && (base.private !== false || head.private !== false))
+        return { error: "只支持公开 PR，且基础仓库和来源仓库均须公开。" };
+      if (
+        typeof base.full_name !== "string" ||
+        base.full_name.toLowerCase() !== repository.toLowerCase() ||
+        typeof head.full_name !== "string" ||
+        !/^(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/.test(head.full_name)
+      )
+        return { error: "无法核验 PR 的基础仓库与来源仓库。" };
+      return { repositories: [repository, head.full_name] };
+    } catch {
+      return { error: "无法连接 GitHub 或读取 PR 元数据。" };
+    }
   }
 
   #safe(value: unknown): unknown {
@@ -443,12 +615,17 @@ export class SessionRouter {
         },
         model: this.#model
           ? {
+              ...(this.#model.mode === "configured"
+                ? { selectionId: this.#model.selectionId }
+                : {}),
               mode: this.#model.mode,
               recipient: this.#model.recipient,
               config: this.#model.config ?? null,
             }
           : null,
         plan: this.#plan?.review() ?? null,
+        planningRunning:
+          !!this.#planningController && this.#planningController === this.#controller,
         disclosure: this.#disclosure ?? null,
         chatDisclosure: this.#chatDisclosure ?? null,
         executionDisclosure: this.#executionDisclosure
@@ -461,6 +638,7 @@ export class SessionRouter {
         chat: { messages: this.#chatMessages, status: this.#chatStatus },
         evaluation: this.#evaluation,
         suggestions: this.#suggestions,
+        reviewProgress: this.#reviewProgress ?? null,
         execution: {
           status: this.#executionStatus,
           proposal: this.#proposal ?? null,
@@ -478,7 +656,7 @@ export class SessionRouter {
     );
   }
   #clearExecution(): void {
-    if (this.#executionDisclosure?.owner === "execution") this.#executionDisclosure.decide(false);
+    this.#executionDisclosure?.decide(false);
     if (this.#executionStatus === "running") this.#workspace = undefined;
     this.#controller?.abort();
     this.#execution?.revoke();
@@ -501,15 +679,15 @@ export class SessionRouter {
     this.#chatModel = undefined;
     if (this.#chatStatus === "running") this.#chatStatus = "idle";
   }
-  #invalidate(): void {
+  #invalidate(preserveReviewedPlan = false): void {
     this.#generation++;
     this.#cancelReview();
-    this.#reviewController = undefined;
+    this.#review = undefined;
     this.#invalidateChat();
     this.#controller?.abort();
     this.#clearExecution();
     this.#disclosure = undefined;
-    this.#plan?.revokeModelDisclosure();
+    if (!preserveReviewedPlan) this.#plan?.revokeModelDisclosure();
   }
   #selectedPathsSource(value: unknown, expectedWorkspace: unknown) {
     if (value === undefined) return undefined;
@@ -603,7 +781,6 @@ export class SessionRouter {
               Math.min(2_147_483_647, Math.max(0, permission.expiresAt - Date.now())),
             );
             const pending: ExecutionDisclosure = {
-              owner: "execution",
               expiresAt: permission.expiresAt,
               identity: randomUUID(),
               recipient: selected.recipient,
@@ -633,35 +810,49 @@ export class SessionRouter {
     this.#hostModel = hostModel;
     this.#chatMessages = [];
     this.#chatStatus = "idle";
-    this.#model = { mode: "configured", ...selected, model };
+    this.#model = {
+      mode: "configured",
+      selectionId: randomUUID(),
+      endpoint: hostModel.endpoint,
+      ...selected,
+      model,
+    };
   }
   #cancelReview(preserveResult = false): void {
-    const kind = this.#reviewKind;
-    if (!kind) return;
-    this.#reviewKind = undefined;
-    this.#reviewController?.abort();
-    if (!preserveResult) this.#reviewController = undefined;
-    if (this.#executionDisclosure?.owner === "review") this.#executionDisclosure.decide(false);
-    const state = kind === "evaluation" ? this.#evaluation : this.#suggestions;
-    state.status = "cancelled";
-    this.#emit("model", "result", "cancelled");
+    const review = this.#review;
+    if (!review || review.controller.signal.aborted) return;
+    if (!preserveResult) this.#review = undefined;
+    review.controller.abort();
+    review.progress.endedAt = Date.now();
+    for (const operation of review.progress.operations)
+      if (operation.status === "running") {
+        operation.durationMs = Math.max(0, review.progress.endedAt - operation.startedAt);
+        operation.status = "cancelled";
+      }
+    if (review.kind === "evaluation") {
+      this.#evaluation.status = "cancelled";
+      if (review.suggestionsActionId) this.#suggestions = skippedSuggestions(true);
+    } else this.#suggestions.status = "cancelled";
+    this.#emit("model", "result", "cancelled", review.actionId);
+    if (review.suggestionsActionId)
+      this.#emit("model", "result", "cancelled", review.suggestionsActionId);
   }
   #startReview(
-    kind: "evaluation" | "suggestions",
-    target?: string | { kind: "snippet"; text: string },
-    request?: string,
+    selected: ConfiguredSelection,
+    input:
+      | {
+          target: string | { kind: "snippet"; text: string };
+          request?: string;
+          includeSuggestions: boolean;
+        }
+      | { evaluation: CodeEvaluationReport },
   ): void {
-    const selected = this.#requireModel();
-    if (selected.mode !== "configured" || !selected.config || !this.#hostModel)
-      throw new Error("Configured model is required for review");
-    if (this.#reviewKind || this.#executionStatus === "running" || this.#controller)
-      throw new Error("Another background operation is running");
-    const evaluation = this.#evaluation.report as CodeEvaluationReport | null;
     if (
-      kind === "suggestions" &&
-      (!evaluation || !["completed", "partial"].includes(this.#evaluation.status))
+      this.#review?.controller.signal.aborted === false ||
+      this.#executionStatus === "running" ||
+      this.#controller
     )
-      throw new Error("A completed evaluation is required");
+      throw new Error("Another background operation is running");
     const config = selected.config;
     const { model: modelName, ...decoding } = config;
     const method = {
@@ -670,65 +861,129 @@ export class SessionRouter {
         protocol: OPENAI_CHAT_COMPLETIONS_PROTOCOL,
         adapterVersion: PROVIDER_ADAPTER_VERSION,
       },
-      endpointIdentity: describeEndpoint(this.#hostModel.endpoint).identity,
+      endpointIdentity: describeEndpoint(selected.endpoint).identity,
       model: { provider: PROVIDER_LABEL, name: modelName },
       ...(Object.keys(decoding).length ? { decoding } : {}),
     };
+    // A new review replaces the previous operation history.
     this.#invalidate();
     this.#plan = undefined;
     const controller = new AbortController();
-    this.#reviewController = controller;
-    this.#reviewKind = kind;
-    if (kind === "evaluation") {
-      this.#evaluation = { ...emptyReview(), status: "running" };
+    const signal = controller.signal;
+    const progress: ReviewProgress = {
+      startedAt: Date.now(),
+      githubRequests: 0,
+      githubPending: 0,
+      modelRequests: 0,
+      modelPending: false,
+      operations: [],
+    };
+    this.#reviewProgress = progress;
+    const beginOperation = (kind: ReviewOperation["kind"], label: string): ReviewOperation => {
+      const operation: ReviewOperation = {
+        id: progress.githubRequests + progress.modelRequests,
+        kind,
+        label,
+        startedAt: Date.now(),
+        status: "running",
+      };
+      if (progress.operations.length === 100) progress.operations.shift();
+      progress.operations.push(operation);
+      return operation;
+    };
+    const fetchGitHub: typeof fetch = Object.assign(
+      async (url: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]) => {
+        progress.githubRequests++;
+        progress.githubPending++;
+        const request = url instanceof Request ? url : undefined;
+        const target = new URL(request?.url ?? String(url));
+        const method = options?.method ?? request?.method ?? "GET";
+        // Only project pagination and tree traversal options, never headers or arbitrary query data.
+        const query = new URLSearchParams();
+        for (const key of ["page", "per_page", "recursive"]) {
+          const value = target.searchParams.get(key);
+          if (value !== null && /^\d+$/.test(value)) query.set(key, value);
+        }
+        const operation = beginOperation(
+          "github",
+          `${method} ${target.pathname}${query.size ? `?${query}` : ""}`,
+        );
+        try {
+          const response = await fetch(url, options);
+          operation.httpStatus = response.status;
+          operation.status = response.ok ? "completed" : "failed";
+          return response;
+        } catch (error) {
+          operation.status = signal.aborted ? "cancelled" : "failed";
+          throw error;
+        } finally {
+          operation.durationMs ??= Math.max(0, Date.now() - operation.startedAt);
+          progress.githubPending--;
+        }
+      },
+      { preconnect: fetch.preconnect },
+    );
+    const review: ActiveReview = {
+      controller,
+      kind: "target" in input ? "evaluation" : "suggestions",
+      actionId: randomUUID(),
+      progress,
+      ...("target" in input && input.includeSuggestions
+        ? { suggestionsActionId: randomUUID() }
+        : {}),
+    };
+    this.#review = review;
+    if (review.kind === "evaluation") {
+      this.#evaluation = { ...emptyEvaluation(), status: "running" };
       this.#suggestions = emptyReview();
     } else this.#suggestions = { ...emptyReview(), status: "running" };
     let queue = Promise.resolve();
     const model: ModelPort = {
       generate: (modelRequest) => {
+        const phase = this.#review;
         const run = async () => {
           if (
-            controller.signal.aborted ||
+            signal.aborted ||
             modelRequest.signal.aborted ||
-            this.#reviewController !== controller
+            phase?.controller !== controller ||
+            this.#review !== phase ||
+            this.#model !== selected
           )
             throw new Error("Review cancelled");
-          if ([...this.#secrets].some((key) => containsSecret(modelRequest.messages, key)))
-            throw new Error("Credential disclosure refused");
-          if (this.#executionDisclosure) throw new Error("Disclosure unavailable");
-          const messages = structuredClone(modelRequest.messages);
-          const { promise, resolve } = Promise.withResolvers<boolean>();
-          let settled = false;
-          const finish = (allowed: boolean) => {
-            if (settled) return;
-            settled = true;
-            controller.signal.removeEventListener("abort", abort);
-            modelRequest.signal.removeEventListener("abort", abort);
-            if (this.#executionDisclosure === pending) this.#executionDisclosure = undefined;
-            resolve(allowed);
-          };
-          const abort = () => finish(false);
-          const pending: ExecutionDisclosure = {
-            owner: "review",
-            identity: randomUUID(),
-            recipient: selected.recipient,
-            request: { messages, config: structuredClone(modelRequest.config ?? config) },
-            decide: finish,
-          };
-          this.#executionDisclosure = pending;
-          controller.signal.addEventListener("abort", abort, { once: true });
-          modelRequest.signal.addEventListener("abort", abort, { once: true });
-          if (controller.signal.aborted || modelRequest.signal.aborted) abort();
-          else this.#emit("model", "proposed", "proposed", pending.identity);
-          const approved = await promise;
-          if (
-            !approved ||
-            controller.signal.aborted ||
-            modelRequest.signal.aborted ||
-            this.#reviewController !== controller
-          )
-            throw new Error("Review disclosure denied or cancelled");
-          return selected.model.generate({ ...modelRequest, messages });
+          progress.modelRequests++;
+          progress.modelPending = true;
+          const stage =
+            phase.kind === "suggestions"
+              ? "生成修改建议"
+              : modelRequest.runId.startsWith("code-preparation-")
+                ? `准备证据（第 ${modelRequest.stepIndex + 1} 轮）`
+                : "正式评价";
+          const operation = beginOperation("model", `model.generate(${modelName}) · ${stage}`);
+          try {
+            const response = await selected.model.generate({
+              ...modelRequest,
+              signal: AbortSignal.any([signal, modelRequest.signal]),
+            });
+            operation.status = "completed";
+            return response;
+          } catch (error) {
+            operation.status = signal.aborted ? "cancelled" : "failed";
+            if (isModelPortError(error) && error.httpStatus !== undefined)
+              operation.httpStatus = error.httpStatus;
+            if (this.#review === phase && !controller.signal.aborted) {
+              if (isModelPortError(error))
+                phase.modelIssue = { code: error.code, message: chatFailureMessage(error) };
+              else if (error instanceof Error && error.message === "Credential disclosure refused")
+                phase.modelIssue = {
+                  code: "credential_disclosure_refused",
+                  message: "评价或建议材料包含模型凭据，已阻止发送。",
+                };
+            }
+            throw error;
+          } finally {
+            operation.durationMs ??= Math.max(0, Date.now() - operation.startedAt);
+            progress.modelPending = false;
+          }
         };
         const result = queue.then(run);
         queue = result.then(
@@ -738,98 +993,133 @@ export class SessionRouter {
         return result;
       },
     };
-    const ports = { model, method, signal: controller.signal, allowModelDisclosure: true };
-    this.#emit("model", "started", "started");
-    const repository =
-      typeof target === "string"
-        ? new URL(target).pathname.split("/").slice(1, 3).join("/")
-        : undefined;
-    const work =
-      kind === "evaluation"
-        ? (async () => {
-            let repositories: string[] | undefined;
-            if (typeof target === "string" && repository) {
-              const number = new URL(target).pathname.split("/")[4];
-              const response = await fetch(
-                `https://api.github.com/repos/${repository}/pulls/${number}`,
-                {
-                  headers: { Accept: "application/vnd.github+json" },
-                  redirect: "error",
-                  signal: controller.signal,
-                },
-              );
-              if (!response.ok) throw new Error("GitHub PR metadata unavailable");
-              const metadata = object(await response.json());
-              const base = object(object(metadata.base).repo).full_name;
-              const head = object(object(metadata.head).repo).full_name;
-              if (
-                typeof base !== "string" ||
-                base.toLowerCase() !== repository.toLowerCase() ||
-                typeof head !== "string" ||
-                !/^(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/.test(head)
-              )
-                throw new Error("GitHub PR metadata invalid");
-              repositories = [repository, head];
-            }
-            return evaluateCode(
-              { target: target!, ...(request === undefined ? {} : { request }) },
-              { ...ports, ...(repositories ? { sources: { github: { repositories } } } : {}) },
-            );
-          })()
-        : generateCodeSuggestions({ evaluation: evaluation! }, ports);
-    void work
-      .then((result) => {
-        if (this.#reviewController !== controller) return;
-        if (controller.signal.aborted && (!result.ok || result.value.status !== "cancelled")) {
-          this.#reviewController = undefined;
-          return;
-        }
-        const state: ReviewState = result.ok
+    const ports = { model, method, signal, allowModelDisclosure: true };
+    const emitResult = (state: ReviewState, actionId: string) =>
+      this.#emit(
+        "model",
+        "result",
+        state.status === "cancelled" || state.status === "failed" ? state.status : "completed",
+        actionId,
+      );
+    const run = async (
+      phase: ActiveReview,
+      work: () => Promise<EvaluateCodeResult | GenerateCodeSuggestionsResult>,
+    ) => {
+      if (this.#review !== phase || this.#model !== selected) return;
+      if (controller.signal.aborted) {
+        this.#review = undefined;
+        return;
+      }
+      let state: ReviewState;
+      try {
+        const result = await work();
+        state = result.ok
           ? { status: result.value.status, report: result.value, text: result.text, issues: null }
           : { status: "failed", report: null, text: null, issues: result.issues };
-        if (kind === "evaluation") this.#evaluation = state;
-        else this.#suggestions = state;
-        this.#reviewController = undefined;
-        this.#reviewKind = undefined;
-        this.#emit(
-          "model",
-          "result",
-          state.status === "cancelled"
-            ? "cancelled"
-            : state.status === "failed"
-              ? "failed"
-              : "completed",
-        );
-      })
-      .catch((error: unknown) => {
-        if (this.#reviewController !== controller) return;
-        if (controller.signal.aborted) {
-          this.#reviewController = undefined;
-          return;
-        }
-        const state: ReviewState = {
+      } catch {
+        state = {
+          ...emptyReview(),
           status: "failed",
-          report: null,
-          text: null,
           issues: [
             {
-              code:
-                error instanceof Error && error.message.startsWith("GitHub PR metadata")
-                  ? "github_pr_unavailable"
-                  : "review_failed",
+              code: "review_failed",
               message:
-                error instanceof Error && error.message.startsWith("GitHub PR metadata")
-                  ? "无法读取 PR 信息，请检查链接、公开访问权限及 GitHub 速率限制。"
-                  : "评价未完成，请检查模型配置和来源。",
+                phase.kind === "evaluation"
+                  ? "评价未完成，请检查模型配置和来源。"
+                  : "建议未完成，请检查模型配置。",
             },
           ],
         };
-        if (kind === "evaluation") this.#evaluation = state;
-        else this.#suggestions = state;
-        this.#reviewController = undefined;
-        this.#reviewKind = undefined;
-        this.#emit("model", "result", "failed");
-      });
+      }
+      const { modelIssue } = phase;
+      if (modelIssue && (state.status === "failed" || state.status === "partial"))
+        state.issues = [...(Array.isArray(state.issues) ? state.issues : []), modelIssue];
+      if (this.#review !== phase) return;
+      if (controller.signal.aborted) {
+        this.#review = undefined;
+        // The cancellation event is immediate. Publish the ordered facts if evaluation
+        // subsequently returns a cancelled report instead of throwing during source setup.
+        if (phase.kind === "evaluation" && state.status === "cancelled" && state.report) {
+          this.#evaluation = { ...state, identity: null };
+          emitResult(state, phase.actionId);
+        }
+        return;
+      }
+      if (phase.kind === "suggestions") {
+        progress.endedAt = Date.now();
+        this.#suggestions = state;
+        this.#review = undefined;
+        emitResult(state, phase.actionId);
+        return;
+      }
+
+      const evaluation = state.report as CodeEvaluationReport | null;
+      const identity =
+        evaluation?.result &&
+        (state.status === "completed" || state.status === "partial") &&
+        evaluation.source.items.some((item) => item.role === "target")
+          ? codeEvaluationReportIdentity(evaluation)
+          : null;
+      this.#evaluation = { ...state, identity: identity?.ok ? identity.identity : null };
+      const suggestionsActionId = phase.suggestionsActionId;
+      const next: ActiveReview | undefined =
+        suggestionsActionId && this.#evaluation.identity && evaluation
+          ? { kind: "suggestions", actionId: suggestionsActionId, controller, progress }
+          : undefined;
+      this.#review = next;
+      if (!next) progress.endedAt = Date.now();
+      let suggestionState: ReviewState | undefined;
+      if (suggestionsActionId) {
+        suggestionState = next
+          ? { ...emptyReview(), status: "running" }
+          : skippedSuggestions(state.status === "cancelled");
+        this.#suggestions = suggestionState;
+      }
+      emitResult(state, phase.actionId);
+      if (next && evaluation && this.#review === next && !controller.signal.aborted) {
+        this.#emit("model", "started", "started", next.actionId);
+        await run(next, () => generateCodeSuggestions({ evaluation }, ports));
+      } else if (suggestionsActionId && suggestionState && !next) {
+        emitResult(suggestionState, suggestionsActionId);
+      }
+    };
+
+    this.#emit("model", "started", "started", review.actionId);
+    if ("evaluation" in input) {
+      void run(review, () => generateCodeSuggestions({ evaluation: input.evaluation }, ports));
+      return;
+    }
+    const { target, request } = input;
+    void run(review, async () => {
+      let repositories: string[] | undefined;
+      if (typeof target === "string") {
+        const source = await this.#pullRequestRepositories(target, signal, fetchGitHub);
+        if (!source.repositories)
+          return {
+            ok: false,
+            issues: [{ path: "$.target", code: "github_pr_unavailable", message: source.error }],
+          };
+        repositories = source.repositories;
+      }
+      return evaluateCode(
+        { target, ...(request === undefined ? {} : { request }) },
+        {
+          ...ports,
+          ...(repositories
+            ? {
+                limits: { evidenceBudget: 112_000 },
+                sources: {
+                  github: {
+                    repositories,
+                    fetch: fetchGitHub,
+                    ...(this.#githubToken ? { token: this.#githubToken } : {}),
+                  },
+                },
+              }
+            : {}),
+        },
+      );
+    });
   }
   #requirePlan(): PlanningSession {
     if (!this.#plan) throw new Error("Create a planning session first");
@@ -838,6 +1128,12 @@ export class SessionRouter {
   #requireModel(): ModelSelection {
     if (!this.#model) throw new Error("Select a model first");
     return this.#model;
+  }
+  #requireConfiguredSelection(selectionId: unknown): ConfiguredSelection {
+    const model = this.#requireModel();
+    if (model.mode !== "configured") throw new Error("Configured model is required");
+    if (model.selectionId !== selectionId) throw new Error("Model selection does not match");
+    return model;
   }
   #unwrap<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
     if (!result.ok) {
@@ -959,6 +1255,9 @@ export class SessionRouter {
       json(payload);
       const data = object(payload);
       if (action === "evaluation.start") {
+        const selected = this.#requireConfiguredSelection(data.selectionId);
+        if (data.includeSuggestions !== undefined && data.includeSuggestions !== true)
+          throw new Error("includeSuggestions must be true when provided");
         const target = data.target;
         if (typeof target === "string") {
           if (
@@ -982,21 +1281,37 @@ export class SessionRouter {
           (typeof data.request !== "string" || !data.request.trim())
         )
           throw new Error("Request must be nonempty text");
-        this.#startReview(
-          "evaluation",
-          target as string | { kind: "snippet"; text: string },
-          data.request as string | undefined,
-        );
+        if ([...this.#secrets].some((key) => containsSecret([target, data.request], key)))
+          throw new Error("Credential disclosure refused");
+        this.#startReview(selected, {
+          target: target as string | { kind: "snippet"; text: string },
+          ...(typeof data.request === "string" ? { request: data.request } : {}),
+          includeSuggestions: data.includeSuggestions === true,
+        });
         return { ok: true, state: this.snapshot() };
       }
       if (action === "suggestions.start") {
-        this.#startReview("suggestions");
+        const selected = this.#requireConfiguredSelection(data.selectionId);
+        const evaluation = this.#evaluation.report as CodeEvaluationReport | null;
+        if (!evaluation || !this.#evaluation.identity)
+          throw new Error("A usable evaluation is required for suggestions");
+        if (data.evaluationIdentity !== this.#evaluation.identity)
+          throw new Error("Evaluation identity does not match the current report");
+        this.#startReview(selected, { evaluation });
         return { ok: true, state: this.snapshot() };
       }
-      if (action === "evaluation.cancel" || action === "suggestions.cancel") {
-        if (this.#reviewKind !== (action === "evaluation.cancel" ? "evaluation" : "suggestions"))
+      if (
+        action === "review.cancel" ||
+        action === "evaluation.cancel" ||
+        action === "suggestions.cancel"
+      ) {
+        if (
+          !this.#review ||
+          this.#review.controller.signal.aborted ||
+          (action !== "review.cancel" && action !== `${this.#review.kind}.cancel`)
+        )
           throw new Error("No matching review to cancel");
-        this.#cancelReview(action === "evaluation.cancel");
+        this.#cancelReview(this.#review.kind === "evaluation");
         return { ok: true, state: this.snapshot() };
       }
       switch (action) {
@@ -1017,8 +1332,12 @@ export class SessionRouter {
             }
           }
           if (!Array.isArray(data.exclusions)) throw new Error("exclusions must be an array");
-          this.#invalidate();
-          this.#plan = undefined;
+          const current = this.#plan?.review();
+          const boundToWorkspace = current?.plan.sources.some(
+            (source) => source.locator === "selected-workspace",
+          );
+          this.#invalidate(!!current?.eligible && !boundToWorkspace && !this.#disclosure);
+          if (boundToWorkspace) this.#plan = undefined;
           const generation = this.#generation;
           this.#sandboxAvailable = null;
           const old = this.#workspace;
@@ -1083,25 +1402,12 @@ export class SessionRouter {
         }
         case "chat.preview": {
           const model = this.#requireModel();
-          if (model.mode !== "configured" || !model.config)
-            throw new Error("Offline model does not support chat");
-          if (!Array.isArray(data.messages) || data.messages.length === 0)
-            throw new Error("Chat messages must be a nonempty array");
-          const messages: ChatMessage[] = data.messages.map((entry: unknown) => {
-            const message = object(entry);
-            if (
-              (message.role !== "user" && message.role !== "assistant") ||
-              typeof message.content !== "string" ||
-              !message.content.trim() ||
-              Object.keys(message).some((key) => key !== "role" && key !== "content")
-            )
-              throw new Error("Invalid chat message");
-            return { role: message.role, content: message.content };
-          });
-          if (messages[messages.length - 1]?.role !== "user")
-            throw new Error("Chat must end with a user message");
+          if (model.mode !== "configured") throw new Error("Offline model does not support chat");
+          const messages = chatMessages(data.messages);
           if ([...this.#secrets].some((key) => containsSecret(messages, key)))
             throw new Error("Credential disclosure refused");
+          if (messages.length !== 1 || messages[0]?.content !== CONNECTION_TEST_MESSAGE)
+            throw new Error("Chat preview is only available for the fixed connection test");
           this.#invalidateChat();
           this.#chatDisclosure = {
             identity: randomUUID(),
@@ -1122,47 +1428,67 @@ export class SessionRouter {
           this.#emit("model", "authorization", "allowed", pending.identity);
           break;
         }
-        case "chat.generate": {
-          const pending = this.#chatDisclosure;
-          const model = this.#chatModel;
-          if (
-            !pending?.authorized ||
-            pending.identity !== data.identity ||
-            !model ||
-            model !== this.#model
-          )
-            throw new Error("Explicit authorization of this disclosure is required");
-          this.#chatDisclosure = undefined;
-          this.#chatModel = undefined;
+        case "chat.generate":
+        case "chat.send": {
+          const connectionTest = action === "chat.generate";
+          let model: ModelSelection;
+          let messages: readonly ChatMessage[];
+          let config: ModelGenerationConfig;
+          let actionId: string;
+          if (connectionTest) {
+            const pending = this.#chatDisclosure;
+            const previewModel = this.#chatModel;
+            if (
+              !pending?.authorized ||
+              pending.identity !== data.identity ||
+              !previewModel ||
+              previewModel !== this.#model
+            )
+              throw new Error("Explicit authorization of this disclosure is required");
+            model = previewModel;
+            ({ messages, config } = pending.request);
+            actionId = pending.identity;
+          } else {
+            const selected = this.#requireConfiguredSelection(data.selectionId);
+            messages = chatMessages(data.messages);
+            if ([...this.#secrets].some((key) => containsSecret(messages, key)))
+              throw new Error("Credential disclosure refused");
+            model = selected;
+            config = selected.config;
+            actionId = randomUUID();
+          }
+          this.#invalidateChat();
           const generation = ++this.#chatGeneration;
           const controller = new AbortController();
           this.#chatController = controller;
           this.#chatStatus = "running";
-          this.#emit("model", "started", "started", pending.identity);
+          this.#emit("model", "started", "started", actionId);
           try {
             if (generation !== this.#chatGeneration || controller.signal.aborted)
               throw new Error("Chat was superseded");
             const response = await model.model.generate({
               runId: randomUUID(),
               stepIndex: 0,
-              messages: pending.request.messages,
+              messages,
               tools: [],
-              config: pending.request.config,
+              config,
               signal: controller.signal,
             });
             if (generation !== this.#chatGeneration) throw new Error("Chat was superseded");
             if (response.kind !== "message") throw new Error("Configured model request failed");
-            this.#chatMessages = [
-              ...pending.request.messages,
-              { role: "assistant", content: response.content },
-            ];
+            if (!connectionTest)
+              this.#chatMessages = [...messages, { role: "assistant", content: response.content }];
             this.#chatStatus = "completed";
-            this.#emit("model", "result", "completed", pending.identity);
-          } catch {
+            this.#emit("model", "result", "completed", actionId);
+          } catch (error) {
             if (generation !== this.#chatGeneration) throw new Error("Chat was superseded");
             this.#chatStatus = "failed";
-            this.#emit("model", "result", "failed", pending.identity, "error");
-            throw new Error("Configured model request failed");
+            this.#emit("model", "result", "failed", actionId, "error");
+            return {
+              ok: false,
+              error: { kind: "rejected", message: this.#safe(chatFailureMessage(error)) },
+              state: this.snapshot(),
+            };
           } finally {
             if (generation === this.#chatGeneration) this.#chatController = undefined;
           }
@@ -1187,22 +1513,39 @@ export class SessionRouter {
           const materials = data.materials === undefined ? "" : text(data.materials, "materials");
           this.#invalidate();
           this.#plan = undefined;
-          this.#evaluation = emptyReview();
+          this.#evaluation = emptyEvaluation();
           this.#suggestions = emptyReview();
           const generation = this.#generation;
           const controller = new AbortController();
           this.#controller = controller;
+          this.#planningController = controller;
+          this.#emit("planning", "started", "started");
           let source: SourceSession;
           try {
+            const access = this.#githubToken
+              ? await this.#pullRequestRepositories(url, controller.signal)
+              : undefined;
+            if (access && !access.repositories)
+              return {
+                ok: false,
+                error: { kind: "rejected", message: this.#safe(access.error) },
+                state: this.snapshot(),
+              };
             source = await collectCodeSources(
               { kind: "github", url },
-              { signal: controller.signal },
+              {
+                signal: controller.signal,
+                ...(access?.repositories && this.#githubToken
+                  ? { github: { repositories: access.repositories, token: this.#githubToken } }
+                  : {}),
+              },
             );
             await source.verify();
             if (generation !== this.#generation || controller.signal.aborted)
               throw new Error("Pull request planning was superseded");
           } finally {
             if (this.#controller === controller) this.#controller = undefined;
+            if (this.#planningController === controller) this.#planningController = undefined;
           }
           const snapshot = source.snapshot;
           if (
@@ -1272,22 +1615,16 @@ export class SessionRouter {
               "A pull request must be read as the planning source, not paired with a previous evaluation",
             );
           const report = this.#evaluation.report as CodeEvaluationReport | null;
-          if (
-            !report ||
-            !["completed", "partial"].includes(this.#evaluation.status) ||
-            !report.result ||
-            !report.source.items.some((item) => item.role === "target")
-          )
+          if (!report || !this.#evaluation.identity)
             throw new Error("A usable evaluation is required for planning");
           if (data.evaluationId !== report.id || data.sourceIdentity !== report.sourceIdentity)
             throw new Error("Evaluation identity does not match the current planning source");
-          const evaluationIdentity = codeEvaluationReportIdentity(report);
+          const evaluationIdentity = this.#evaluation.identity;
           const advice = this.#suggestions.report as CodeSuggestionReport | null;
           const linkedAdvice =
-            evaluationIdentity.ok &&
             advice &&
             ["completed", "partial"].includes(this.#suggestions.status) &&
-            advice.evaluationIdentity === evaluationIdentity.identity
+            advice.evaluationIdentity === evaluationIdentity
               ? advice
               : null;
           const projectSource = this.#selectedPathsSource(data.paths, data.workspaceIdentity);
@@ -1442,6 +1779,7 @@ export class SessionRouter {
           const generation = ++this.#generation;
           const controller = new AbortController();
           this.#controller = controller;
+          this.#planningController = controller;
           this.#disclosure = undefined;
           this.#emit("planning", "started", "started");
           const result = await plan.generate({
@@ -1453,10 +1791,22 @@ export class SessionRouter {
             ...(model.config ? { config: model.config } : {}),
           });
           if (generation !== this.#generation) throw new Error("Planning was superseded");
+          this.#planningController = undefined;
           this.#controller = undefined;
           this.#unwrap(result);
           this.#invalidateChat();
           this.#emit("planning", "result", "completed");
+          break;
+        }
+        case "planning.stop": {
+          const controller = this.#planningController;
+          if (!controller || this.#controller !== controller) break;
+          this.#generation++;
+          this.#controller = undefined;
+          this.#planningController = undefined;
+          controller.abort();
+          this.#plan?.revokeModelDisclosure();
+          this.#emit("planning", "result", "cancelled");
           break;
         }
         case "planning.confirm": {
@@ -1732,7 +2082,8 @@ export class SessionRouter {
           break;
         }
         case "execution.run": {
-          if (this.#reviewKind) throw new Error("Another background operation is running");
+          if (this.#review?.controller.signal.aborted === false)
+            throw new Error("Another background operation is running");
           if (!this.#execution || !this.#proposal || this.#executionStatus !== "authorized")
             throw new Error("Execution has not been authorized");
           const execution = this.#execution;
@@ -1822,14 +2173,9 @@ export class SessionRouter {
         case "execution.disclosure.allow":
         case "execution.disclosure.deny": {
           const pending = this.#executionDisclosure;
-          if (
-            !pending ||
-            pending.identity !== data.identity ||
-            (pending.owner === "execution" && this.#executionStatus !== "running") ||
-            (pending.owner === "review" && !this.#reviewKind)
-          )
+          if (!pending || pending.identity !== data.identity || this.#executionStatus !== "running")
             throw new Error("Disclosure preview does not match");
-          if (pending.expiresAt !== undefined && Date.now() >= pending.expiresAt) {
+          if (Date.now() >= pending.expiresAt) {
             pending.decide(false);
             this.#emit("model", "authorization", "denied", pending.identity);
             throw new Error("Disclosure preview does not match");
@@ -1842,8 +2188,7 @@ export class SessionRouter {
         case "execution.cancel": {
           if (!this.#execution || this.#executionStatus === "idle")
             throw new Error("No execution to cancel");
-          if (this.#executionDisclosure?.owner === "execution")
-            this.#executionDisclosure.decide(false);
+          this.#executionDisclosure?.decide(false);
           this.#controller?.abort();
           this.#execution.revoke();
           if (this.#executionStatus !== "running") this.#executionStatus = "cancelled";
@@ -1885,9 +2230,12 @@ export class SessionRouter {
         "Pull request source identity unavailable",
         "A pull request must be read as the planning source, not paired with a previous evaluation",
         "Request must be nonempty text",
-        "Configured model is required for review",
+        "Configured model is required",
+        "Model selection does not match",
+        "includeSuggestions must be true when provided",
         "Another background operation is running",
-        "A completed evaluation is required",
+        "A usable evaluation is required for suggestions",
+        "Evaluation identity does not match the current report",
         "A usable evaluation is required for planning",
         "Evaluation identity does not match the current planning source",
         "Invalid selected project paths",
@@ -1917,6 +2265,7 @@ export class SessionRouter {
         "Workspace discovery was superseded",
         "Planning was superseded",
         "Offline model does not support chat",
+        "Chat preview is only available for the fixed connection test",
         "Chat messages must be a nonempty array",
         "Invalid chat message",
         "Chat must end with a user message",

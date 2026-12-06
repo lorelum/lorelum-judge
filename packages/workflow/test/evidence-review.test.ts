@@ -190,17 +190,6 @@ describe("independent evidence review", () => {
     expect(result.enforcement).toBe("unknown");
     expect(composeEvidenceReport({ diff: "actual diff" }, result).quality).toBe("unknown");
   });
-  test("accounts for multi-byte truncated check output without treating it as passed", async () => {
-    const sandbox: SandboxPort = {
-      async run() {
-        return { status: "truncated", exitCode: null, stdout: "中", stderr: "😀" };
-      },
-    };
-    const result = await runEvidenceReview(input(sandbox));
-    expect(result.checks[0]?.status).toBe("truncated");
-    expect(result.usage.outputBytes).toBe(7);
-    expect(result.completeness).toBe("incomplete");
-  });
   test("uses the real gate and does not invent calibration", async () => {
     const sandbox: SandboxPort = {
       async run() {

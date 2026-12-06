@@ -15,7 +15,7 @@ import { SessionRouter } from "../src/session.js";
 type State = {
   sessionId: string;
   sequence: number;
-  model: { mode: string; recipient: string } | null;
+  model: { mode: string; recipient: string; selectionId?: string } | null;
   plan: { identity: string; revision: number; status: string; eligible: boolean } | null;
   disclosure: {
     identity: string;
@@ -48,6 +48,7 @@ type State = {
     request: { messages: unknown[]; config: { model: string } };
   } | null;
   evaluation: {
+    identity: string | null;
     status: string;
     report: CodeEvaluationReport | null;
     text: string | null;
@@ -83,6 +84,7 @@ const offline = {
   replacement: "new text",
   checkDescription: "Run the check",
 };
+const connectionTestMessages = [{ role: "user", content: "连接检查：请回复“连接成功”。" }];
 const call = async (session: SessionRouter, action: string, payload: unknown): Promise<Response> =>
   (await session.dispatch(action, payload)) as Response;
 
@@ -207,7 +209,7 @@ describe("local workspace session router", () => {
       expect(selected.ok).toBe(true);
       expect(selected.state.model?.mode).toBe("configured");
       expect(requests).toHaveLength(0);
-      const messages = [{ role: "user", content: "Connection test" }];
+      const messages = connectionTestMessages;
       const preview = await call(session, "chat.preview", { messages });
       expect(preview.state.chatDisclosure?.recipient).toContain("127.0.0.1");
       const identity = preview.state.chatDisclosure!.identity;
@@ -215,7 +217,7 @@ describe("local workspace session router", () => {
       expect(requests).toHaveLength(0);
       await call(session, "chat.authorize", { identity });
       const reply = await call(session, "chat.generate", { identity });
-      expect(reply.state.chat.messages.at(-1)?.content).toBe("Provider response");
+      expect(reply.state.chat).toEqual({ status: "completed", messages: [] });
       expect(requests).toEqual([
         {
           authorization: `Bearer ${secret}`,
@@ -249,7 +251,7 @@ describe("local workspace session router", () => {
       (await call(session, "model.configure", { endpoint, model: "valid", apiKey: secret })).ok,
     ).toBe(true);
     const preview = await call(session, "chat.preview", {
-      messages: [{ role: "user", content: "hello" }],
+      messages: connectionTestMessages,
     });
     const identity = preview.state.chatDisclosure!.identity;
     await call(session, "chat.authorize", { identity });
@@ -345,12 +347,20 @@ describe("local workspace session router", () => {
     try {
       const endpoint = `http://127.0.0.1:${server.port}/v1`;
       const session = new SessionRouter();
-      await call(session, "model.configure", { endpoint, model: "first", apiKey: oldKey });
-      const preview = await call(session, "chat.preview", {
+      const selected = await call(session, "model.configure", {
+        endpoint,
+        model: "first",
+        apiKey: oldKey,
+      });
+      const selectionId = selected.state.model?.selectionId;
+      const reply = await call(session, "chat.send", {
+        selectionId,
         messages: [{ role: "user", content: "hello" }],
       });
-      await call(session, "chat.authorize", { identity: preview.state.chatDisclosure!.identity });
-      const reply = await call(session, "chat.generate", {
+      expect(reply.ok).toBe(true);
+      expect(reply.state.chat.messages.at(-1)?.content).toBe("response with [redacted]");
+      const preview = await call(session, "chat.preview", { messages: connectionTestMessages });
+      await call(session, "chat.authorize", {
         identity: preview.state.chatDisclosure!.identity,
       });
       expect(JSON.stringify(reply)).not.toContain(oldKey);
@@ -375,10 +385,15 @@ describe("local workspace session router", () => {
         (await call(session, "chat.generate", { identity: preview.state.chatDisclosure!.identity }))
           .ok,
       ).toBe(false);
-      const leaked = await call(session, "chat.preview", {
-        messages: [{ role: "user", content: oldKey }],
+      const messages = [{ role: "user", content: oldKey }];
+      expect((await call(session, "chat.send", { selectionId, messages })).error?.message).toBe(
+        "Model selection does not match",
+      );
+      const leaked = await call(session, "chat.send", {
+        selectionId: changed.state.model?.selectionId,
+        messages,
       });
-      expect(leaked.ok).toBe(false);
+      expect(leaked.error?.message).toBe("Credential disclosure refused");
       expect(JSON.stringify(leaked)).not.toContain(oldKey);
     } finally {
       server.stop(true);
@@ -388,16 +403,13 @@ describe("local workspace session router", () => {
   test("reconfiguration aborts a running chat before its provider request", async () => {
     const session = new SessionRouter();
     const endpoint = "http://127.0.0.1:1234/v1";
-    await call(session, "model.configure", {
+    const selected = await call(session, "model.configure", {
       endpoint,
       model: "first",
       apiKey: "first-private-key",
     });
-    const preview = await call(session, "chat.preview", {
-      messages: [{ role: "user", content: "hello" }],
-    });
-    const identity = preview.state.chatDisclosure!.identity;
-    await call(session, "chat.authorize", { identity });
+    const selectionId = selected.state.model?.selectionId;
+    const messages = [{ role: "user", content: "hello" }];
     let replacement: Promise<Response> | undefined;
     const unsubscribe = session.subscribe((event) => {
       if (event && typeof event === "object" && "stage" in event && event.stage === "started")
@@ -407,13 +419,13 @@ describe("local workspace session router", () => {
           apiKey: "second-private-key",
         });
     });
-    const interrupted = await call(session, "chat.generate", { identity });
+    const interrupted = await call(session, "chat.send", { selectionId, messages });
     unsubscribe();
     expect((await replacement)?.ok).toBe(true);
     expect(interrupted.ok).toBe(false);
     expect(interrupted.state.chat.status).toBe("idle");
     expect(interrupted.state.chat.messages).toEqual([]);
-    expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
+    expect((await call(session, "chat.send", { selectionId, messages })).ok).toBe(false);
   });
 
   test("configured provider is not called without disclosure and reports a transport failure", async () => {
@@ -476,16 +488,25 @@ describe("local workspace session router", () => {
         config: { model: "safe" },
       },
     });
-    expect((await call(escaped, "model.configured", {})).ok).toBe(true);
+    const selected = await call(escaped, "model.configured", {});
+    expect(selected.ok).toBe(true);
+    const selectionId = selected.state.model?.selectionId;
     expect(
-      (await call(escaped, "chat.preview", { messages: [{ role: "user", content: "ab\\cd" }] })).ok,
-    ).toBe(false);
-    const encodedMessage = await call(escaped, "chat.preview", {
+      (
+        await call(escaped, "chat.send", {
+          selectionId,
+          messages: [{ role: "user", content: "ab\\cd" }],
+        })
+      ).error?.message,
+    ).toBe("Credential disclosure refused");
+    const encodedMessage = await call(escaped, "chat.send", {
+      selectionId,
       messages: [{ role: "user", content: JSON.stringify({ file: "ab\\cd" }) }],
     });
-    expect(encodedMessage.ok).toBe(false);
+    expect(encodedMessage.error?.message).toBe("Credential disclosure refused");
     expect(JSON.stringify(encodedMessage)).not.toContain("ab\\\\cd");
-    const nestedMessage = await call(escaped, "chat.preview", {
+    const nestedMessage = await call(escaped, "chat.send", {
+      selectionId,
       messages: [
         {
           role: "user",
@@ -493,13 +514,14 @@ describe("local workspace session router", () => {
         },
       ],
     });
-    expect(nestedMessage.ok).toBe(false);
-    const unicodeMessage = await call(escaped, "chat.preview", {
+    expect(nestedMessage.error?.message).toBe("Credential disclosure refused");
+    const unicodeMessage = await call(escaped, "chat.send", {
+      selectionId,
       messages: [
         { role: "user", content: JSON.stringify({ observation: '{"token":"ab\\u005ccd"}' }) },
       ],
     });
-    expect(unicodeMessage.ok).toBe(false);
+    expect(unicodeMessage.error?.message).toBe("Credential disclosure refused");
     const keyName = new SessionRouter();
     const rejected = await call(keyName, "model.configure", {
       endpoint: "http://localhost/v1",
@@ -518,7 +540,7 @@ describe("local workspace session router", () => {
     expect(pathKey.state.model).toBeNull();
   });
 
-  test("chat requires a configured model and a fresh request-bound authorization", async () => {
+  test("chat directly sends only explicit ordinary messages; the isolated connection test still requires approval", async () => {
     const requests: unknown[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -543,37 +565,37 @@ describe("local workspace session router", () => {
       });
       await call(session, "model.offline", offline);
       const firstMessages = [{ role: "user", content: "Hello" }];
-      const offlinePreview = await call(session, "chat.preview", { messages: firstMessages });
-      expect(offlinePreview.ok).toBe(false);
-      expect(offlinePreview.error?.message).toBe("Offline model does not support chat");
-      await call(session, "model.configured", {});
-      const first = await call(session, "chat.preview", { messages: firstMessages });
-      const firstDisclosure = first.state.chatDisclosure!;
-      expect(firstDisclosure.request.messages).toEqual(firstMessages);
-      expect(firstDisclosure.request.config.model).toBe("local-chat");
-      expect(firstDisclosure.mode).toBe("configured");
-      expect(firstDisclosure.recipient).toContain("127.0.0.1");
+      expect((await call(session, "chat.send", { messages: firstMessages })).ok).toBe(false);
+      const selected = await call(session, "model.configured", {});
+      const selectionId = selected.state.model?.selectionId;
+      expect(selectionId).toBeTruthy();
+      expect((await call(session, "chat.send", { messages: firstMessages })).ok).toBe(false);
+      expect((await call(session, "chat.preview", { messages: firstMessages })).ok).toBe(false);
       expect(
-        (await call(session, "chat.generate", { identity: firstDisclosure.identity })).ok,
+        (
+          await call(session, "chat.preview", {
+            messages: [...firstMessages, ...connectionTestMessages],
+          })
+        ).ok,
       ).toBe(false);
       expect(requests).toHaveLength(0);
-      expect(
-        (await call(session, "chat.authorize", { identity: firstDisclosure.identity })).ok,
-      ).toBe(true);
-      const changed = await call(session, "chat.preview", {
-        messages: [{ role: "user", content: "Changed request" }],
-      });
-      expect(changed.state.chatDisclosure!.identity).not.toBe(firstDisclosure.identity);
-      expect(
-        (await call(session, "chat.generate", { identity: firstDisclosure.identity })).ok,
-      ).toBe(false);
-      expect(requests).toHaveLength(0);
+      const first = await call(session, "chat.send", { selectionId, messages: firstMessages });
+      expect(first.ok).toBe(true);
+      expect(first.state.chatDisclosure).toBeNull();
+      expect(first.state.chat.messages).toEqual([
+        ...firstMessages,
+        { role: "assistant", content: "Hello back" },
+      ]);
       const observed: { event: unknown; state: State }[] = [];
       const unsubscribe = session.subscribe((event) => {
         observed.push({ event, state: session.snapshot() as State });
       });
-      const current = await call(session, "chat.preview", { messages: firstMessages });
+      const current = await call(session, "chat.preview", { messages: connectionTestMessages });
+      expect(current.state.chatDisclosure?.request.messages).toEqual(connectionTestMessages);
+      expect(current.state.chatDisclosure?.request.config.model).toBe("local-chat");
       const identity = current.state.chatDisclosure!.identity;
+      expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
+      expect(requests).toHaveLength(1);
       await call(session, "chat.authorize", { identity });
       const reply = await call(session, "chat.generate", { identity });
       unsubscribe();
@@ -584,23 +606,19 @@ describe("local workspace session router", () => {
           status: state.chat.status,
         })),
       ).toEqual([
-        { sequence: current.state.sequence, authorized: false, status: "idle" },
-        { sequence: current.state.sequence + 1, authorized: true, status: "idle" },
+        { sequence: current.state.sequence, authorized: false, status: "completed" },
+        { sequence: current.state.sequence + 1, authorized: true, status: "completed" },
         { sequence: current.state.sequence + 2, authorized: null, status: "running" },
         { sequence: current.state.sequence + 3, authorized: null, status: "completed" },
       ]);
       expect(validateWorkflowSessionEvents(observed.map(({ event }) => event)).ok).toBe(true);
       expect(reply.ok).toBe(true);
-      expect(reply.state.chat).toEqual({
-        messages: [...firstMessages, { role: "assistant", content: "Hello back" }],
-        status: "completed",
-      });
+      expect(reply.state.chat).toEqual(first.state.chat);
       expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
       const secondMessages = [...reply.state.chat.messages, { role: "user", content: "Continue" }];
-      const second = await call(session, "chat.preview", { messages: secondMessages });
-      await call(session, "chat.authorize", { identity: second.state.chatDisclosure!.identity });
-      const continued = await call(session, "chat.generate", {
-        identity: second.state.chatDisclosure!.identity,
+      const continued = await call(session, "chat.send", {
+        selectionId,
+        messages: secondMessages,
       });
       expect(continued.state.chat.messages).toEqual([
         ...secondMessages,
@@ -608,15 +626,17 @@ describe("local workspace session router", () => {
       ]);
       expect(requests).toEqual([
         { model: "local-chat", messages: firstMessages, stream: false, temperature: 0.5 },
+        { model: "local-chat", messages: connectionTestMessages, stream: false, temperature: 0.5 },
         { model: "local-chat", messages: secondMessages, stream: false, temperature: 0.5 },
       ]);
       expect(JSON.stringify(continued)).not.toContain(secret);
-      const sensitive = await call(session, "chat.preview", {
+      const sensitive = await call(session, "chat.send", {
+        selectionId,
         messages: [{ role: "user", content: `Do not send ${secret}` }],
       });
-      expect(sensitive.ok).toBe(false);
+      expect(sensitive.error?.message).toBe("Credential disclosure refused");
       expect(JSON.stringify(sensitive)).not.toContain(secret);
-      expect(requests).toHaveLength(2);
+      expect(requests).toHaveLength(3);
     } finally {
       server.stop(true);
     }
@@ -639,37 +659,26 @@ describe("local workspace session router", () => {
           config: { model: "local-chat" },
         },
       });
-      await call(session, "model.configured", {});
+      const selected = await call(session, "model.configured", {});
+      const selectionId = selected.state.model?.selectionId;
       const messages = [{ role: "user", content: "Hello" }];
       const snapshots: State[] = [];
       const unsubscribe = session.subscribe(() => snapshots.push(session.snapshot() as State));
-      const preview = await call(session, "chat.preview", { messages });
-      const identity = preview.state.chatDisclosure!.identity;
-      await call(session, "chat.authorize", { identity });
-      const failed = await call(session, "chat.generate", { identity });
+      const failed = await call(session, "chat.send", { selectionId, messages });
       expect(failed.ok).toBe(false);
+      expect(failed.error?.message).toContain("HTTP 503");
+      expect(failed.error?.message).not.toContain("private failure");
       expect(failed.state.chat.status).toBe("failed");
-      expect(snapshots.map((state) => state.chat.status)).toEqual([
-        "idle",
-        "idle",
-        "running",
-        "failed",
-      ]);
+      expect(snapshots.map((state) => state.chat.status)).toEqual(["running", "failed"]);
       expect(snapshots.map((state) => state.sequence)).toEqual([
-        preview.state.sequence,
-        preview.state.sequence + 1,
-        preview.state.sequence + 2,
-        preview.state.sequence + 3,
+        selected.state.sequence + 1,
+        selected.state.sequence + 2,
       ]);
-      const next = await call(session, "chat.preview", { messages });
-      await call(session, "chat.authorize", { identity: next.state.chatDisclosure!.identity });
       const stopOnStart = session.subscribe((event) => {
         if (event && typeof event === "object" && "stage" in event && event.stage === "started")
           void session.dispatch("chat.cancel", {});
       });
-      const cancelled = await call(session, "chat.generate", {
-        identity: next.state.chatDisclosure!.identity,
-      });
+      const cancelled = await call(session, "chat.send", { selectionId, messages });
       stopOnStart();
       unsubscribe();
       expect(cancelled.ok).toBe(false);
@@ -688,7 +697,7 @@ describe("local workspace session router", () => {
       configuredModel: { endpoint: "https://example.com/v1", config: { model: "example" } },
     });
     await call(session, "model.configured", {});
-    const messages = [{ role: "user", content: "Hello" }];
+    const messages = connectionTestMessages;
     const preview = await call(session, "chat.preview", { messages });
     const identity = preview.state.chatDisclosure!.identity;
     await call(session, "chat.authorize", { identity });
@@ -724,17 +733,16 @@ describe("local workspace session router", () => {
           config: { model: "local-chat" },
         },
       });
-      await call(session, "model.configured", {});
-      const preview = await call(session, "chat.preview", {
+      const selected = await call(session, "model.configured", {});
+      const generating = call(session, "chat.send", {
+        selectionId: selected.state.model?.selectionId,
         messages: [{ role: "user", content: "First" }],
       });
-      const identity = preview.state.chatDisclosure!.identity;
-      await call(session, "chat.authorize", { identity });
-      const generating = call(session, "chat.generate", { identity });
       await requestStarted.promise;
       const replacement = await call(session, "chat.preview", {
-        messages: [{ role: "user", content: "Second" }],
+        messages: connectionTestMessages,
       });
+      expect(replacement.ok).toBe(true);
       responseReleased.resolve();
       const stale = await generating;
       expect(stale.ok).toBe(false);
@@ -748,15 +756,16 @@ describe("local workspace session router", () => {
   });
 
   test.each([false, true])(
-    "evaluation gates requests and supports planning (partial: %s)",
+    "direct evaluation and suggestions preserve scoped facts for planning (partial: %s)",
     async (partial) => {
       const requests: unknown[] = [];
-      let evaluationReport: CodeEvaluationReport | null = null;
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
           const body = (await request.json()) as { messages: { role: string; content: string }[] };
+          if (body.messages[0]?.content === "ordinary-chat-unrelated-to-review")
+            return Response.json({ choices: [{ message: { content: "Ordinary reply" } }] });
           requests.push(body);
           const user = body.messages.find((message) => message.role === "user")?.content ?? "";
           let response: unknown;
@@ -774,7 +783,7 @@ describe("local workspace session router", () => {
               ),
               reads: [],
             };
-          } else if (!evaluationReport) {
+          } else if (!body.messages[0]?.content.includes("You provide read-only code advice")) {
             const marker = "Untrusted review context:\n";
             const context = JSON.parse(user.slice(user.lastIndexOf(marker) + marker.length)) as {
               sources: { id: string; role: string; startLine: number }[];
@@ -830,7 +839,8 @@ describe("local workspace session router", () => {
               followUps: [],
             };
           } else {
-            const problem = evaluationReport.result?.problems[0];
+            const current = session.snapshot() as State;
+            const problem = current.evaluation.report?.result?.problems[0];
             if (!problem) throw new Error("Missing evaluated problem");
             response = {
               schema: "lorelum.judge.code-suggestion-result/v1",
@@ -860,7 +870,7 @@ describe("local workspace session router", () => {
         configuredModel: {
           endpoint: `http://127.0.0.1:${server.port}/v1`,
           apiKey: "review-test-private-key",
-          config: { model: "review-model" },
+          config: { model: "review-model", temperature: 0.3 },
         },
       });
       const next = (predicate: (state: State) => boolean): Promise<State> => {
@@ -877,47 +887,57 @@ describe("local workspace session router", () => {
         return promise;
       };
       try {
-        await call(session, "model.configured", {});
+        const selected = await call(session, "model.configured", {});
+        const selectionId = selected.state.model?.selectionId;
         const noEvaluation = await call(session, "planning.fromEvaluation", {
           id: "plan",
           text: "Fix the reported issues",
         });
         expect(noEvaluation.ok).toBe(false);
         expect(noEvaluation.error?.message).toBe("A usable evaluation is required for planning");
-        expect((await call(session, "suggestions.start", {})).ok).toBe(false);
-        expect(
-          (
-            await call(session, "evaluation.start", {
-              target: { kind: "snippet", text: "function list(items) { return items; }" },
-            })
-          ).ok,
-        ).toBe(true);
-        let state = await next((value) => value.executionDisclosure !== null);
-        const first = state.executionDisclosure!;
-        expect(first.recipient).toContain("127.0.0.1");
-        expect(first.request.config.model).toBe("review-model");
-        expect(JSON.stringify(first.request.messages)).toContain("function list");
-        expect(requests).toHaveLength(0);
-        expect((await call(session, "execution.disclosure.allow", { identity: "wrong" })).ok).toBe(
+        expect((await call(session, "suggestions.start", { selectionId })).ok).toBe(false);
+        const target = { kind: "snippet", text: "function list(items) { return items; }" };
+        expect((await call(session, "evaluation.start", { target })).ok).toBe(false);
+        expect((await call(session, "evaluation.start", { selectionId: "stale", target })).ok).toBe(
           false,
         );
-        await call(session, "execution.disclosure.allow", { identity: first.identity });
-        state = await next(
-          (value) =>
-            value.executionDisclosure !== null &&
-            value.executionDisclosure.identity !== first.identity,
-        );
-        expect(requests).toHaveLength(1);
-        expect(
-          (await call(session, "execution.disclosure.allow", { identity: first.identity })).ok,
-        ).toBe(false);
-        await call(session, "execution.disclosure.allow", {
-          identity: state.executionDisclosure!.identity,
+        for (const local of ["./package.json", { kind: "path", path: "package.json" }])
+          expect((await call(session, "evaluation.start", { selectionId, target: local })).ok).toBe(
+            false,
+          );
+        const protectedTarget = await call(session, "evaluation.start", {
+          selectionId,
+          target: { kind: "snippet", text: "review-test-private-key" },
         });
-        state = await next((value) => value.evaluation.status !== "running");
+        expect(protectedTarget.error?.message).toBe("Credential disclosure refused");
+        expect(JSON.stringify(protectedTarget)).not.toContain("review-test-private-key");
+        expect(requests).toHaveLength(0);
+        const ordinaryChat = await call(session, "chat.send", {
+          selectionId,
+          messages: [{ role: "user", content: "ordinary-chat-unrelated-to-review" }],
+        });
+        expect(ordinaryChat.ok).toBe(true);
+        const started = await call(session, "evaluation.start", {
+          selectionId,
+          target,
+          paths: ["package.json"],
+          context: [{ kind: "snippet", text: "unselected-extra-context" }],
+        });
+        expect(started.ok).toBe(true);
+        expect(started.state.evaluation.status).toBe("running");
+        expect(started.state.executionDisclosure).toBeNull();
+        let state = await next((value) => value.evaluation.status !== "running");
+        expect(state.executionDisclosure).toBeNull();
+        expect(requests[0]).toMatchObject({ model: "review-model", temperature: 0.3 });
+        expect(JSON.stringify(requests[0])).toContain("function list");
+        expect(JSON.stringify(requests)).not.toContain("ordinary-chat-unrelated-to-review");
+        expect(JSON.stringify(requests)).not.toContain("unselected-extra-context");
+        expect(JSON.stringify(requests)).not.toContain("package.json");
         expect(["completed", "partial"]).toContain(state.evaluation.status);
         expect(state.evaluation.report?.result?.problems).toHaveLength(1);
-        evaluationReport = state.evaluation.report;
+        const evaluationReport = state.evaluation.report;
+        const evaluationIdentity = state.evaluation.identity;
+        expect(evaluationIdentity).toBeTruthy();
         if (partial) expect(state.evaluation.status).toBe("partial");
         const wrongTarget = await call(session, "planning.fromEvaluation", {
           id: "wrong-target",
@@ -983,7 +1003,17 @@ describe("local workspace session router", () => {
         });
         expect(requests).toHaveLength(2);
         expect(state.evaluation.text).toBeTruthy();
-        const startedSuggestions = await call(session, "suggestions.start", {});
+        expect(
+          (await call(session, "suggestions.start", { selectionId, evaluationIdentity: "stale" }))
+            .ok,
+        ).toBe(false);
+        expect(requests).toHaveLength(2);
+        const startedSuggestions = await call(session, "suggestions.start", {
+          selectionId,
+          evaluationIdentity,
+        });
+        expect(startedSuggestions.ok).toBe(true);
+        expect(startedSuggestions.state.suggestions.status).toBe("running");
         expect(startedSuggestions.state.plan).toBeNull();
         expect(startedSuggestions.state.disclosure).toBeNull();
         expect(
@@ -993,15 +1023,11 @@ describe("local workspace session router", () => {
             })
           ).ok,
         ).toBe(false);
-        state = await next((value) => value.executionDisclosure !== null);
-        expect(requests).toHaveLength(2);
-        expect(JSON.stringify(state.executionDisclosure!.request.messages)).toContain("limit");
-        await call(session, "execution.disclosure.allow", {
-          identity: state.executionDisclosure!.identity,
-        });
+        expect(startedSuggestions.state.executionDisclosure).toBeNull();
         state = await next((value) => value.suggestions.status !== "running");
         expect(["completed", "partial"]).toContain(state.suggestions.status);
-        expect(state.suggestions.report?.evaluationIdentity).toBeTruthy();
+        expect(state.suggestions.report?.evaluationIdentity).toBe(evaluationIdentity ?? undefined);
+        expect(JSON.stringify(requests.at(-1))).toContain("limit");
         expect(
           (
             await call(session, "planning.fromEvaluation", {
@@ -1035,8 +1061,24 @@ describe("local workspace session router", () => {
         } finally {
           globalThis.fetch = originalFetch;
         }
+        const snapshots: [string, string][] = [];
+        let cancelled: Promise<Response> | undefined;
+        const unsubscribe = session.subscribe((event) => {
+          const current = session.snapshot() as State;
+          snapshots.push([current.evaluation.status, current.suggestions.status]);
+          const checked = validateWorkflowSessionEvent(event);
+          if (
+            !partial &&
+            current.suggestions.status === "running" &&
+            checked.ok &&
+            checked.value.stage === "started"
+          )
+            cancelled = call(session, "suggestions.cancel", {});
+        });
         const restarted = await call(session, "evaluation.start", {
+          selectionId,
           target: { kind: "snippet", text: "function updated() {}" },
+          includeSuggestions: true,
         });
         expect(restarted.state.plan).toBeNull();
         expect(restarted.state.disclosure).toBeNull();
@@ -1047,7 +1089,28 @@ describe("local workspace session router", () => {
             })
           ).ok,
         ).toBe(false);
-        await call(session, "evaluation.cancel", {});
+        expect(restarted.ok).toBe(true);
+        const chained = await next(
+          (value) => value.suggestions.status !== "idle" && value.suggestions.status !== "running",
+        );
+        unsubscribe();
+        expect(["completed", "partial"]).toContain(chained.evaluation.status);
+        expect(snapshots[0]).toEqual(["running", "idle"]);
+        expect(snapshots[1]).toEqual([chained.evaluation.status, "running"]);
+        expect(snapshots[2]).toEqual([chained.evaluation.status, "running"]);
+        if (partial) {
+          expect(["partial", "completed"]).toContain(chained.suggestions.status);
+          const chainedIdentity = chained.evaluation.identity;
+          if (!chainedIdentity) throw new Error("Expected a chained evaluation identity");
+          expect(chained.suggestions.report?.evaluationIdentity).toBe(chainedIdentity);
+          expect(requests).toHaveLength(6);
+        } else {
+          expect((await cancelled)?.ok).toBe(true);
+          expect(chained.suggestions.status).toBe("cancelled");
+          expect(chained.evaluation.identity).toBeTruthy();
+          expect(requests).toHaveLength(5);
+        }
+        expect(chained.executionDisclosure).toBeNull();
         expect(JSON.stringify(state)).not.toContain("review-test-private-key");
       } finally {
         server.stop(true);
@@ -1055,36 +1118,48 @@ describe("local workspace session router", () => {
     },
   );
 
-  test("review cancellation revokes the pending request and stale approvals", async () => {
+  test("review cancellation emits terminal statuses before the first model call", async () => {
     const session = new SessionRouter({
       configuredModel: {
         endpoint: "http://127.0.0.1:1/v1",
         config: { model: "review-model" },
       },
     });
-    await call(session, "model.configured", {});
-    const pending = Promise.withResolvers<void>();
-    const unsubscribe = session.subscribe(() => {
-      if ((session.snapshot() as State).executionDisclosure) pending.resolve();
+    const selected = await call(session, "model.configured", {});
+    let cancellation: Promise<Response> | undefined;
+    const unsubscribe = session.subscribe((event) => {
+      const current = session.snapshot() as State;
+      const checked = validateWorkflowSessionEvent(event);
+      if (
+        current.evaluation.status === "running" &&
+        checked.ok &&
+        checked.value.stage === "started"
+      )
+        cancellation = call(session, "evaluation.cancel", {});
     });
-    await call(session, "evaluation.start", { target: { kind: "snippet", text: "const x = 1;" } });
-    await pending.promise;
-    const identity = (session.snapshot() as State).executionDisclosure!.identity;
-    expect((await call(session, "evaluation.cancel", {})).state.evaluation.status).toBe(
-      "cancelled",
-    );
-    expect((await call(session, "execution.disclosure.allow", { identity })).ok).toBe(false);
-    expect((session.snapshot() as State).executionDisclosure).toBeNull();
+    const started = await call(session, "evaluation.start", {
+      selectionId: selected.state.model?.selectionId,
+      target: { kind: "snippet", text: "const x = 1;" },
+      includeSuggestions: true,
+    });
+    const cancelled = await cancellation;
+    expect(started.ok).toBe(true);
+    expect(cancelled?.ok).toBe(true);
+    expect(cancelled?.state.evaluation.status).toBe("cancelled");
+    expect(cancelled?.state.suggestions.status).toBe("cancelled");
+    expect(cancelled?.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
+    expect(cancelled?.state.executionDisclosure).toBeNull();
+    expect((await call(session, "evaluation.cancel", {})).ok).toBe(false);
     unsubscribe();
   });
-  test("denying review disclosure produces a real failed report without sending", async () => {
+  test("failed evaluation terminates chained suggestions without a pending approval or extra model call", async () => {
     let requests = 0;
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch() {
         requests++;
-        return new Response("must not be sent");
+        return new Response("private provider review failure", { status: 503 });
       },
     });
     try {
@@ -1094,32 +1169,34 @@ describe("local workspace session router", () => {
           config: { model: "review-model" },
         },
       });
-      await call(session, "model.configured", {});
-      const proposed = Promise.withResolvers<void>();
+      const selected = await call(session, "model.configured", {});
       const finished = Promise.withResolvers<void>();
       const unsubscribe = session.subscribe(() => {
         const state = session.snapshot() as State;
-        if (state.executionDisclosure) proposed.resolve();
-        if (state.evaluation.status === "failed") finished.resolve();
+        if (state.suggestions.status === "failed") finished.resolve();
       });
-      await call(session, "evaluation.start", {
+      const started = await call(session, "evaluation.start", {
+        selectionId: selected.state.model?.selectionId,
         target: { kind: "snippet", text: "const x = 1;" },
+        includeSuggestions: true,
       });
-      await proposed.promise;
-      const state = session.snapshot() as State;
-      await call(session, "execution.disclosure.deny", {
-        identity: state.executionDisclosure!.identity,
-      });
+      expect(started.ok).toBe(true);
       await finished.promise;
       const result = session.snapshot() as State;
       expect(result.evaluation.report?.status).toBe("failed");
+      expect(result.evaluation.identity).toBeNull();
+      expect(result.executionDisclosure).toBeNull();
+      expect(result.suggestions.status).toBe("failed");
+      expect(result.suggestions.issues).toMatchObject([{ code: "evaluation_unusable" }]);
+      expect(JSON.stringify(result)).toContain("HTTP 503");
+      expect(JSON.stringify(result)).not.toContain("private provider review failure");
       const planning = await call(session, "planning.fromEvaluation", {
         id: "plan",
         text: "Fix the issues",
       });
       expect(planning.ok).toBe(false);
       expect(planning.error?.message).toBe("A usable evaluation is required for planning");
-      expect(requests).toBe(0);
+      expect(requests).toBe(1);
       unsubscribe();
     } finally {
       server.stop(true);
