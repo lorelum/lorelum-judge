@@ -2,7 +2,7 @@
 
 ## 开发环境
 
-仓库使用 Bun 1.4.2 和 Node 22.21.0（`check:dist` 在 Node ESM 下加载构建产物）。核心包在根目录安装和验证，无需私有仓库凭据：
+仓库使用 Bun 1.4.2 和 Node 22.21.0（`check:dist` 在 Node ESM 下加载构建产物），并在根目录提供唯一验证入口：
 
 ```sh
 bun install --frozen-lockfile
@@ -10,9 +10,6 @@ bun run validate
 ```
 
 本地命令必须与 `.github/workflows/validate.yml` 使用相同的包管理器和验证入口。
-
-[本地对话页](apps/local-judge-chat/README.md)独立安装和验证。其独立 CI 检查使用只读
-`LUMEN_UI_READ_TOKEN`，不在 fork PR 上运行，也不是核心合并检查。
 
 ## 协作语言
 

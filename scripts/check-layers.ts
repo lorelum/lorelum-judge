@@ -48,6 +48,15 @@ const corePolicies: Readonly<Record<string, PackageDependencyPolicy>> = {
     runtime: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
     test: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
   },
+  "@lorelum/judge-local-chat": {
+    runtime: [
+      "@lorelum/judge",
+      "@lorelum/judge-protocol",
+      "@lorelum/judge-runtime",
+      "@lorelum/provider-openai-compatible",
+    ],
+    test: [],
+  },
 };
 
 function policyFor(packageName: string): PackageDependencyPolicy | undefined {
@@ -92,36 +101,44 @@ function listTypeScriptFiles(directory: string): string[] {
     if (statSync(path).isDirectory()) {
       return listTypeScriptFiles(path);
     }
-    return path.endsWith(".ts") && !path.endsWith(".d.ts") ? [path] : [];
+    return /\.tsx?$/.test(path) && !path.endsWith(".d.ts") ? [path] : [];
   });
 }
 
+const tsxScanner = new Bun.Transpiler({ loader: "tsx" });
+
 function moduleSpecifiers(path: string): string[] {
   const source = readFileSync(path, "utf8");
+  if (path.endsWith(".tsx")) return tsxScanner.scanImports(source).map((entry) => entry.path);
   const [imports] = parse(source);
   return imports.flatMap((entry) => (entry.n === undefined ? [] : [entry.n]));
 }
 
 function readWorkspacePackages(repositoryRoot: string): WorkspacePackage[] {
-  const workspaceRoot = join(repositoryRoot, "packages");
-  if (!statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory()) return [];
-  return readdirSync(workspaceRoot)
-    .map((entry) => join(workspaceRoot, entry))
-    .filter((path) => statSync(path).isDirectory())
-    .filter((path) => statSync(join(path, "package.json"), { throwIfNoEntry: false })?.isFile())
-    .map((directory) => {
-      const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as {
-        name: string;
-        dependencies?: Record<string, string>;
-        devDependencies?: Record<string, string>;
-      };
-      return {
-        directory,
-        name: manifest.name,
-        dependencies: manifest.dependencies ?? {},
-        devDependencies: manifest.devDependencies ?? {},
-      };
-    });
+  const workspaceRoots = [join(repositoryRoot, "packages"), join(repositoryRoot, "apps")];
+
+  return workspaceRoots.flatMap((workspaceRoot) =>
+    (statSync(workspaceRoot, { throwIfNoEntry: false })?.isDirectory()
+      ? readdirSync(workspaceRoot)
+      : []
+    )
+      .map((entry) => join(workspaceRoot, entry))
+      .filter((path) => statSync(path).isDirectory())
+      .filter((path) => statSync(join(path, "package.json"), { throwIfNoEntry: false })?.isFile())
+      .map((directory) => {
+        const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8")) as {
+          name: string;
+          dependencies?: Record<string, string>;
+          devDependencies?: Record<string, string>;
+        };
+        return {
+          directory,
+          name: manifest.name,
+          dependencies: manifest.dependencies ?? {},
+          devDependencies: manifest.devDependencies ?? {},
+        };
+      }),
+  );
 }
 
 function packageForPath(path: string, packages: readonly WorkspacePackage[]) {
@@ -210,6 +227,11 @@ function checkImports(
           target,
           "relative imports may not cross package boundaries",
         );
+        continue;
+      }
+
+      if (source.name === "@lorelum/judge-local-chat" && specifier !== target.name) {
+        recordFailure(failures, source, target, "application imports must use the package entry");
         continue;
       }
 

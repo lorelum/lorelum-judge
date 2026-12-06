@@ -1,6 +1,6 @@
-import { evaluateCode, generateCodeSuggestions, type ReviewMethodInput } from "@lorelum/judge";
+import type { ReviewMethodInput } from "@lorelum/judge";
 import type { CodeEvaluationReport } from "@lorelum/judge-protocol";
-import type { ModelPort, ModelRequest, RuntimeMessage } from "@lorelum/judge-runtime";
+import type { ModelPort } from "@lorelum/judge-runtime";
 import {
   createOpenAiCompatibleModel,
   describeEndpoint,
@@ -10,18 +10,22 @@ import {
   PROVIDER_LABEL,
 } from "@lorelum/provider-openai-compatible";
 
-const prLink = /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*(?![\w/-])/i;
-const fencedCode = /```[^\n]*\n([\s\S]*?)```/;
-const labels = { chat: "模型回复", evaluation: "代码评价", suggestions: "修改建议" };
-const outcomes = {
-  completed: "已完成",
-  partial: "部分结果",
-  failed: "失败",
-  cancelled: "已取消",
-};
+import { ApprovalModel, type Preview } from "./approval.js";
+import {
+  type Kind,
+  labels,
+  type Outcome,
+  parseSubmission,
+  runChat,
+  runEvaluation,
+  runSuggestions,
+  type TaskResult,
+  taskResult,
+} from "./tasks.js";
 
-type Kind = keyof typeof labels;
-type Outcome = keyof typeof outcomes;
+type Work =
+  | ReturnType<typeof parseSubmission>
+  | { kind: "suggestions"; evaluation: CodeEvaluationReport };
 type Turn = {
   id: string;
   role: "user" | "assistant";
@@ -29,20 +33,12 @@ type Turn = {
   label?: string;
   report?: string;
 };
-type Preview = {
-  id: string;
-  recipient: string;
-  config: { model: string };
-  messages: readonly RuntimeMessage[];
-};
-type Pending = { preview: Preview; allow: () => void };
-type Job = { id: string; kind: Kind; controller: AbortController; pending: Pending | null };
-type ModelConfig = { model: string };
+type Job = { id: string; kind: Kind; controller: AbortController; model: ApprovalModel };
 interface Selection {
   provider: ModelPort;
   recipient: string;
   endpoint: string;
-  config: ModelConfig;
+  config: Preview["config"];
   method: Extract<ReviewMethodInput, { kind: "llm" }>;
 }
 
@@ -82,18 +78,6 @@ function selectModel(endpoint: EndpointDescription, name: string, apiKey?: strin
   };
 }
 
-function decodedText(value: string) {
-  for (;;) {
-    const decoded = value
-      .replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      )
-      .replace(/\\\\/g, "\\");
-    if (decoded === value) return value;
-    value = decoded;
-  }
-}
-
 function textField(value: unknown, limit: number) {
   if (typeof value !== "string" || !value.trim() || value.length > limit)
     throw new Error("请填写有效内容并检查长度。");
@@ -122,25 +106,15 @@ export class ChatSession {
       this.#configure(options.endpoint, options.model);
   }
 
-  #secret(text: string) {
-    const key = this.#key;
-    return !!key && (text.includes(key) || decodedText(text).includes(key));
-  }
+  #secret = (text: string) => !!this.#key && text.includes(this.#key);
 
   #configure(rawEndpoint: unknown, rawName: unknown) {
-    const endpoint = describeEndpoint(textField(rawEndpoint, 2000));
+    const address = textField(rawEndpoint, 2000);
     const name = textField(rawName, 200);
-    let address = endpoint.url;
-    for (;;) {
-      if (this.#secret(address)) throw new Error("接收方地址包含受保护的凭据。");
-      const decoded = decodeURIComponent(address);
-      if (decoded === address || !/%[0-9a-f]{2}/i.test(decoded)) {
-        if (this.#secret(decoded)) throw new Error("接收方地址包含受保护的凭据。");
-        break;
-      }
-      address = decoded;
-    }
+    if (this.#secret(address)) throw new Error("接收方地址包含受保护的凭据。");
     if (this.#secret(name)) throw new Error("模型名称包含受保护的凭据。");
+    const endpoint = describeEndpoint(address);
+    if (this.#secret(endpoint.url)) throw new Error("接收方地址包含受保护的凭据。");
     this.#selection = selectModel(
       endpoint,
       name,
@@ -177,7 +151,7 @@ export class ChatSession {
         ? {
             id: active.id,
             kind: active.kind,
-            preview: active.pending?.preview ?? null,
+            preview: active.model.preview,
             stopping: active.controller.signal.aborted,
           }
         : null,
@@ -197,144 +171,51 @@ export class ChatSession {
     if (this.#turns.length > 40) this.#turns.shift();
   }
 
-  #finish(job: Job, status: Outcome, text?: string, report?: string) {
+  #finish(job: Job, result: TaskResult) {
     if (this.#current !== job) return;
-    job.controller.abort();
+    if (
+      result.evaluation &&
+      !job.controller.signal.aborted &&
+      (result.status === "completed" || result.status === "partial")
+    )
+      this.#evaluation = result.evaluation;
     this.#current = undefined;
-    this.#last = { id: job.id, status };
-    const label = labels[job.kind];
-    this.#append(
-      "assistant",
-      job.kind === "chat" && text && status === "completed"
-        ? text
-        : [text, `${label}${outcomes[status]}。`].filter(Boolean).join("\n\n"),
-      label,
-      report,
-    );
+    this.#last = { id: job.id, status: result.status };
+    this.#append("assistant", result.text, labels[job.kind], result.report);
     this.#emit();
   }
 
-  #model(job: Job, selection: Selection): ModelPort {
-    return {
-      generate: async (request: ModelRequest) => {
-        const signal = AbortSignal.any([job.controller.signal, request.signal]);
-        signal.throwIfAborted();
-        if (job.pending) throw new Error("已有模型请求等待审核。");
-        if (request.messages.some(({ content }) => this.#secret(content)))
-          throw new Error("请求包含受保护的凭据。");
-        const preview: Preview = {
-          id: crypto.randomUUID(),
-          recipient: selection.recipient,
-          config: selection.config,
-          messages: structuredClone(request.messages),
-        };
-        const decision = Promise.withResolvers<void>();
-        const abort = () => decision.reject(signal.reason);
-        job.pending = { preview, allow: decision.resolve };
-        signal.addEventListener("abort", abort, { once: true });
-        this.#emit();
-        try {
-          await decision.promise;
-          signal.throwIfAborted();
-          return await selection.provider.generate({
-            ...request,
-            signal,
-            messages: preview.messages,
-            config: preview.config,
-          });
-        } finally {
-          signal.removeEventListener("abort", abort);
-          if (job.pending?.preview === preview) {
-            job.pending = null;
-            if (this.#current === job) this.#emit();
-          }
-        }
-      },
-    };
-  }
-
-  async #run(job: Job, selection: Selection, text: string, snippet: boolean) {
-    const model = this.#model(job, selection);
-    const signal = job.controller.signal;
+  async #run(job: Job, selection: Selection, work: Work) {
+    const {
+      model,
+      controller: { signal },
+    } = job;
     const ports = { model, method: selection.method, signal, allowModelDisclosure: true };
+    let result: TaskResult;
     try {
-      if (job.kind === "chat") {
-        const messages = this.#turns
-          .slice(-12)
-          .map(({ role, text: content }) => ({ role, content }));
-        const reply = await model.generate({
-          runId: job.id,
-          stepIndex: 0,
-          signal,
-          messages,
-          tools: [],
-        });
-        signal.throwIfAborted();
-        if (reply.kind !== "message") throw new Error("模型未返回文本。");
-        this.#finish(job, "completed", reply.content);
-      } else if (job.kind === "evaluation") {
-        const pr = snippet ? null : text.match(prLink)?.[0];
-        const fence = snippet ? null : text.match(fencedCode);
-        const request = snippet ? "" : text.replace(pr ?? fence?.[0] ?? "", "").trim();
-        const target = pr ?? { kind: "snippet" as const, text: fence?.[1] ?? text };
-        const result = await evaluateCode({ target, ...(request ? { request } : {}) }, ports);
-        if (this.#current !== job) return;
-        if (!result.ok)
-          return this.#finish(
-            job,
-            signal.aborted ? "cancelled" : "failed",
-            undefined,
-            JSON.stringify(result.issues, null, 2),
-          );
-        const report = result.value;
-        if (!signal.aborted && (report.status === "completed" || report.status === "partial"))
-          this.#evaluation = report;
-        const findings = report.result?.problems ?? [];
-        const judgment = report.result?.verdicts.find(
-          ({ verdict }) => verdict === "unmet" || verdict === "weak",
-        );
-        const summary = findings.length
-          ? findings
-              .slice(0, 5)
-              .map(({ title, condition, impact }) =>
-                [title, condition, impact].filter(Boolean).join("\n"),
-              )
-              .join("\n\n")
-          : judgment?.rationale;
-        const diagnostics = [
-          ...report.preparation.flatMap(({ stage, error }) =>
-            error ? [`${stage}: ${error}`] : [],
-          ),
-          ...report.issues.map(({ code, message }) => `${code}: ${message}`),
-        ];
-        const details = diagnostics.length
-          ? `${result.text}\n\n## 诊断\n\n${diagnostics.map((line) => `- ${line}`).join("\n")}`
-          : result.text;
-        this.#finish(job, signal.aborted ? "cancelled" : report.status, summary, details);
-      } else {
-        const evaluation = this.#evaluation;
-        if (!evaluation) throw new Error("请先完成代码评价。");
-        const result = await generateCodeSuggestions({ evaluation }, ports);
-        if (!result.ok)
-          return this.#finish(
-            job,
-            signal.aborted ? "cancelled" : "failed",
-            undefined,
-            JSON.stringify(result.issues, null, 2),
-          );
-        const suggestions = result.value.result?.suggestions ?? [];
-        const summary = suggestions.length
-          ? suggestions
-              .slice(0, 5)
-              .map(({ problem, direction }) => `${problem}\n${direction}`)
-              .join("\n\n")
-          : result.value.gaps[0]?.message;
-        this.#finish(job, signal.aborted ? "cancelled" : result.value.status, summary, result.text);
+      switch (work.kind) {
+        case "chat": {
+          const messages = this.#turns
+            .slice(-12)
+            .map(({ role, text: content }) => ({ role, content }));
+          result = await runChat(model, job.id, signal, messages);
+          break;
+        }
+        case "evaluation":
+          result = await runEvaluation(work.input, ports);
+          break;
+        case "suggestions":
+          result = await runSuggestions(work.evaluation, ports);
+          break;
       }
+      if (signal.aborted && result.status !== "cancelled")
+        result = taskResult(job.kind, "cancelled", undefined, result.report);
     } catch {
-      if (signal.aborted) this.#finish(job, "cancelled");
-      else this.#finish(job, "failed", "请求未完成。请检查模型连接、权限或输入材料。");
+      result = signal.aborted
+        ? taskResult(job.kind, "cancelled")
+        : taskResult(job.kind, "failed", "请求未完成。请检查模型连接、权限或输入材料。");
     }
+    this.#finish(job, result);
   }
 
   dispatch(action: string, payload: unknown) {
@@ -345,18 +226,12 @@ export class ChatSession {
       const active = this.#current;
       if (action === "stop") {
         if (!active || active.id !== data.id) throw new Error("该任务已结束。");
-        active.pending = null;
         active.controller.abort();
         this.#emit();
         return { ok: true as const };
       }
       if (action === "approve") {
-        const pending = active?.pending;
-        if (!active || !pending || pending.preview.id !== data.id)
-          throw new Error("请求已变化，请查看最新预览。");
-        active.pending = null;
-        pending.allow();
-        this.#emit();
+        if (!active?.model.approve(data.id)) throw new Error("请求已变化，请查看最新预览。");
         return { ok: true as const };
       }
       if (active) throw new Error("请等待当前任务完成或先取消。");
@@ -371,31 +246,34 @@ export class ChatSession {
       const text =
         action === "suggest" ? "根据当前评价生成修改建议" : textField(data.text, 120_000);
       if (this.#secret(text)) throw new Error("输入包含受保护的凭据。");
-      const snippet = action === "submit" && data.snippet === true;
-      const pr = !snippet && prLink.test(text);
-      const fence = !snippet && fencedCode.test(text);
-      if (pr && fence) throw new Error("请在同一次评价中只提供一段代码或一个 PR 链接。");
-      const kind: Kind =
-        snippet || pr || fence
-          ? "evaluation"
-          : action === "suggest" ||
-              (/(?:当前|刚才|上次|这份).*评价/u.test(text) &&
-                /修改建议|修复建议|怎么改/u.test(text))
-            ? "suggestions"
-            : "chat";
-      if (kind === "suggestions" && !this.#evaluation?.result?.problems.length)
-        throw new Error("当前评价没有可用于生成建议的具体问题。");
-      if (kind === "evaluation") this.#evaluation = undefined;
+      let work: Work;
+      if (action === "suggest") {
+        const evaluation = this.#evaluation;
+        if (!evaluation?.result?.problems.length)
+          throw new Error("当前评价没有可用于生成建议的具体问题。");
+        work = { kind: "suggestions", evaluation };
+      } else {
+        work = parseSubmission(text, data.snippet === true);
+      }
+      if (work.kind === "evaluation") this.#evaluation = undefined;
+      const controller = new AbortController();
       const job: Job = {
         id: crypto.randomUUID(),
-        kind,
-        controller: new AbortController(),
-        pending: null,
+        kind: work.kind,
+        controller,
+        model: new ApprovalModel(
+          selection.provider,
+          selection.recipient,
+          selection.config,
+          controller.signal,
+          () => this.#emit(),
+          this.#secret,
+        ),
       };
       this.#current = job;
       this.#append("user", text);
       this.#emit();
-      void this.#run(job, selection, text, snippet);
+      void this.#run(job, selection, work);
       return { ok: true as const, id: job.id };
     } catch (err) {
       const message = err instanceof Error ? err.message : "操作未完成。";

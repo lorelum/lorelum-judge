@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const repositoryRoot = resolve(import.meta.dir, "..");
+const workspaceRoots = ["packages", "apps"] as const;
 
 interface PackageManifest {
   readonly name?: string;
@@ -17,11 +18,17 @@ interface PackageManifest {
 }
 
 function packageDirectories(): string[] {
-  const root = join(repositoryRoot, "packages");
-  return readdirSync(root)
-    .map((entry) => join(root, entry))
-    .filter((directory) => statSync(directory).isDirectory())
-    .filter((directory) => statSync(join(directory, "package.json")).isFile());
+  return workspaceRoots.flatMap((workspaceRoot) => {
+    const root = join(repositoryRoot, workspaceRoot);
+    if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+      return [];
+    }
+
+    return readdirSync(root)
+      .map((entry) => join(root, entry))
+      .filter((directory) => statSync(directory).isDirectory())
+      .filter((directory) => statSync(join(directory, "package.json")).isFile());
+  });
 }
 
 function importTarget(directory: string): string | undefined {
