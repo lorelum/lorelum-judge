@@ -119,18 +119,20 @@ export class PlanningSession {
   async generate(options: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
     this.#invalidatePremises();
     const generation = this.#generation;
-    if (options.signal.aborted) return stateError("Planning request was aborted");
     const revision = (this.#plan?.revision ?? 0) + 1;
     const inputs = structuredClone(this.#inputs);
     const previous = this.#plan ? structuredClone(this.#plan) : null;
     let resolved: Identity | undefined;
     let instructions: string;
+    let signal: AbortSignal;
     try {
+      signal = options.signal;
       resolved = options.resolvedConflictsOf;
       instructions = options.instructions ?? "";
     } catch (error) {
       return { ok: false, error: { kind: "input", error } };
     }
+    if (signal.aborted) return stateError("Planning request was aborted");
     if (
       resolved !== undefined &&
       (resolved !== this.#identity || !previous?.conflicts.length || !instructions.trim())
@@ -139,13 +141,26 @@ export class PlanningSession {
         "Conflict resolution requires the displayed conflicting plan and the user's instructions",
       );
     }
+    if (
+      resolved !== undefined &&
+      previous?.conflicts.some((conflict) =>
+        conflict.sourceIds.some(
+          (id) =>
+            !sameData(
+              previous.sources.find((source) => source.id === id),
+              inputs.sources.find((source) => source.id === id),
+            ),
+        ),
+      )
+    )
+      return stateError("Review the updated conflict sources before resolving the plan");
     let response: ModelResponse;
     try {
       response = await options.model.generate({
         runId: options.runId,
         // Each standalone planning request is a single step; revision belongs to the plan.
         stepIndex: 0,
-        signal: options.signal,
+        signal,
         tools: [],
         ...(options.config === undefined ? {} : { config: options.config }),
         messages: [
@@ -165,6 +180,7 @@ export class PlanningSession {
               task: inputs.task,
               sources: inputs.sources,
               previousPlan: previous,
+              resolvedConflictsOf: resolved,
               instructions,
             }),
           },
@@ -175,7 +191,7 @@ export class PlanningSession {
     }
     if (generation !== this.#generation)
       return stateError("Planning inputs or session state changed during generation");
-    if (options.signal.aborted) return stateError("Planning request was aborted");
+    if (signal.aborted) return stateError("Planning request was aborted");
     let value: unknown;
     try {
       switch (response.kind) {
@@ -230,11 +246,18 @@ export class PlanningSession {
         "Copy each known conflict with current sources exactly, including its description and ordered sourceIds, or supply the user's resolution",
       );
     }
+    if (
+      resolved !== undefined &&
+      previous?.conflicts.some((known) =>
+        plan.conflicts.some((current) => sameData(known, current)),
+      )
+    )
+      return stateError("The model retained a conflict already resolved by the user");
     const identity = workflowPlanIdentity(plan);
     if (!identity.ok) return { ok: false, error: { kind: "validation", issues: identity.issues } };
+    if (signal.aborted) return stateError("Planning request was aborted");
     if (generation !== this.#generation)
       return stateError("Planning inputs or session state changed during generation");
-    if (options.signal.aborted) return stateError("Planning request was aborted");
     this.#plan = plan;
     this.#acceptanceProposed = !("acceptance" in inputs.task);
     this.#identity = identity.identity;

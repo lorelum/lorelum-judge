@@ -154,6 +154,8 @@ describe("workflow plan", () => {
     const conflict = plan();
     conflict.conflicts.push({ description: "conflict", sourceIds: ["absent"] });
     expect(validateWorkflowPlan(conflict).ok).toBe(false);
+    required(conflict.conflicts[0]).sourceIds = [];
+    expect(validateWorkflowPlan(conflict).ok).toBe(false);
   });
 
   test("enforces schema, source version and content, task validation, and safe revisions", () => {

@@ -143,6 +143,8 @@ export function validateWorkflowPlan(input: unknown): ValidationResult<WorkflowP
       });
     }
     value.conflicts.forEach((conflict, index) => {
+      if (!conflict.sourceIds.length)
+        issue(`$.conflicts[${index}].sourceIds`, "conflict requires a source");
       const refs = new Set<string>();
       conflict.sourceIds.forEach((id, refIndex) => {
         const path = `$.conflicts[${index}].sourceIds[${refIndex}]`;

@@ -196,9 +196,21 @@ describe("planning session", () => {
     expect(
       (await session.generate({ ...options, resolvedConflictsOf: first.value.identity })).ok,
     ).toBe(false);
+    const unapplied = await session.generate({
+      ...options,
+      resolvedConflictsOf: revised.value.identity,
+      model: modelFor((plan) => ({ ...plan, conflicts: revised.value.plan.conflicts })),
+    });
+    expect(unapplied).toMatchObject({ ok: false, error: { kind: "state" } });
     let reads = 0;
     const resolved = await session.generate({
       ...options,
+      model: modelFor((plan, request) => {
+        const prompt = JSON.parse(required(request.messages[1]).content);
+        if (prompt.resolvedConflictsOf !== revised.value.identity)
+          throw new Error("Missing displayed plan identity");
+        return plan;
+      }),
       resolvedConflictsOf: revised.value.identity,
       get instructions() {
         return ++reads === 1 ? options.instructions : "";
@@ -231,6 +243,18 @@ describe("planning session", () => {
       ),
     ).toMatchObject({ ok: false, error: { kind: "state" } });
     expect(session.review()?.identity).toBe(original.value.identity);
+    expect(
+      session.updateInputs({ task, sources: [...sources, { ...extra, version: "2" }] }).ok,
+    ).toBe(true);
+    expect(
+      await session.generate({
+        model: withConflicts([]),
+        runId: "old-resolution",
+        signal,
+        resolvedConflictsOf: original.value.identity,
+        instructions: "Use JSON",
+      }),
+    ).toMatchObject({ ok: false, error: { kind: "state" } });
     expect(session.updateInputs(inputs).ok).toBe(true);
     expect(await generate(session, withConflicts([]))).toMatchObject({
       ok: false,
