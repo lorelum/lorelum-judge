@@ -6,7 +6,7 @@ import { Textarea } from "@lorelum/lumen-ui/components/textarea";
 import { Message } from "@lorelum/lumen-ui/pro/message";
 import { PromptInput } from "@lorelum/lumen-ui/pro/prompt-input";
 import { LumenProvider } from "@lorelum/lumen-ui/themes";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
@@ -25,6 +25,7 @@ type Plan = {
   eligible: boolean;
   acceptanceProposed: boolean;
   plan: {
+    id: string;
     goal: string;
     scope: string[];
     task: { acceptance: { id: string; text: string; source: { origin: string; ref: string } }[] };
@@ -32,16 +33,19 @@ type Plan = {
     checks: { id: string; description: string; acceptanceIds: string[] }[];
     nonGoals: string[];
     missing: string[];
-    conflicts: { description: string; sourceIds: string[] }[];
+    conflicts: { id: string; description: string; sourceIds: string[] }[];
   };
 };
 
-function portablePlan({ plan }: Plan): string {
+function portablePlan({ plan, acceptanceProposed }: Plan): string {
   const sections: [string, string[]][] = [
     ["范围", plan.scope],
     ["修改步骤", plan.steps.map((step) => step.description)],
     ["验证", plan.checks.map((check) => check.description)],
-    ["完成标准", plan.task.acceptance.map((item) => item.text)],
+    [
+      acceptanceProposed ? "完成标准（提议）" : "完成标准",
+      plan.task.acceptance.map((item) => item.text),
+    ],
     ["不在范围内", plan.nonGoals],
     ["待确认", [...plan.missing, ...plan.conflicts.map((item) => item.description)]],
   ];
@@ -55,14 +59,26 @@ function portablePlan({ plan }: Plan): string {
 type ChatMessage = { role: "user" | "assistant"; content: string };
 type ConversationMessage = ChatMessage & {
   label?: string;
-  analysis?: AnalysisResult;
-  diagnostic?: string;
+  turnId?: string;
 };
 type AnalysisKind = "evaluation" | "suggestions";
-type TrackedAnalysis = {
-  sequence: number;
-  pending: AnalysisKind[];
+type ReviewTurn = {
+  id: string;
+  userText: string;
+  kind: AnalysisKind;
+  progress: NonNullable<WorkspaceState["reviewProgress"]>;
+  evaluation: AnalysisResult | null;
+  suggestions: AnalysisResult | null;
 };
+type OrdinaryTurn = {
+  id: string;
+  userText: string;
+  reply: string | null;
+  status: "running" | "completed" | "failed" | "cancelled";
+  progress: ReviewTurn["progress"];
+};
+type Draft = { text: string };
+type Submission = { original: Draft; cleared: Draft };
 type AnalysisResult = {
   status: "idle" | "running" | "completed" | "partial" | "failed" | "cancelled";
   report: unknown | null;
@@ -103,6 +119,8 @@ type WorkspaceState = {
       httpStatus?: number;
     }[];
   } | null;
+  reviewTurns: ReviewTurn[];
+  chatTurns: OrdinaryTurn[];
   suggestions: AnalysisResult;
   plan: Plan | null;
   planningRunning?: boolean;
@@ -149,7 +167,7 @@ type WorkspaceState = {
       workspaceRoot: string | null;
       evidence: {
         candidateIdentity: string;
-        checks: { id: string; status: string }[];
+        checks: { spec: { id: string }; result: { status: string } }[];
         review: unknown;
         reviewStatus: string;
         stopReason: string | null;
@@ -337,45 +355,33 @@ function analysisMessage(
         );
       return [reason, context.join("")].filter(Boolean).join("\n\n");
     }
-    const answers = findings?.summary.filter((item) => item.problemIds.length === 0) ?? [];
-    const allProblems = findings?.problems ?? [];
-    const comparison = Boolean(report?.source.comparisons.length);
-    const problems = comparison
-      ? allProblems.filter(
+    const problems = findings?.problems ?? [];
+    const comparison = !!report?.source.comparisons.length;
+    const relevant = comparison
+      ? problems.filter(
           (item) => item.attribution === "introduced" || item.attribution === "amplified",
         )
-      : allProblems;
-    const rank = { high: 0, medium: 1, low: 2 };
-    for (const item of [...problems]
-      .sort((a, b) => rank[a.severity] - rank[b.severity])
-      .slice(0, 5)) {
-      const location = item.locations[0];
-      const source = report?.source.items.find((entry) => entry.id === location?.itemId);
-      summary.push(
-        [
-          item.title,
-          item.condition,
-          item.impact,
-          source && location ? `${source.path}:${location.startLine}` : undefined,
-          item.attribution === "pre_existing"
-            ? "归因：已有问题"
-            : item.attribution === "undetermined"
-              ? "归因：与本次变更的关系待核实"
-              : undefined,
-        ]
-          .filter(Boolean)
-          .join("\n"),
-      );
+      : problems;
+    if (findings) {
+      if (relevant.length) {
+        const high = relevant.filter((item) => item.severity === "high").length;
+        summary.push(
+          `${comparison ? "本次改动新增或加重" : "已检查范围内发现"} ${relevant.length} 项问题${high ? `，其中 ${high} 项影响较大` : ""}。`,
+        );
+      } else if (comparison) {
+        summary.push("已检查的改动中，暂未确认新增或加重的问题。");
+      } else {
+        summary.push("已检查范围内，没有单独列出的问题。");
+      }
+      if (problems.length > relevant.length)
+        summary.push(`另有 ${problems.length - relevant.length} 项既有或归因待核实的观察。`);
+      const unmet = findings.verdicts.filter(
+        (item) => item.verdict === "weak" || item.verdict === "unmet",
+      ).length;
+      if (unmet) summary.push(`${unmet} 项标准的判断为薄弱或未满足。`);
     }
-    if (problems.length > 5) summary.push(`另有 ${problems.length - 5} 项，见完整报告。`);
-    if (findings && comparison && !problems.length)
-      summary.push("在已检查的改动中，暂未确认这次变更新增或加重了问题。");
-    if (!problems.length && !allProblems.length)
-      summary.push(...answers.slice(0, 2).map((item) => item.text));
-    const otherCount = allProblems.length - problems.length;
-    if (otherCount) summary.push(`另有 ${otherCount} 条观察，完整报告保留了它们的位置和依据。`);
+    if (findings && result.status === "cancelled") summary.unshift("已取消，以下为停止前的结果。");
     if (result.status === "partial" && report) {
-      if (!summary.length) summary.push("本次检查未形成可核实的问题结论。");
       const attempt = report.execution?.attempts.at(-1);
       const limits: string[] = [];
       if (
@@ -394,45 +400,25 @@ function analysisMessage(
       )
         limits.push("部分判断缺少证据");
       if (!limits.length) limits.push("评价有未完成的环节");
-      summary.push(`检查范围有限。${limits.join("，")}，详见完整报告。`);
-      return [...summary, ...[...new Set(issues)].slice(0, 3)].join("\n\n");
+      summary.push(`${limits.join("，")}。`);
     }
-    if (result.status === "completed" && findings && !summary.length) {
-      const strong =
-        findings.verdicts.length > 0 &&
-        findings.verdicts.every((item) => item.verdict === "strong" || item.verdict === "met");
-      summary.push(
-        strong
-          ? "在已检查范围内，没有发现有充分依据的问题。"
-          : "没有可单独列出的问题；逐项判断见完整报告。",
-      );
-    }
+    if (findings) return summary.join("\n");
   } else {
     const report = result.report as CodeSuggestionReport | null;
     const suggestions = report?.result?.suggestions ?? [];
-    for (const item of suggestions.slice(0, 5))
-      summary.push(`${item.problem}\n建议：${item.direction}\n预期影响：${item.impact}`);
-    if (suggestions.length > 5) summary.push(`另有 ${suggestions.length - 5} 条建议，见完整报告。`);
-    if (!suggestions.length && report?.gaps.length)
-      issues.push(...report.gaps.map((item) => item.message));
+    if (report?.result) {
+      const required = suggestions.filter((item) => item.category === "required").length;
+      return `${analysisStatuses[result.status]}。共 ${suggestions.length} 条建议${required ? `，其中 ${required} 条需要处理` : ""}。`;
+    }
+    const firstGap = report?.gaps[0];
+    if (firstGap) issues.push(firstGap.message);
   }
   return [status, ...summary, ...[...new Set(issues)].slice(0, 3)].join("\n\n");
 }
 
-function reviewReply(
-  kind: AnalysisKind,
-  result: AnalysisResult,
-  progress: WorkspaceState["reviewProgress"],
-): ConversationMessage {
-  const reply: ConversationMessage = {
-    role: "assistant",
-    label: analysisLabels[kind],
-    content: analysisMessage(kind, result, progress),
-    analysis: result,
-  };
-  if (result.status === "completed") return reply;
+function reviewDiagnostic(result: AnalysisResult): string {
   const report = result.report as CodeEvaluationReport | CodeSuggestionReport | null;
-  const lines = [`${analysisLabels[kind]} · ${result.status}`];
+  const lines: string[] = [];
   for (const [label, issues] of [
     ["宿主错误码", result.issues],
     ["评价记录", report && "source" in report ? report.issues : null],
@@ -459,20 +445,7 @@ function reviewReply(
         lines.push(`正式评价：${(ms / 1000).toFixed(1)} 秒（${attempt.status}）`);
     }
   }
-  if (progress) {
-    lines.push(`任务开始：${new Date(progress.startedAt).toISOString()}`);
-    if (progress.endedAt) lines.push(`总用时：${progress.endedAt - progress.startedAt} ms`);
-    lines.push(`GitHub 请求 ${progress.githubRequests} 次，模型请求 ${progress.modelRequests} 次`);
-    for (const call of progress.operations ?? []) {
-      if (call.kind !== "model" && call.status !== "failed" && call.status !== "cancelled")
-        continue;
-      lines.push(
-        `#${call.id} ${call.label} ${call.status}${call.httpStatus === undefined ? "" : ` HTTP ${call.httpStatus}`}${call.durationMs === undefined ? "" : ` · ${(call.durationMs / 1000).toFixed(1)} 秒`}`,
-      );
-    }
-  }
-  reply.diagnostic = lines.join("\n");
-  return reply;
+  return lines.join("\n");
 }
 
 function CopyReportText({ text, label }: { text: string; label: string }) {
@@ -482,12 +455,14 @@ function CopyReportText({ text, label }: { text: string; label: string }) {
       <Button
         size="sm"
         variant="flat"
-        onClick={() =>
-          void navigator.clipboard.writeText(text).then(
-            () => setNotice("已复制"),
-            () => setNotice("复制失败，可选中上方文字复制。"),
-          )
-        }
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(text);
+            setNotice("已复制");
+          } catch {
+            setNotice("复制失败，可选中文字复制。");
+          }
+        }}
       >
         {label}
       </Button>
@@ -508,8 +483,7 @@ function ReviewDiagnostic({ text }: { text: string }) {
 
 function AnalysisDetails({ result }: { result: AnalysisResult }) {
   const [open, setOpen] = useState(false);
-  const report = result.report as CodeEvaluationReport | CodeSuggestionReport | null;
-  if (!report?.result || !result.text) return null;
+  if (!result.text) return null;
   return (
     <details className="result-panel" onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>查看完整报告与证据</summary>
@@ -530,6 +504,126 @@ function skippedAdvice(kind: AnalysisKind, result: AnalysisResult): boolean {
     result.issues.some(
       (issue) => issue?.code === "evaluation_unusable" || issue?.code === "evaluation_cancelled",
     )
+  );
+}
+
+function ReviewActivity({ progress, now }: { progress: ReviewTurn["progress"]; now: number }) {
+  const elapsed = Math.max(0, Math.floor(((progress.endedAt ?? now) - progress.startedAt) / 1000));
+  const stage =
+    progress.endedAt !== undefined
+      ? "任务结束"
+      : progress.modelPending
+        ? "等待模型回复"
+        : progress.githubPending
+          ? "读取 GitHub"
+          : "处理中";
+  return (
+    <section className="review-activity" aria-label="本轮调用记录">
+      <span>
+        {stage} · 用时 {elapsed} 秒
+      </span>
+      {progress.endedAt !== undefined && !progress.githubRequests && !progress.modelRequests && (
+        <p>本轮未调用 GitHub API 或模型。</p>
+      )}
+      {(["github", "model"] as const).map((kind) => {
+        const count = kind === "github" ? progress.githubRequests : progress.modelRequests;
+        if (!count) return null;
+        const calls = progress.operations?.filter((call) => call.kind === kind) ?? [];
+        return (
+          <details key={kind}>
+            <summary>
+              {kind === "github" ? "GitHub API" : "模型调用"} · {count} 次
+            </summary>
+            {count > calls.length && <p>显示最近 {calls.length} 次调用</p>}
+            <ol aria-label={kind === "github" ? "GitHub API 调用记录" : "模型调用记录"}>
+              {calls.map((call) => (
+                <li key={call.id}>
+                  <code>{call.label}</code>
+                  <span className="activity-status">
+                    {
+                      {
+                        running: "进行中",
+                        completed: "已返回",
+                        failed: "失败",
+                        cancelled: "已取消",
+                      }[call.status]
+                    }
+                    {call.httpStatus !== undefined && ` · HTTP ${call.httpStatus}`}
+                    {call.durationMs !== undefined
+                      ? ` · ${(call.durationMs / 1000).toFixed(1)} 秒`
+                      : call.status === "running" && call.startedAt !== undefined
+                        ? ` · ${Math.max(0, Math.floor((now - call.startedAt) / 1000))} 秒`
+                        : ""}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </details>
+        );
+      })}
+    </section>
+  );
+}
+
+function ReviewResults({ turn, now }: { turn: ReviewTurn; now: number }) {
+  return (
+    <>
+      <ReviewActivity progress={turn.progress} now={now} />
+      {(["evaluation", "suggestions"] as const).map((kind) => {
+        const result = turn[kind];
+        if (
+          !result ||
+          result.status === "idle" ||
+          result.status === "running" ||
+          skippedAdvice(kind, result)
+        )
+          return null;
+        const diagnostic = result.status !== "completed" && reviewDiagnostic(result);
+        return (
+          <Message key={kind} from="assistant" className="chat-message assistant">
+            <Message.Header className="message-label">{analysisLabels[kind]}</Message.Header>
+            <Message.Content variant="plain" className="message-content">
+              {analysisMessage(kind, result, turn.progress)}
+            </Message.Content>
+            <AnalysisDetails result={result} />
+            {diagnostic && <ReviewDiagnostic text={diagnostic} />}
+          </Message>
+        );
+      })}
+    </>
+  );
+}
+
+function ChatResult({ turn, now }: { turn: OrdinaryTurn; now: number }) {
+  const reply =
+    turn.reply ??
+    (turn.status === "failed"
+      ? "模型请求失败。"
+      : turn.status === "cancelled"
+        ? "已取消本次对话。"
+        : "");
+  return (
+    <>
+      <ReviewActivity progress={turn.progress} now={now} />
+      {reply && (
+        <Message
+          from={turn.status === "completed" ? "assistant" : "system"}
+          className="chat-message assistant"
+        >
+          <Message.Header className="message-label">
+            {turn.status === "completed" ? ordinaryReplyLabel : "对话状态"}
+          </Message.Header>
+          <Message.Content variant="plain" className="message-content">
+            {reply}
+          </Message.Content>
+          {turn.status === "completed" && (
+            <Message.Actions>
+              <Message.Copy value={reply} />
+            </Message.Actions>
+          )}
+        </Message>
+      )}
+    </>
   );
 }
 
@@ -577,19 +671,24 @@ function App() {
   const [root, setRoot] = useState("");
   const [excluded, setExcluded] = useState("");
   const [planningMode, setPlanningMode] = useState(false);
-  const [conversationInput, setConversationInput] = useState("");
+  const [draft, setDraft] = useState<Draft>({ text: "" });
+  const conversationInput = draft.text;
+  const [wholeSnippet, setWholeSnippet] = useState(false);
   const [conversation, setConversation] = useState<ConversationMessage[]>([]);
-  const ordinaryChat = useRef<{ sessionId: string; messages: ChatMessage[] } | null>(null);
   const messagesRef = useRef<HTMLDivElement>(null);
   const modelDialog = useRef<HTMLDialogElement>(null);
   const projectDialog = useRef<HTMLDialogElement>(null);
   const conversationScopeStart = useRef(0);
   const activePullRequest = useRef<string | null>(null);
-  const [trackedAnalysis, setTrackedAnalysis] = useState<TrackedAnalysis | null>(null);
-  const seenCancelledReport = useRef("");
+  const [submittedReview, setSubmittedReview] = useState<(Submission & { id: string }) | null>(
+    null,
+  );
+  const submittedPlan = useRef<Submission | null>(null);
+  const [resolution, setResolution] = useState<{ identity: string; ids: string[] } | null>(null);
+  const selectedConflicts =
+    resolution?.identity === state?.plan?.identity ? (resolution?.ids ?? []) : [];
   const [trackingPlan, setTrackingPlan] = useState(false);
   const seenPlan = useRef("");
-  const seenDisclosure = useRef("");
   const [analysisBusy, setAnalysisBusy] = useState<AnalysisKind | null>(null);
   const [endpoint, setEndpoint] = useState("");
   const [modelName, setModelName] = useState("");
@@ -632,17 +731,46 @@ function App() {
   });
   const [proposalInputs, setProposalInputs] = useState<string | null>(null);
   const tokenRef = useRef("");
-  const [progressNow, setProgressNow] = useState(0);
-  const [activityAfter, setActivityAfter] = useState<number | null>(null);
+  const [progressNow, setProgressNow] = useState(Date.now);
+  const restoreDraft = useCallback((sent: Submission) => {
+    setDraft((current) => (current === sent.cleared ? sent.original : current));
+  }, []);
   const chatCancelRequested = useRef(false);
   const planningStopRequested = useRef(false);
   const stopInFlight = useRef(false);
   const [stopping, setStopping] = useState(false);
 
+  const turns = useMemo(() => {
+    const ordered = [...(state?.chatTurns ?? []), ...(state?.reviewTurns ?? [])].sort(
+      (a, b) => a.progress.startedAt - b.progress.startedAt,
+    );
+    return new Map(ordered.map((turn) => [turn.id, turn]));
+  }, [state?.chatTurns, state?.reviewTurns]);
+
+  useEffect(() => {
+    if (!turns.size) return;
+    setConversation((messages) => {
+      const known = new Set(messages.map((message) => message.turnId));
+      const additions: ConversationMessage[] = [];
+      for (const turn of turns.values())
+        if (!known.has(turn.id))
+          additions.push({ role: "user", content: turn.userText, turnId: turn.id });
+      return additions.length ? [...messages, ...additions] : messages;
+    });
+  }, [turns]);
+
+  const last = conversation.at(-1)?.turnId;
+  const lastTurn = last && turns.get(last);
+  const lastStatus =
+    lastTurn &&
+    ("kind" in lastTurn
+      ? `${lastTurn.evaluation?.status}:${lastTurn.suggestions?.status}`
+      : lastTurn.status);
+  const scrollTarget = conversation.length ? `${conversation.length}:${lastStatus ?? ""}` : "";
   useEffect(() => {
     const container = messagesRef.current;
-    if (container && conversation.length) container.scrollTop = container.scrollHeight;
-  }, [conversation.length]);
+    if (container && scrollTarget) container.scrollTop = container.scrollHeight;
+  }, [scrollTarget]);
 
   const needsProject = planningMode && executionReview && !state?.workspace;
   useEffect(() => {
@@ -659,23 +787,6 @@ function App() {
         tokenRef.current = data.token;
         setToken(data.token);
         setState(data.state);
-        const messages = data.state.chat?.messages ?? [];
-        ordinaryChat.current = { sessionId: data.state.sessionId, messages };
-        const restored: ConversationMessage[] = messages.map((message) =>
-          message.role === "assistant" ? { ...message, label: ordinaryReplyLabel } : message,
-        );
-        const pending: AnalysisKind[] = [];
-        for (const kind of ["evaluation", "suggestions"] as const) {
-          const result = data.state[kind];
-          if (result.status === "running") pending.push(kind);
-          else if (result.status !== "idle" && !skippedAdvice(kind, result)) {
-            restored.push(reviewReply(kind, result, data.state.reviewProgress));
-            if (kind === "evaluation" && result.status === "cancelled" && result.report)
-              seenCancelledReport.current = JSON.stringify(result.report);
-          }
-        }
-        setConversation(restored);
-        if (pending.length) setTrackedAnalysis({ sequence: data.state.sequence, pending });
       })
       .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "连接失败"));
   }, []);
@@ -771,7 +882,19 @@ function App() {
             ? body.result.state
             : current,
         );
-        if (!body.result.ok) throw new Error(body.result.error?.message ?? "操作未完成");
+        if (!body.result.ok) {
+          const lastChat = body.result.state.chatTurns.at(-1);
+          if (
+            name === "chat.send" &&
+            lastChat?.status === "failed" &&
+            typeof payload === "object" &&
+            payload !== null &&
+            "turnId" in payload &&
+            payload.turnId === lastChat.id
+          )
+            return null;
+          throw new Error(body.result.error?.message ?? "操作未完成");
+        }
         return body.result.state;
       } catch (reason) {
         if (!cancelRequested?.current) {
@@ -836,7 +959,7 @@ function App() {
       projectDialog.current?.close();
     }
   }
-  async function startPlanning(text: string, submit: () => void) {
+  async function startPlanning(text: string, submit: () => Submission) {
     if (!text.trim()) {
       setError("请先填写修改意见。");
       return;
@@ -845,12 +968,13 @@ function App() {
       setError("请先选择模型或离线演示。");
       return;
     }
-    const targets = readReviewInput(text).pullRequests;
+    const targets = selectedConflicts.length && !newPlan ? [] : readReviewInput(text).pullRequests;
     if (targets.length > 1) {
       setError("请指出这次计划以哪个 PR 为准。");
       return;
     }
-    submit();
+    const submission = submit();
+    submittedPlan.current = submission;
     setExecutionReview(false);
     planningStopRequested.current = false;
     const target = targets[0];
@@ -858,6 +982,7 @@ function App() {
       target && (newPlan || !state.plan || target !== activePullRequest.current) ? target : null;
     if (state.plan && !url && !newPlan) {
       if (state.disclosure && !(await action("planning.revokeDisclosure", {}))) {
+        restoreDraft(submission);
         setConversation((messages) => [
           ...messages,
           { role: "assistant", content: "无法撤销旧的披露请求，请查看错误并重试。" },
@@ -865,8 +990,21 @@ function App() {
         return;
       }
       setTrackingPlan(true);
-      const preview = await action("planning.preview", { instructions: text });
-      if (!preview)
+      const preview = await action("planning.preview", {
+        instructions: text,
+        ...(selectedConflicts.length
+          ? {
+              resolution: {
+                planId: state.plan.plan.id,
+                revision: state.plan.revision,
+                planIdentity: state.plan.identity,
+                conflictIds: selectedConflicts,
+              },
+            }
+          : {}),
+      });
+      if (!preview) {
+        restoreDraft(submission);
         setConversation((messages) => [
           ...messages,
           {
@@ -874,6 +1012,7 @@ function App() {
             content: "无法预览计划调整请求，请查看错误并重试；当前计划仍保留。",
           },
         ]);
+      }
       return;
     }
     if (url || newPlan) conversationScopeStart.current = conversation.length;
@@ -897,8 +1036,17 @@ function App() {
       ["completed", "partial"].includes(state.evaluation.status);
     const history = conversation
       .slice(conversationScopeStart.current)
-      .filter((message) => message.role === "user" || message.label === ordinaryReplyLabel)
-      .map(({ role, content }) => ({ role, content }));
+      .filter((message) => message.role === "user")
+      .flatMap(({ role, content, turnId }): ChatMessage[] => {
+        const turn = turnId && turns.get(turnId);
+        const reply = turn && "reply" in turn && turn.status === "completed" && turn.reply;
+        return reply
+          ? [
+              { role, content },
+              { role: "assistant", content: reply },
+            ]
+          : [{ role, content }];
+      });
     const conversationContext =
       !newPlan &&
       /(?:刚才|前面|上述|这段对话|之前讨论|earlier discussion|above)/i.test(text) &&
@@ -953,12 +1101,16 @@ function App() {
       setNewPlan(false);
       setTrackingPlan(true);
       const preview = await action("planning.preview", { instructions: "" });
-      if (!preview)
+      if (!preview) {
+        restoreDraft(submission);
         setConversation((messages) => [
           ...messages,
           { role: "assistant", content: "无法预览规划请求，请查看错误并重试。" },
         ]);
-    } else if (!planningStopRequested.current) {
+      }
+    } else {
+      restoreDraft(submission);
+      if (planningStopRequested.current) return;
       setConversation((messages) => [
         ...messages,
         {
@@ -979,26 +1131,39 @@ function App() {
     setPlanningBusy(true);
     try {
       const authorized = await action("planning.authorize", { identity: pending.identity });
-      if (!authorized) return;
+      if (!authorized) {
+        if (submittedPlan.current) restoreDraft(submittedPlan.current);
+        return;
+      }
       if (
         !authorized.disclosure?.authorized ||
         authorized.disclosure.identity !== pending.identity ||
         JSON.stringify(authorized.disclosure.request) !== request
       ) {
         setError("披露已变化，请重新预览并授权。");
+        if (submittedPlan.current) restoreDraft(submittedPlan.current);
         return;
       }
-      await action(
+      const generated = await action(
         "planning.generate",
         { identity: pending.identity },
         true,
         planningStopRequested,
       );
+      if ((!generated || planningStopRequested.current) && submittedPlan.current)
+        restoreDraft(submittedPlan.current);
+      submittedPlan.current = null;
     } finally {
       setPlanningBusy(false);
     }
   }
 
+  const missingDisclosures = [
+    ...(!disclosures.plan ? ["计划"] : []),
+    ...(!disclosures["command-output"] ? ["命令输出"] : []),
+    ...(!disclosures.review ? ["评审资料"] : []),
+    ...(state?.model?.mode === "offline" && !disclosures["file-content"] ? ["文件内容"] : []),
+  ];
   async function propose() {
     if (!state?.plan || !state.workspace || !state.model) {
       setError("先选择工作区、模型并确认计划");
@@ -1065,7 +1230,7 @@ function App() {
   const reviewRunning =
     state?.evaluation.status === "running" || state?.suggestions.status === "running";
   useEffect(() => {
-    if (!token || !reviewRunning) return;
+    if (!token || !(reviewRunning || chatRunning)) return;
     const controller = new AbortController();
     let pending = false;
     const refresh = async () => {
@@ -1097,109 +1262,19 @@ function App() {
       window.clearInterval(interval);
       controller.abort();
     };
-  }, [token, reviewRunning]);
-  const progress = state?.reviewProgress;
-  const progressStage = progress?.modelPending
-    ? "等待模型回复"
-    : progress?.githubPending
-      ? "读取 GitHub"
-      : runningAnalysis === "suggestions"
-        ? "整理修改建议"
-        : "准备评价材料";
-  const operations = progress?.operations ?? [];
-  const elapsed = progress
-    ? Math.max(0, Math.floor(((progress.endedAt ?? progressNow) - progress.startedAt) / 1000))
-    : 0;
-  const activity =
-    runningAnalysis || progress?.endedAt ? (
-      <div className="review-activity" key={progress?.startedAt ?? "submitting"}>
-        <span role="status">
-          {runningAnalysis ? (reviewRunning ? progressStage : "正在提交") : "任务结束"}
-          {progress && ` · 用时 ${elapsed} 秒`}
-        </span>
-        {(["github", "model"] as const).map((kind) => {
-          const calls = operations.filter((operation) => operation.kind === kind);
-          const count =
-            (kind === "github" ? progress?.githubRequests : progress?.modelRequests) ?? 0;
-          if (!count) return null;
-          const example = calls.find((call) => call.status === "running") ?? calls[0];
-          return (
-            <details key={kind}>
-              <summary>
-                <strong>{kind === "github" ? "使用了 1 个工具 · GitHub API" : "模型调用"}</strong>
-                {` · ${count} 次`}
-                {example && <code>{example.label}</code>}
-              </summary>
-              {count > calls.length && <p>显示最近 {calls.length} 次调用</p>}
-              <ol aria-label={kind === "github" ? "GitHub API 调用记录" : "模型调用记录"}>
-                {calls.map((call) => (
-                  <li key={call.id}>
-                    <code>{call.label}</code>
-                    <span className="activity-status">
-                      {call.httpStatus !== undefined
-                        ? `HTTP ${call.httpStatus}`
-                        : {
-                            running: "进行中",
-                            completed: "已返回",
-                            failed: "失败",
-                            cancelled: "已取消",
-                          }[call.status]}
-                      {call.durationMs !== undefined
-                        ? ` · ${(call.durationMs / 1000).toFixed(1)} 秒`
-                        : call.status === "running" && call.startedAt !== undefined
-                          ? ` · ${Math.max(0, Math.floor((progressNow - call.startedAt) / 1000))} 秒`
-                          : ""}
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            </details>
-          );
-        })}
-      </div>
-    ) : null;
-
+  }, [token, reviewRunning, chatRunning]);
   useEffect(() => {
-    if (!trackedAnalysis || !state || state.sequence < trackedAnalysis.sequence) return;
-    const finished = trackedAnalysis.pending.filter(
-      (kind) => !["running", "idle"].includes(state[kind].status),
-    );
-    if (!finished.length) return;
-    const evaluation = state.evaluation;
-    if (finished.includes("evaluation") && evaluation.status === "cancelled" && evaluation.report)
-      seenCancelledReport.current = JSON.stringify(evaluation.report);
-    setConversation((messages) => [
-      ...messages,
-      ...finished
-        .filter((kind) => !skippedAdvice(kind, state[kind]))
-        .map((kind) => reviewReply(kind, state[kind], state.reviewProgress)),
-    ]);
-    const pending = trackedAnalysis.pending.filter((kind) => !finished.includes(kind));
-    setTrackedAnalysis(pending.length ? { ...trackedAnalysis, pending } : null);
-  }, [state, trackedAnalysis]);
-
-  useEffect(() => {
-    const result = state?.evaluation;
+    if (!submittedReview) return;
+    const turn = state?.reviewTurns.find((item) => item.id === submittedReview.id);
+    if (!turn || turn.progress.endedAt === undefined) return;
     if (
-      result?.status !== "cancelled" ||
-      !result.report ||
-      trackedAnalysis?.pending.includes("evaluation")
+      [turn.evaluation, turn.suggestions].some(
+        (result) => result?.status === "cancelled" || result?.status === "failed",
+      )
     )
-      return;
-    const key = JSON.stringify(result.report);
-    if (seenCancelledReport.current === key) return;
-    seenCancelledReport.current = key;
-    setConversation((messages) => {
-      const reply = reviewReply("evaluation", result, state?.reviewProgress);
-      const index = messages.findLastIndex(
-        (message) => message.label === analysisLabels.evaluation,
-      );
-      if (index >= 0 && messages[index]?.analysis?.status === "cancelled") {
-        return messages.map((message, i) => (i === index ? reply : message));
-      }
-      return [...messages, reply];
-    });
-  }, [state?.evaluation, state?.reviewProgress, trackedAnalysis]);
+      restoreDraft(submittedReview);
+    setSubmittedReview(null);
+  }, [submittedReview, state?.reviewTurns, restoreDraft]);
 
   useEffect(() => {
     if (!(trackingPlan || planningMode) || !state?.plan) return;
@@ -1212,48 +1287,37 @@ function App() {
       {
         role: "assistant",
         label: "修改计划",
-        content: [
-          `第 ${plan.revision} 版 · ${plan.plan.goal}`,
-          `怎么改\n${plan.plan.steps.map((item, index) => `${index + 1}. ${item.description}`).join("\n")}`,
-          `怎么验证\n${plan.plan.checks.map((item) => `- ${item.description}`).join("\n")}`,
-          ...(plan.plan.missing.length || plan.plan.conflicts.length
-            ? [
-                `还需确认\n${[...plan.plan.missing, ...plan.plan.conflicts.map((item) => item.description)].map((item) => `- ${item}`).join("\n")}`,
-              ]
-            : []),
-          "可以直接回复不同意见，我会据此修订；满意后再确认这一版。",
-        ].join("\n\n"),
+        content: `第 ${plan.revision} 版 · ${plan.plan.goal}\n${plan.plan.steps.length} 个步骤，${plan.plan.checks.length} 项检查${plan.plan.conflicts.length ? `，${plan.plan.conflicts.length} 个冲突待处理` : ""}${plan.plan.missing.length ? `，${plan.plan.missing.length} 项待补充` : ""}。`,
       },
     ]);
   }, [state?.plan, trackingPlan, planningMode]);
 
-  useEffect(() => {
-    const pending = state?.executionDisclosure;
-    if (!pending || seenDisclosure.current === pending.identity) return;
-    seenDisclosure.current = pending.identity;
-    setConversation((messages) => [
-      ...messages,
-      {
-        role: "assistant",
-        content: `有一项发往 ${pending.recipient} 的模型请求等待审核。请在下方查看完整披露并单独决定是否同意。`,
-      },
-    ]);
-  }, [state?.executionDisclosure]);
-
-  async function sendConversation() {
-    const text = conversationInput.trim();
-    if (!canSend || !text || !state) return;
-    const respond = (content: string) =>
-      setConversation((messages) => [...messages, { role: "assistant", content }]);
-    const submit = () => {
-      setConversation((messages) => [...messages, { role: "user", content: text }]);
-      setConversationInput("");
+  async function sendConversation(shortcut?: "suggestions") {
+    const text = shortcut ? "生成修改建议" : conversationInput.trim();
+    if (!canStart || !text || !state) return;
+    const submit = (turnId?: string) => {
+      setConversation((messages) => [
+        ...messages,
+        { role: "user", content: text, ...(turnId === undefined ? {} : { turnId }) },
+      ]);
+      const cleared = { text: "" };
+      setDraft(cleared);
+      return { original: draft, cleared };
     };
     if (planningMode) {
       await startPlanning(text, submit);
       return;
     }
-    const input = readReviewInput(conversationInput);
+    const input =
+      wholeSnippet && !shortcut
+        ? {
+            snippet: conversationInput,
+            request: "",
+            pullRequests: [],
+            includeSuggestions: false,
+            unclosedFence: false,
+          }
+        : readReviewInput(shortcut ? text : conversationInput);
     const { snippet, pullRequests, includeSuggestions } = input;
     if (input.unclosedFence) {
       setError("代码块未关闭，请补上结尾的围栏。");
@@ -1283,8 +1347,7 @@ function App() {
     } else if (includeSuggestions) {
       const evaluationIdentity = state.evaluation.identity;
       if (!evaluationIdentity || !["completed", "partial"].includes(state.evaluation.status)) {
-        submit();
-        respond("请先贴上代码或公开 GitHub PR 链接，我可以评价后给出修改建议。");
+        setError("请先贴上代码或公开 GitHub PR 链接，评价后才能给出修改建议。");
         return;
       }
       review = { kind: "suggestions", payload: { evaluationIdentity } };
@@ -1295,56 +1358,45 @@ function App() {
       return;
     }
     const { selectionId } = state.model;
-    submit();
+    const turnId = crypto.randomUUID();
+    const submission = submit(turnId);
     if (!review) {
-      const context =
-        ordinaryChat.current?.sessionId === state.sessionId ? ordinaryChat.current.messages : [];
-      const messages: ChatMessage[] = [...context, { role: "user", content: text }];
+      const messages: ChatMessage[] = [
+        ...(state.chat?.messages ?? []),
+        { role: "user", content: text },
+      ];
       chatCancelRequested.current = false;
       setChatGenerating("ordinary");
       try {
         const result = await action(
           "chat.send",
-          { selectionId, messages },
+          { turnId, selectionId, messages },
           true,
           chatCancelRequested,
         );
-        const chat = result?.chat;
-        const reply = chat?.messages.at(-1);
-        if (
-          result?.sessionId === state.sessionId &&
-          chat?.status === "completed" &&
-          reply?.role === "assistant"
-        ) {
-          ordinaryChat.current = { sessionId: result.sessionId, messages: chat.messages };
-          setConversation((messages) => [...messages, { ...reply, label: ordinaryReplyLabel }]);
-        } else {
-          respond(
-            chatCancelRequested.current ? "已取消本次对话。" : "未收到模型回复，请查看错误后重试。",
-          );
-        }
+        if (result?.chat?.status !== "completed") restoreDraft(submission);
       } finally {
         setChatGenerating(null);
       }
       return;
     }
-    setActivityAfter(conversation.length);
 
     const { kind, payload } = review;
     setAnalysisBusy(kind);
     try {
-      const started = await action(`${kind}.start`, { selectionId, ...payload }, true);
+      const started = await action(
+        `${kind}.start`,
+        { turnId, selectionId, ...payload, userText: text },
+        true,
+      );
       if (started) {
         if (kind === "evaluation") {
           conversationScopeStart.current = conversation.length;
           activePullRequest.current = null;
         }
-        setTrackedAnalysis({
-          sequence: started.sequence,
-          pending: kind === "evaluation" && includeSuggestions ? [kind, "suggestions"] : [kind],
-        });
+        setSubmittedReview({ ...submission, id: turnId });
       } else {
-        respond(`${analysisLabels[kind]}未能启动，请查看错误后重试。`);
+        restoreDraft(submission);
       }
     } finally {
       setAnalysisBusy(null);
@@ -1436,7 +1488,7 @@ function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [stopAction, stopTask]);
-  const canSend =
+  const canStart =
     !!token &&
     !busy &&
     !chatBusy &&
@@ -1444,8 +1496,8 @@ function App() {
     !runningAnalysis &&
     !planningBusy &&
     !stopAction &&
-    !stopping &&
-    !!conversationInput.trim();
+    !stopping;
+  const canSend = canStart && !!conversationInput.trim();
 
   return (
     <LumenProvider>
@@ -1762,6 +1814,11 @@ function App() {
                 </Button>
               )}
             </div>
+            {planningMode && !newPlan && !!selectedConflicts.length && (
+              <p className="muted">
+                已选 {selectedConflicts.length} 个冲突。在输入框写明处理意见后可预览本次修订。
+              </p>
+            )}
             {!state?.model && <p className="notice model-notice">请先在模型设置中选择模型。</p>}
             <div
               className={`messages${conversation.length ? " has-messages" : ""}`}
@@ -1773,54 +1830,41 @@ function App() {
                   <h3>{planningMode ? "想怎么改？" : "有什么可以帮你？"}</h3>
                 </div>
               )}
-              {conversation.map((message, index) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: Messages are append-only.
-                <div key={index}>
-                  <Message
-                    from={message.role === "assistant" && !message.label ? "system" : message.role}
-                    className={`chat-message ${message.role}`}
-                  >
-                    <Message.Header className="message-label">
-                      {message.role === "user" ? "你" : (message.label ?? "界面提示")}
-                    </Message.Header>
-                    <Message.Content
-                      variant={message.role === "user" ? "bubble" : "plain"}
-                      className="message-content"
+              {conversation.map((message, index) => {
+                const turn = message.turnId && turns.get(message.turnId);
+                return (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: Messages are append-only.
+                  <div key={index}>
+                    <Message
+                      from={
+                        message.role === "assistant" && !message.label ? "system" : message.role
+                      }
+                      className={`chat-message ${message.role}`}
                     >
-                      {message.content}
-                    </Message.Content>
-                    {message.analysis && <AnalysisDetails result={message.analysis} />}
-                    {message.diagnostic && <ReviewDiagnostic text={message.diagnostic} />}
-                    {message.role === "assistant" && message.label && (
-                      <Message.Actions>
-                        <Message.Copy value={message.content} />
-                      </Message.Actions>
-                    )}
-                  </Message>
-                  {activityAfter === index && activity}
-                </div>
-              ))}
-              {activityAfter === null && activity}
-              {chatGenerating === "ordinary" && !runningAnalysis && (
-                <p className="review-activity" role="status">
-                  等待模型回复
-                </p>
-              )}
-              {stopAction && (
-                <div className="task-control">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="flat"
-                    aria-keyshortcuts="Escape"
-                    disabled={stopping}
-                    onClick={() => void stopTask()}
-                  >
-                    {stopping ? "正在停止…" : "停止"}
-                  </Button>
-                  <kbd>Esc</kbd>
-                </div>
-              )}
+                      <Message.Header className="message-label">
+                        {message.role === "user" ? "你" : (message.label ?? "界面提示")}
+                      </Message.Header>
+                      <Message.Content
+                        variant={message.role === "user" ? "bubble" : "plain"}
+                        className="message-content"
+                      >
+                        {message.content}
+                      </Message.Content>
+                      {message.role === "assistant" && message.label && (
+                        <Message.Actions>
+                          <Message.Copy value={message.content} />
+                        </Message.Actions>
+                      )}
+                    </Message>
+                    {turn &&
+                      ("kind" in turn ? (
+                        <ReviewResults turn={turn} now={progressNow} />
+                      ) : (
+                        <ChatResult turn={turn} now={progressNow} />
+                      ))}
+                  </div>
+                );
+              })}
             </div>
             {planningMode && (state?.disclosure || state?.plan || planningBusy) && (
               <Card className="section workflow-card">
@@ -1847,6 +1891,18 @@ function App() {
                     >
                       {state.plan ? "发送意见并修订计划" : "发送意见并拟定计划"}
                     </Button>
+                    <Button
+                      variant="flat"
+                      disabled={busy || planningBusy}
+                      onClick={async () => {
+                        if (await action("planning.revokeDisclosure", {})) {
+                          if (submittedPlan.current) restoreDraft(submittedPlan.current);
+                          submittedPlan.current = null;
+                        }
+                      }}
+                    >
+                      取消本次预览
+                    </Button>
                   </>
                 )}
                 {state?.plan && (
@@ -1860,28 +1916,40 @@ function App() {
                           : "已失效或撤回"}
                     </p>
                     <details>
-                      <summary>查看范围、完成标准与完整计划</summary>
-                      <h3>完成标准{state.plan.acceptanceProposed ? "（提议）" : ""}</h3>
-                      <ul>
-                        {state.plan.plan.task.acceptance.map((item) => (
-                          <li key={item.id}>{item.text}</li>
-                        ))}
-                      </ul>
-                      <pre className="data">{pretty(state.plan.plan)}</pre>
+                      <summary>查看范围、完成标准与修改步骤</summary>
+                      <pre className="result-text">{portablePlan(state.plan)}</pre>
                     </details>
+                    <details>
+                      <summary>查看带来源与标识的计划记录</summary>
+                      <pre className="data">{pretty(state.plan)}</pre>
+                    </details>
+                    {!!state.plan.plan.conflicts.length && (
+                      <fieldset disabled={busy || planningBusy || !!state.disclosure || newPlan}>
+                        <legend>选择本次要处理的冲突</legend>
+                        {state.plan.plan.conflicts.map((item) => (
+                          <label key={item.id} className="check">
+                            <input
+                              type="checkbox"
+                              checked={selectedConflicts.includes(item.id)}
+                              onChange={(event) =>
+                                setResolution({
+                                  identity: state.plan!.identity,
+                                  ids: event.target.checked
+                                    ? [...selectedConflicts, item.id]
+                                    : selectedConflicts.filter((id) => id !== item.id),
+                                })
+                              }
+                            />
+                            <span>
+                              {item.description}
+                              <small> · 来源 {item.sourceIds.join("、")}</small>
+                            </span>
+                          </label>
+                        ))}
+                      </fieldset>
+                    )}
                     <div className="row">
-                      <Button
-                        variant="flat"
-                        onClick={() => {
-                          const plan = state.plan;
-                          if (plan)
-                            void navigator.clipboard
-                              .writeText(portablePlan(plan))
-                              .catch(() => setError("无法访问剪贴板。可展开完整计划后手动复制。"));
-                        }}
-                      >
-                        复制计划
-                      </Button>
+                      <CopyReportText text={portablePlan(state.plan)} label="复制计划" />
                       <Button
                         onClick={async () => {
                           const confirmed = await action("planning.confirm", {
@@ -1902,6 +1970,7 @@ function App() {
                           busy ||
                           planningBusy ||
                           !!state.disclosure ||
+                          !!state.plan.plan.conflicts.length ||
                           state.plan.status !== "draft"
                         }
                       >
@@ -1911,7 +1980,10 @@ function App() {
                         variant="flat"
                         color="danger"
                         onClick={async () => {
-                          const rejected = await action("planning.reject", {});
+                          const rejected = await action("planning.reject", {
+                            identity: state.plan?.identity,
+                            revision: state.plan?.revision,
+                          });
                           if (rejected) {
                             setExecutionReview(false);
                             setConversation((messages) => [
@@ -2094,12 +2166,23 @@ function App() {
                       允许向选定模型披露{label}
                     </label>
                   ))}
+                  {!!missingDisclosures.length && (
+                    <p className="notice">
+                      生成独立检查提案还需勾选：{missingDisclosures.join("、")}。
+                    </p>
+                  )}
+                  {state.model?.mode === "configured" &&
+                    readPaths.trim() &&
+                    !disclosures["file-content"] && (
+                      <p className="muted">如需模型读取所选文件，请允许披露文件内容。</p>
+                    )}
                   <div className="row">
                     <Button
                       variant="flat"
                       onClick={() => void propose()}
                       disabled={
                         busy ||
+                        !!missingDisclosures.length ||
                         !state?.plan?.eligible ||
                         !state.workspace ||
                         (!!proposal &&
@@ -2212,16 +2295,11 @@ function App() {
                 )}
                 {state?.executionDisclosure && (
                   <div className="chat-disclosure">
-                    <h3>请审核本次模型请求</h3>
                     <p className="muted">
                       接收方：{state.executionDisclosure.recipient}
                       。以下是本次请求的完整消息与配置；每次发送均须单独同意。
                     </p>
                     <DisclosureView value={state.executionDisclosure.request} />
-                    <details>
-                      <summary>查看原始请求</summary>
-                      <pre className="data">{pretty(state.executionDisclosure.request)}</pre>
-                    </details>
                     <div className="row">
                       <Button
                         disabled={busy}
@@ -2280,13 +2358,13 @@ function App() {
                 {state.execution.result.evidence?.checks.length ? (
                   <ul>
                     {state.execution.result.evidence.checks.map((check) => (
-                      <li key={check.id}>
-                        {check.id}：
-                        {check.status === "passed"
+                      <li key={check.spec.id}>
+                        {check.spec.id}：
+                        {check.result.status === "passed"
                           ? "通过"
-                          : check.status === "failed"
+                          : check.result.status === "failed"
                             ? "失败"
-                            : check.status}
+                            : check.result.status}
                       </li>
                     ))}
                   </ul>
@@ -2305,8 +2383,8 @@ function App() {
                     : (state.execution.result.report?.quality ?? "未知")}
                 </p>
                 <details>
-                  <summary>查看原始结果</summary>
-                  <pre className="data">{pretty(state.execution.result)}</pre>
+                  <summary>查看检查与评审证据</summary>
+                  <pre className="data">{pretty(state.execution.result.evidence)}</pre>
                 </details>
                 <h3>原始现场与候选差异</h3>
                 <p className="muted">
@@ -2340,7 +2418,7 @@ function App() {
                   id="conversation-message"
                   aria-label="消息"
                   value={conversationInput}
-                  onChange={(event) => setConversationInput(event.target.value)}
+                  onChange={(event) => setDraft({ text: event.target.value })}
                   placeholder={
                     planningMode
                       ? newPlan
@@ -2351,6 +2429,19 @@ function App() {
                       : "例如：评价这段代码，并给出修改建议"
                   }
                 />
+                {!planningMode && (
+                  <details>
+                    <summary>代码输入选项</summary>
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={wholeSnippet}
+                        onChange={(event) => setWholeSnippet(event.target.checked)}
+                      />
+                      整条消息是代码材料
+                    </label>
+                  </details>
+                )}
                 <div className="composer-actions">
                   <div className="composer-recipient">
                     <strong>接收方：</strong>
@@ -2358,9 +2449,42 @@ function App() {
                       ? "离线演示（不会发送到外部）"
                       : (state?.model?.recipient ?? "尚未配置")}
                   </div>
-                  <PromptInput.Submit aria-label={planningMode ? "提交计划意见" : "发送"} size="sm">
-                    {planningMode ? "提交计划意见" : "发送"}
-                  </PromptInput.Submit>
+                  {!planningMode &&
+                    canStart &&
+                    !conversationInput &&
+                    state?.evaluation.identity && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="flat"
+                        onClick={() => void sendConversation("suggestions")}
+                      >
+                        生成修改建议
+                      </Button>
+                    )}
+                  {stopAction ? (
+                    <div className="task-control">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="flat"
+                        color="danger"
+                        aria-keyshortcuts="Escape"
+                        disabled={stopping}
+                        onClick={() => void stopTask()}
+                      >
+                        {stopping ? "正在停止…" : "停止"}
+                      </Button>
+                      <kbd>Esc</kbd>
+                    </div>
+                  ) : (
+                    <PromptInput.Submit
+                      aria-label={planningMode ? "提交计划意见" : "发送"}
+                      size="sm"
+                    >
+                      {planningMode ? "提交计划意见" : "发送"}
+                    </PromptInput.Submit>
+                  )}
                 </div>
               </PromptInput>
             </div>

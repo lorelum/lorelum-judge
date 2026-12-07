@@ -23,7 +23,7 @@ export interface EvaluationObservations {
   readonly freshness?: Pick<SourceSnapshot, "consistent" | "issues">;
 }
 
-const limitations: Record<CodeEvaluationCompletionReason, string> = {
+export const completionLimitations: Record<CodeEvaluationCompletionReason, string> = {
   missing_target: "未取得可评价的代码对象。",
   missing_result: "未形成可用的正式评价结果，不能据此判断代码没有问题。",
   execution_incomplete: "正式评价包含未完成、失败或未执行的尝试。",
@@ -108,6 +108,6 @@ export function finalizeCodeEvaluationReport(
     sourceIdentity: sourceId.identity,
     status: completion.status,
     issues,
-    limitations: completion.reasons.map((reason) => limitations[reason]),
+    limitations: completion.reasons.map((reason) => completionLimitations[reason]),
   });
 }

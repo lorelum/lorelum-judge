@@ -207,6 +207,13 @@ body {
 .messages.has-messages {
   max-height: max(300px, 58svh);
 }
+.messages > div {
+  min-width: 0;
+}
+.messages .review-activity + .chat-message,
+.messages .chat-message + .chat-message {
+  margin-top: 14px;
+}
 .empty-chat {
   padding: 8px 0 2px;
 }
@@ -370,7 +377,7 @@ body {
   font-size: 12px;
 }
 .task-control {
-  align-self: flex-start;
+  margin-inline-start: auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -484,6 +491,19 @@ body {
   }
   .messages {
     padding-block: 10px;
+  }
+  .conversation-heading {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .task-control kbd {
+    display: none;
+  }
+  .composer-actions button {
+    min-height: 44px;
+  }
+  .composer {
+    padding-bottom: env(safe-area-inset-bottom);
   }
   .composer-recipient {
     flex: 1 1 140px;

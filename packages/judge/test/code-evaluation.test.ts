@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateCodeEvaluationReport, validateReviewExecutionV2 } from "@lorelum/judge-protocol";
 import type { ModelPort, ModelRequest } from "@lorelum/judge-runtime";
-import { type EvaluationPorts, evaluateCode } from "../src/index.js";
+import { type EvaluationPorts, evaluateCode, renderCodeEvaluation } from "../src/index.js";
 
 const method: EvaluationPorts["method"] = {
   kind: "llm",
@@ -110,6 +110,8 @@ test("source disclosure is denied before a model call and leaves the target unch
       true,
     );
     expect(calls).toBe(0);
+    expect(result.text).toContain("无正式投影记录");
+    expect(result.text).not.toContain("完整可见 0 行");
     expect(await readFile(path, "utf8")).toBe(text);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -143,16 +145,14 @@ test("a preparation model cannot invent a user requirement", async () => {
 });
 
 test("explicit requirements remain enforceable when preparation omits them", async () => {
+  let reviewInstructions = "";
   const model: ModelPort = {
     async generate(request) {
-      return {
-        kind: "message",
-        content: JSON.stringify(
-          request.messages[0]?.content.includes("You prepare")
-            ? preparation
-            : evaluatedResponse(request),
-        ),
-      };
+      const system = request.messages[0]?.content ?? "";
+      if (system.includes("You prepare"))
+        return { kind: "message", content: JSON.stringify(preparation) };
+      reviewInstructions = system;
+      return { kind: "message", content: JSON.stringify(evaluatedResponse(request)) };
     },
   };
   const result = await evaluateCode(
@@ -164,6 +164,9 @@ test("explicit requirements remain enforceable when preparation omits them", asy
   );
   expect(result.ok).toBe(true);
   if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  expect(reviewInstructions).toContain("one problem per root cause across criteria");
+  expect(reviewInstructions).toContain("each distinct supported impact");
+  expect(reviewInstructions).toContain("Put file and line references in locations");
   const requirement = result.value.plan?.requirements.find(
     (entry) => entry.text === "最多返回 20 条",
   );
@@ -171,6 +174,69 @@ test("explicit requirements remain enforceable when preparation omits them", asy
   expect(
     result.value.result?.verdicts.find((entry) => entry.criterionId === requirement?.id)?.verdict,
   ).toBe("unmet");
+  expect(result.text).toContain("代码片段第 1 行");
+  expect(result.text).toContain("输入超过约定条数");
+  expect(result.text).toContain("实现直接返回原数组。");
+  expect(result.text.match(/引用资料：代码片段/g)).toHaveLength(1);
+  expect(result.text.match(/The visible implementation returns all items/g)).toHaveLength(1);
+  expect(result.text).not.toContain("可见实现与明确的条数约定不一致。");
+});
+
+test("findings at one location share metadata and only share identical explanations", async () => {
+  const evaluation = await evaluateCode(
+    {
+      target: { kind: "snippet", text: "function list(items) { return items; }" },
+      requirements: ["最多返回 20 条"],
+    },
+    {
+      model: {
+        async generate(request) {
+          const response = request.messages[0]?.content.includes("You prepare")
+            ? preparation
+            : evaluatedResponse(request);
+          return { kind: "message", content: JSON.stringify(response) };
+        },
+      },
+      method,
+      limits: { maxContextRounds: 0 },
+    },
+  );
+  if (!evaluation.ok) throw new Error(JSON.stringify(evaluation.issues));
+  const result = evaluation.value.result;
+  const original = result?.problems[0];
+  if (!result || !original) throw new Error("expected the recorded list finding");
+  const duplicate = { ...original, id: "same", title: "未应用条数上限", criterionId: "behavior" };
+  const separate = {
+    ...original,
+    id: "distinct",
+    title: "返回数组仍可被调用方修改",
+    condition: "调用方修改返回值",
+    impact: "原数组随之变化",
+    rationale: "返回值和输入指向同一数组。",
+  };
+  const text = renderCodeEvaluation({
+    ...evaluation.value,
+    result: {
+      ...result,
+      problems: [original, duplicate, separate].map((p) => ({ ...p, attribution: "undetermined" })),
+      verdicts: result.verdicts.map((v) => ({
+        ...v,
+        rationale: v.criterionId === original.criterionId ? original.rationale : "此项另有依据。",
+      })),
+    },
+  });
+  for (const field of [
+    original.rationale,
+    separate.rationale,
+    "代码片段第 1 行",
+    "引用资料：代码片段",
+    "尚不能确定是否由本次变更引入",
+    "此项另有依据。",
+  ])
+    expect(text.split(field)).toHaveLength(2);
+  for (const p of [original, duplicate, separate]) expect(text).toContain(p.title);
+  expect(text).toContain(separate.condition);
+  expect(text).toContain(separate.impact);
 });
 
 test("an invented final line cannot produce a complete or clean report", async () => {
@@ -253,6 +319,27 @@ test("new-file attribution requires reader-established absence, not merely a new
   if (!unproven.ok) throw new Error(JSON.stringify(unproven.issues));
   expect(added.value.status).toBe("completed");
   expect(added.value.result?.problems[0]?.attribution).toBe("introduced");
+  const found = added.value.result?.problems[0];
+  if (!found || !added.value.result) throw new Error("expected a validated finding");
+  const report = renderCodeEvaluation({
+    ...added.value,
+    result: {
+      ...added.value.result,
+      problems: [
+        {
+          ...found,
+          id: "context",
+          title: "调用方的旧行为尚未核实归因",
+          attribution: "undetermined",
+        },
+        found,
+      ],
+    },
+  });
+  const [findings, context] = report.split("## 尚未确认由本次变更新增或加重的问题");
+  expect(findings).toContain(found.title);
+  expect(findings).not.toContain("调用方的旧行为尚未核实归因");
+  expect(context).toContain("调用方的旧行为尚未核实归因");
   expect(unproven.value.status).toBe("partial");
   expect(unproven.value.result?.problems).toEqual([]);
 });
@@ -389,6 +476,60 @@ test("valid decisive verdicts cannot hide truncated final target coverage", asyn
     ),
   ).toBe(true);
   expect(result.value.status).toBe("partial");
+  expect(result.text).toContain("2 个目标路径，2 项材料，共 2 行");
+  expect(result.text).toContain("截断 1 项");
+  expect(result.text).toContain("完整可见 1 行");
+});
+
+test("the full report groups repeated limits and preserves the detailed snapshot", async () => {
+  const files = Array.from({ length: 20 }, (_, index) => ({
+    path: `dir/file-${index}.ts`,
+    text: `export const value = ${index};\n`,
+  }));
+  files.push({ path: "large.ts", text: "x".repeat(100) });
+  const model: ModelPort = {
+    async generate(request) {
+      return {
+        kind: "message",
+        content: JSON.stringify(
+          request.messages[0]?.content.includes("You prepare")
+            ? preparation
+            : evaluatedResponse(request),
+        ),
+      };
+    },
+  };
+  const result = await evaluateCode(
+    { target: { kind: "files", files } },
+    { model, method, sources: { limits: { maxFiles: 4, maxFileBytes: 64 } } },
+  );
+  if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  expect(result.value.status).toBe("partial");
+  expect(result.value.rendererVersion).toBe("lorelum.judge.code-report-renderer/v7");
+  expect(result.value.source.omitted).toHaveLength(17);
+  expect(result.value.issues.filter((issue) => issue.code === "byte_or_file_limit")).toHaveLength(
+    16,
+  );
+  expect(result.text.match(/byte_or_file_limit/g)).toHaveLength(1);
+  expect(result.text).toContain("（16 条记录）");
+  expect(result.text).toContain("file_limit — 单个文件超过读取字节上限。");
+  expect(result.text).toContain("未覆盖的来源条目共 17 项");
+  const scope = result.text.split("## 检查范围与限制")[1];
+  expect(scope).toContain("4 个目标路径，4 项材料，共 4 行");
+  expect(scope).not.toContain("dir/file-");
+  expect(scope).not.toContain("large.ts");
+  expect(renderCodeEvaluation(result.value)).toBe(result.text);
+  const restricted = structuredClone(result.value);
+  const item = restricted.source.items.find((entry) => entry.role === "target");
+  if (!item || !restricted.execution) throw new Error("expected recorded target and execution");
+  restricted.execution.shownLines = { [item.id]: [] };
+  expect(renderCodeEvaluation(restricted)).toContain("仅展示选定行 1 项");
+  expect(renderCodeEvaluation(restricted)).toContain("完整可见 3 行");
+  const verdict = restricted.result?.verdicts[0];
+  if (!verdict) throw new Error("expected a recorded verdict");
+  verdict.evidenceIds = restricted.source.items.map((source) => source.id);
+  const citations = renderCodeEvaluation(restricted).split("引用资料：")[1]?.split("\n")[0];
+  expect(citations).toBe("dir/file-0.ts、dir/file-1.ts、dir/file-2.ts等 4 处来源");
 });
 
 test("unresolved opinion and previous-problem references keep the overall request partial", async () => {
@@ -581,6 +722,7 @@ test("explanatory text does not change completion of otherwise completed facts",
   const annotated = structuredClone(result.value);
   annotated.limitations = ["宿主补充说明，不是未完成或停止事实。"];
   expect(validateCodeEvaluationReport(annotated).ok).toBe(true);
+  expect(renderCodeEvaluation(annotated)).toContain("宿主补充说明，不是未完成或停止事实。");
 });
 
 test("one missing criterion produces one assessment diagnostic", async () => {
