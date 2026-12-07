@@ -90,6 +90,7 @@ linux("controlled execution", () => {
       await writeFile(join(root, "file.txt"), "base");
       await chmod(join(root, "file.txt"), 0o644);
       await mkdir(join(root, "work"));
+      await chmod(join(root, "work"), 0o1755);
       await writeFile(join(root, "work", "script.txt"), "script");
       await chmod(join(root, "work", "script.txt"), 0o644);
       git("add", "file.txt", "work/script.txt");

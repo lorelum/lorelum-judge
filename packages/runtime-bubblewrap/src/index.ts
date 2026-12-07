@@ -153,6 +153,16 @@ async function readCommandExit(stream: unknown): Promise<number | null> {
   }
 }
 
+function decodeOutput(chunks: Buffer[], budget: number) {
+  const text = Buffer.concat(chunks).toString("utf8");
+  const size = Buffer.byteLength(text);
+  if (size <= budget) return { text, size, truncated: false };
+  // Keep complete UTF-8 characters when a replacement character expanded the input.
+  const prefix = Buffer.from(text).subarray(0, budget);
+  const bounded = new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix, { stream: true });
+  return { text: bounded, size: Buffer.byteLength(bounded), truncated: true };
+}
+
 async function runChecked(
   request: SandboxRunRequest,
   deadline: number,
@@ -306,11 +316,14 @@ async function runChecked(
           if (!stop && (signal || exitCode === null || monitorExit !== exitCode)) {
             throw new Error("Bubblewrap did not confirm execution and exit of the sandbox command");
           }
+          const out = decodeOutput(stdout, request.maxOutputBytes);
+          const err = decodeOutput(stderr, request.maxOutputBytes - out.size);
+          const stopped = stop ?? (out.truncated || err.truncated ? "truncated" : undefined);
           return {
-            status: stop ?? (exitCode === 0 ? "completed" : "failed"),
-            exitCode: stop ? null : exitCode,
-            stdout: Buffer.concat(stdout).toString("utf8"),
-            stderr: Buffer.concat(stderr).toString("utf8"),
+            status: stopped ?? (exitCode === 0 ? "completed" : "failed"),
+            exitCode: stopped ? null : exitCode,
+            stdout: out.text,
+            stderr: err.text,
           };
         }),
       );

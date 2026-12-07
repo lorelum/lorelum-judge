@@ -160,7 +160,6 @@ describe("workflow execution records", () => {
     ).not.toEqual(workflowAuthorizationIdentity(r.authorization));
     for (const change of [
       { writablePaths: ["other"] },
-      { commandReadPaths: [".", "src"] },
       { modelRecipient: "model:2" },
       { expiresAt: "2030-01-01T00:00:00.000Z" },
     ]) {
@@ -231,8 +230,13 @@ describe("workflow execution records", () => {
   test("preflight applies the same permission constraints as the decision record", () => {
     const { decision, decisionRef, ...permission } = records().authorization;
     expect(validateWorkflowPermission(permission).ok).toBe(true);
+    const scoped = {
+      ...permission.verification,
+      checks: permission.verification.checks.map((check) => ({ ...check, readPaths: ["src"] })),
+    };
     for (const change of [
       { readPaths: ["src", "src"] },
+      { verification: scoped, verificationIdentity: id(identityOf(scoped.schema, scoped)) },
       { verificationIdentity: null },
       { commands: [] },
       { limits: { ...limits, commandTimeMs: 1 } },

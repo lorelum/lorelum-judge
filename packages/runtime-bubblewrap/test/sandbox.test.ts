@@ -57,6 +57,18 @@ linux("bubblewrap isolation", () => {
     expect(result.exitCode).toBe(1);
   }, 60000);
 
+  test("decoded output stays within the shared byte budget on invalid UTF-8", async () => {
+    const request = await fixture();
+    const result = await createBubblewrapSandbox().run({
+      ...request,
+      args: ["-c", String.raw`printf ok; printf '\377' >&2`],
+      maxOutputBytes: 3,
+    });
+    expect(result.status).toBe("truncated");
+    expect(result.stdout).toBe("ok");
+    expect(result.stderr).toBe("");
+  }, 60000);
+
   test("reports a signalled command using the monitor's shell exit code", async () => {
     const request = await fixture();
     const result = await createBubblewrapSandbox().run({

@@ -544,7 +544,7 @@ export class ControlledExecutionSession {
       for (const dir of this.#review.directories) {
         guard();
         const entry = await lstat(join(root, dir.path));
-        if (!entry.isDirectory() || (entry.mode & 0o777) !== dir.mode)
+        if (!entry.isDirectory() || (entry.mode & 0o7777) !== dir.mode)
           throw new Error("Private snapshot differs from reviewed workspace");
         baseline.set(dir.path, { mode: dir.mode });
       }

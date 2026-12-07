@@ -181,22 +181,21 @@ function validatePermissionRecord<T extends WorkflowPermission>(
         ids.add(check.id);
         if (!relativePath(check.cwd))
           issue(issues, `$.verification.checks[${i}].cwd`, "expected a normalized relative path");
+        if (
+          check.readPaths.length !== value.commandReadPaths.length ||
+          !check.readPaths.every((path, index) => path === value.commandReadPaths[index])
+        )
+          issue(
+            issues,
+            `$.verification.checks[${i}].readPaths`,
+            "check read scope must match recorded command access",
+          );
         check.readPaths.forEach((path, j) => {
           if (!relativePath(path))
             issue(
               issues,
               `$.verification.checks[${i}].readPaths[${j}]`,
               "expected a normalized relative path",
-            );
-          if (
-            !value.commandReadPaths.some(
-              (allowed) => allowed === "." || path === allowed || path.startsWith(`${allowed}/`),
-            )
-          )
-            issue(
-              issues,
-              `$.verification.checks[${i}].readPaths[${j}]`,
-              "check read path exceeds recorded command access",
             );
         });
         if (check.executable.includes("\0") || check.args.some((arg) => arg.includes("\0")))
