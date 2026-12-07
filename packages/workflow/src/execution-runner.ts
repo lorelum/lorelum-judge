@@ -1,10 +1,5 @@
-import { readFile } from "node:fs/promises";
 import type { ProgramChecker, ReviewPorts } from "@lorelum/judge";
-import {
-  byteIdentity,
-  type WorkflowAuthorization,
-  type WorkflowPlan,
-} from "@lorelum/judge-protocol";
+import type { WorkflowAuthorization, WorkflowPlan } from "@lorelum/judge-protocol";
 import type { ModelPort } from "@lorelum/judge-runtime";
 import { type EvidenceReviewResult, runEvidenceReview } from "./evidence-review.js";
 import type { WorkflowCandidateFile } from "./evidence-view.js";
@@ -19,7 +14,6 @@ import type {
 import { runActions } from "./execution-actions.js";
 import { ExecutionBudget } from "./execution-budget.js";
 import { type ExecutionTerminal, finalizeExecution } from "./execution-finalizer.js";
-import { checkedPath } from "./execution-paths.js";
 import type { CapturedWorkspace } from "./execution-records.js";
 import {
   type CandidateComparison,
@@ -82,25 +76,16 @@ function guardedPorts(review: IndependentReview, budget: ExecutionBudget): Revie
 
 async function verify(
   frozen: IndependentCandidate,
-  permission: ExecutionPermission,
   review: IndependentReview,
   budget: ExecutionBudget,
 ): Promise<EvidenceReviewResult> {
-  const candidateEvidence: WorkflowCandidateFile[] = [];
-  if (permission.disclosures.includes("file-content")) {
-    for (const file of frozen.files) {
-      if (!permission.readPaths.includes(file.path)) continue;
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const candidateEvidence: WorkflowCandidateFile[] = frozen.disclosureFiles.map(
+    ({ path, identity, data }) => {
       budget.guard();
-      const data = await readFile(await checkedPath(frozen.root, file.path, false));
-      budget.guard();
-      if (byteIdentity(data) !== file.identity) throw new Error("Frozen candidate changed");
-      candidateEvidence.push({
-        path: file.path,
-        identity: file.identity,
-        content: new TextDecoder("utf-8", { fatal: true }).decode(data),
-      });
-    }
-  }
+      return { path, identity, content: decoder.decode(data) };
+    },
+  );
   return runEvidenceReview({
     root: frozen.root,
     candidateIdentity: frozen.identity,
@@ -170,8 +155,11 @@ export async function runImplementation(input: {
       await runActions(snapshot.root, plan, permission, options, budget, observations);
       budget.guard();
       if (review.kind === "none") throw new Error("Independent verification was not authorized");
-      frozen = await freezeCandidate(snapshot.root, budget.guard);
-      evidence = await verify(frozen, permission, review, budget);
+      const disclosurePaths = permission.disclosures.includes("file-content")
+        ? new Set(permission.readPaths)
+        : undefined;
+      frozen = await freezeCandidate(snapshot.root, budget.guard, disclosurePaths);
+      evidence = await verify(frozen, review, budget);
       budget.guard();
       comparison = await compareCandidate(snapshot.baseline, frozen, budget.guard);
     } finally {
@@ -232,6 +220,7 @@ export async function runImplementation(input: {
     terminal,
     diff,
     workspaceRoot: snapshot?.root ?? null,
+    removeWorkspace: snapshot?.remove ?? null,
     ...(comparison ? { comparison } : {}),
     usage: budget.usage,
     observations,

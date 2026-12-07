@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
+import { safePath } from "./execution-paths.js";
+import { captureWorkspaceRecord } from "./execution-records.js";
 import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
 import {
   readSafeDirectoryMode,
@@ -37,13 +39,15 @@ export interface WorkspaceCandidateReview {
 }
 const sourceRoots = new WeakMap<WorkspaceCandidateReview, SafeSourceRoot>();
 
-/** Retain the live, non-serializable source capability in a detached review copy. */
-export function cloneWorkspaceReview(review: WorkspaceCandidateReview): WorkspaceCandidateReview {
+/** Move the pinned reader only after the session's detached record is valid. */
+export function transferWorkspaceReview(review: WorkspaceCandidateReview) {
   const root = sourceRoots.get(review);
   if (!root) throw new Error("Workspace review has no live source capability");
   const copied = structuredClone(review);
+  const record = captureWorkspaceRecord(copied);
+  sourceRoots.delete(review);
   sourceRoots.set(copied, root);
-  return copied;
+  return { review: copied, record };
 }
 
 /** Close the pinned source root when the host abandons or completes the review. */
@@ -57,18 +61,6 @@ export async function closeWorkspaceReview(review: WorkspaceCandidateReview): Pr
 export interface WorkspaceExclusion {
   readonly path: string;
   readonly reason: string;
-}
-
-function pathIsSafe(path: string): boolean {
-  return (
-    path.length > 0 &&
-    !isAbsolute(path) &&
-    !path.includes("\\") &&
-    !path.includes("\0") &&
-    !path
-      .split("/")
-      .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
-  );
 }
 
 async function gitOutput(
@@ -205,7 +197,7 @@ async function inspectWorkspace(
     throw new Error("Expected Git project root");
   const excluded = new Map<string, string>();
   for (const item of exclusions) {
-    if (!pathIsSafe(item.path) || !item.reason.trim() || excluded.has(item.path))
+    if (!safePath(item.path) || !item.reason.trim() || excluded.has(item.path))
       throw new Error("Invalid exclusion");
     excluded.set(item.path, item.reason);
   }
@@ -240,7 +232,7 @@ async function inspectWorkspace(
   // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
   const parents = new Set<string>();
   for (const path of paths) {
-    if (!pathIsSafe(path)) throw new Error(`Unsupported Git path: ${path}`);
+    if (!safePath(path)) throw new Error(`Unsupported Git path: ${path}`);
     if (excluded.has(path)) continue;
     for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
       parents.add(path.slice(0, end));
@@ -276,9 +268,16 @@ async function inspectWorkspace(
       size: file?.data.byteLength ?? null,
     });
   }
-  await verifySafeSourceRoot(absolute, rootHandle, signal);
   if ((await gitMetadataIdentity(absolute, signal)) !== gitIdentity)
     throw new Error("Git metadata changed during discovery");
+  // HEAD and the index do not include untracked paths (including ignored files).
+  const finalUntracked = await git(absolute, ["ls-files", "-z", "--others"], signal);
+  if (
+    finalUntracked.length !== untracked.size ||
+    finalUntracked.some((path) => !untracked.has(path))
+  )
+    throw new Error("Workspace changed during inventory");
+  await verifySafeSourceRoot(absolute, rootHandle, signal);
   signal?.throwIfAborted();
   const review = { root: absolute, rootIdentity, gitIdentity, candidates, directories };
   const identity = identityOf("workflow-workspace-candidates/v1", review);
@@ -340,11 +339,6 @@ export async function createWorkspaceSnapshot(
       );
       guard();
       if (current.identity !== captured.identity) throw new Error("Workspace changed after review");
-      // A second change to an already-modified file can preserve its Git status.
-      const final = await inspectWorkspace(captured.root, pinnedRoot, exclusions, signal);
-      guard();
-      if (final.identity !== captured.identity)
-        throw new Error("Workspace changed during snapshot");
       return baseline;
     },
     signal,

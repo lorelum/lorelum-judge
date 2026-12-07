@@ -34,16 +34,21 @@ export function fileEntry(path: string, file: { mode: number; data: Uint8Array }
 }
 
 /** The host owns the stopped tree. Remove children before parents, without following symlinks. */
-async function removePrivateTree(root: string): Promise<void> {
-  const rootStat = await lstat(root);
+async function removePrivateTree(
+  root: string,
+  created: { dev: bigint; ino: bigint },
+): Promise<void> {
+  const rootStat = await lstat(root, { bigint: true });
+  if (rootStat.dev !== created.dev || rootStat.ino !== created.ino)
+    throw new Error("Private cleanup root changed");
   const removeDirectory = async (directory: string, stat: typeof rootStat): Promise<void> => {
     if (!stat.isDirectory() || stat.dev !== rootStat.dev)
       throw new Error("Private cleanup directory changed");
-    if ((stat.mode & 0o700) !== 0o700) await chmod(directory, 0o700);
+    if ((stat.mode & 0o700n) !== 0o700n) await chmod(directory, 0o700);
     const entries = await opendir(directory);
     for await (const entry of entries) {
       const path = join(directory, entry.name);
-      if (entry.isDirectory()) await removeDirectory(path, await lstat(path));
+      if (entry.isDirectory()) await removeDirectory(path, await lstat(path, { bigint: true }));
       else await unlink(path);
     }
     await rmdir(directory);
@@ -65,7 +70,13 @@ export async function writePrivateTree<T>(
     throw new Error("Private snapshot must be outside the original project");
   const root = await mkdtemp(join(parent, prefix));
   const directories: { path: string; mode: number }[] = [];
-  const remove = () => removePrivateTree(root);
+  const created = await lstat(root, { bigint: true });
+  let removal: Promise<void> | undefined;
+  const remove = () =>
+    (removal ??= removePrivateTree(root, created).catch((error: unknown) => {
+      removal = undefined;
+      throw error;
+    }));
   try {
     const value = await populate(async (entry) => {
       guard();

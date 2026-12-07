@@ -119,23 +119,19 @@ static void serve_file(int file, const struct stat *path_stat, int descriptors, 
   struct stat before, after;
   char descriptor[32];
   int descriptor_len = snprintf(descriptor, sizeof(descriptor), "%d", file);
-  if (descriptor_len < 0 || (size_t)descriptor_len >= sizeof(descriptor)) { errno = EOVERFLOW; fail("descriptor"); }
+  if (descriptor_len < 0 || (size_t)descriptor_len >= sizeof(descriptor)) goto unavailable;
   int readable = openat(descriptors, descriptor, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-  if (readable < 0) fail("reopen pinned source");
+  if (readable < 0) goto unavailable;
   close(file);
   file = readable;
-  if (fstat(file, &before)) fail("stat reopened source");
-  if (!unchanged(path_stat, &before) || !S_ISREG(before.st_mode) || before.st_nlink != 1) {
-    errno = ESTALE; fail("source changed before reading");
-  }
+  if (fstat(file, &before) || !unchanged(path_stat, &before)) goto unavailable;
   uint32_t mode = (uint32_t)(before.st_mode & 0777);
-  /* Preserve the original "F <decimal-mode>\n" + payload budget. */
-  uint32_t overhead = mode >= 100 ? 6 : mode >= 10 ? 5 : 4;
-  if (limit < overhead || (uintmax_t)before.st_size > limit - overhead) {
+  if ((uintmax_t)before.st_size > limit) {
     close(file);
     reply('L', 0, 0);
     return;
   }
+  /* From the first byte of the F frame, any error must terminate the session. */
   reply('F', mode, (uint32_t)before.st_size);
   char buffer[65536];
   uintmax_t count = 0;
@@ -154,6 +150,11 @@ static void serve_file(int file, const struct stat *path_stat, int descriptors, 
   }
   if (close(file)) fail("close source");
   emit("A", 1);
+  return;
+
+unavailable:
+  close(file);
+  reply('E', 0, 0);
 }
 
 int main(int argc, char **argv) {
@@ -183,25 +184,31 @@ int main(int argc, char **argv) {
     receive(selected, size, 0);
     selected[size] = '\0';
     if (size && (memchr(selected, '\0', size) || !safe_path(selected))) {
-      errno = EINVAL; fail("path");
+      reply('E', 0, 0);
+      continue;
     }
-    int current = open_root(slash, path);
-    struct stat identity;
-    if (current < 0 || fstat(current, &identity) || identity.st_dev != pinned.st_dev ||
-        identity.st_ino != pinned.st_ino) { errno = ESTALE; fail("project root changed"); }
-    close(current);
-    if (op == 'V') { reply('V', 0, 0); continue; }
+    /* F and D resolve only against the pin. V checks the name at operation boundaries. */
+    if (op == 'V') {
+      int current = open_root(slash, path);
+      struct stat identity;
+      if (current < 0 || fstat(current, &identity) || identity.st_dev != pinned.st_dev ||
+          identity.st_ino != pinned.st_ino) { errno = ESTALE; fail("project root changed"); }
+      close(current);
+      reply('V', 0, 0);
+      continue;
+    }
 
     int file = open_beneath(root, selected, O_PATH | O_CLOEXEC,
       RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV);
     if (file < 0) {
-      if (errno == ENOENT) reply(limit < 2 ? 'L' : 'M', 0, 0);
-      else reply('E', 0, 0);
+      reply(errno == ENOENT ? 'M' : 'E', 0, 0);
       continue;
     }
     struct stat entry;
-    if (fstat(file, &entry)) fail("stat source");
-    if (op == 'D') {
+    if (fstat(file, &entry)) {
+      close(file);
+      reply('E', 0, 0);
+    } else if (op == 'D') {
       if (S_ISDIR(entry.st_mode)) reply('D', (uint32_t)(entry.st_mode & 07777), 0);
       else reply('E', 0, 0);
       close(file);

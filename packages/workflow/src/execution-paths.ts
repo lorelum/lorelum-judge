@@ -1,6 +1,8 @@
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
+export const loneSurrogate = /[\uD800-\uDFFF]/u;
+
 export function safePath(path: string, dot = false): boolean {
   if (dot && path === ".") return true;
   return (
@@ -8,6 +10,8 @@ export function safePath(path: string, dot = false): boolean {
     !isAbsolute(path) &&
     !path.includes("\\") &&
     !path.includes("\0") &&
+    !loneSurrogate.test(path) &&
+    Buffer.byteLength(path) < 4096 &&
     !path
       .split("/")
       .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")

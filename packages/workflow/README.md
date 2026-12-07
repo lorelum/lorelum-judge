@@ -18,13 +18,20 @@ binds the source root, file contents and modes, and the paths and permission bit
 of existing parent directories of included Git paths. This includes a directory
 left empty by deleting a tracked file. Unrelated empty source directories and
 directories containing only excluded paths stay outside the snapshot.
-The returned review retains a live root descriptor and cannot be reconstructed
-from JSON. Pass that original review to the session; call
-`closeWorkspaceReview(review)` if abandoning it. A session closes its root
-descriptor after execution, so the review cannot then be reused.
+The returned review owns a live root descriptor. Pass that review to
+`new ControlledExecutionSession(plan, review)` to transfer ownership. Its
+candidate list remains available for display. To abandon discovery before
+transfer, call `await closeWorkspaceReview(review)`. After transfer, that call
+is harmless and a second session requires fresh discovery. Call
+`await session.close()` to abandon a session before implementation. Once
+implementation starts, the runner closes the descriptor when it stops.
 Git HEAD, index facts and local configuration are identified and rechecked around
 discovery and snapshotting. This detects observable changes, but is not an atomic
 Git metadata snapshot and does not prove resistance to transient malicious changes.
+Each included file is checked against its reviewed identity and mode as it is
+copied. The final check covers Git metadata, untracked names and the pinned
+root. Execution uses the verified private bytes even if the source file changes
+after it has been copied.
 
 `ControlledExecutionSession` requires a current confirmed `PlanningSession`
 and a separate host `authorize` call over the exact permission identity. Its
@@ -35,9 +42,10 @@ current authorization are rechecked immediately before atomic replacement.
 Cancelled or conflicting writes remove the staged file without replacing the target.
 Plan invalidation, revocation, expiration and cancellation stop subsequent actions.
 The host must keep these objects and the snapshot under its own control.
-When disposing of a returned private workspace, restore owner write and search
-permissions on its read-only directories before recursive removal. Apply this
-only to directories inside the stopped private copy, without following symlinks.
+The host owns each returned private workspace, including on failure. After
+inspecting `result.workspaceRoot`, call `await result.removeWorkspace?.()`
+in a `finally` block. This bound cleanup restores directory access as needed
+and unlinks symlinks inside the stopped workspace. Repeated calls are safe.
 
 For a program-based judge review, the trusted host must also pass the exact
 `verification.review.ports.checker` function as the fourth `authorize` argument.

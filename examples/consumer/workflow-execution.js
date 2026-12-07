@@ -1,4 +1,3 @@
-import { rm } from "node:fs/promises";
 import { validateWorkflowRecordChain } from "@lorelum/judge-protocol";
 import { ControlledExecutionSession, PlanningSession } from "@lorelum/judge-workflow";
 import { createBubblewrapSandbox } from "@lorelum/runtime-bubblewrap";
@@ -44,7 +43,7 @@ export async function runWorkflowExecution() {
     );
 
     const session = new ControlledExecutionSession(plan, workspace);
-    let candidateRoot;
+    let result;
     try {
       const verification = contentVerification(contentCommand);
       const permission = contentEditPermission(
@@ -60,13 +59,12 @@ export async function runWorkflowExecution() {
         "consumer:authorize-content-check",
         checker,
       );
-      const result = await session.implement({
+      result = await session.implement({
         model: implementer,
         sandbox: createBubblewrapSandbox(),
         runId: "implementation",
         signal,
       });
-      candidateRoot = result.workspaceRoot;
       assert(result.status === "completed", `controlled execution failed: ${result.reason}`);
       assert(
         result.records && validateWorkflowRecordChain(result.records).ok,
@@ -96,8 +94,11 @@ export async function runWorkflowExecution() {
         enforcementEligibility: gate.value.enforcementEligibility,
       };
     } finally {
-      session.revoke();
-      if (candidateRoot) await rm(candidateRoot, { recursive: true, force: true });
+      try {
+        await result?.removeWorkspace?.();
+      } finally {
+        await session.close();
+      }
     }
   });
 }

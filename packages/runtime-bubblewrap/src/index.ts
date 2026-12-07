@@ -18,7 +18,9 @@ function relativeDirectory(value: string, allowRoot: boolean): string {
     value.includes("\\") ||
     value.includes("\0") ||
     path.posix.isAbsolute(value) ||
-    value.split("/").some((part) => !part || part === "." || part === ".." || part === ".git")
+    value
+      .split("/")
+      .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
   ) {
     throw new Error(`Invalid sandbox relative directory: ${value}`);
   }
@@ -47,7 +49,8 @@ async function validateCopy(root: string, checkpoint: () => void): Promise<void>
     checkpoint();
     for (const name of await readdir(directory)) {
       checkpoint();
-      if (name === ".git") throw new Error("Git metadata cannot be exposed to the sandbox");
+      if (name.toLowerCase() === ".git")
+        throw new Error("Git metadata cannot be exposed to the sandbox");
       const entry = path.join(directory, name);
       const stat = await lstat(entry);
       checkpoint();
@@ -77,12 +80,8 @@ async function validate(request: SandboxRunRequest, checkpoint: () => void): Pro
   ) {
     throw new Error("Sandbox time and output limits must be positive safe integers");
   }
-  if (
-    !Array.isArray(request.readPaths) ||
-    request.readPaths.length !== 1 ||
-    request.readPaths[0] !== "."
-  ) {
-    throw new Error("bubblewrap requires explicit authorization to read the entire private copy");
+  if ("readPaths" in request) {
+    throw new Error("Unsupported readPaths: sandbox commands read the entire private copy");
   }
   if (
     !request.executable ||
@@ -117,8 +116,8 @@ async function validate(request: SandboxRunRequest, checkpoint: () => void): Pro
 
 // Bubblewrap's monitor reports exit-code only after a successful exec. Its
 // child-pid record alone only confirms that namespace setup has begun.
-async function readCommandExit(stream: unknown): Promise<number | null> {
-  if (!(stream instanceof Readable)) return null;
+async function readCommandExit(stream: Readable | null): Promise<number | null> {
+  if (stream === null) return null;
   try {
     const chunks: Buffer[] = [];
     let bytes = 0;
@@ -262,7 +261,8 @@ async function runChecked(
       env: {},
       stdio: ["ignore", "pipe", "pipe", "pipe"],
     });
-    const commandExit = readCommandExit(child.stdio?.[3]);
+    const monitor = child.stdio?.[3];
+    const commandExit = readCommandExit(monitor instanceof Readable ? monitor : null);
     let launchError: Error | undefined;
     let stop: "cancelled" | "timed_out" | "truncated" | undefined;
     let used = 0;

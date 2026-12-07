@@ -37,7 +37,6 @@ async function fixture(): Promise<SandboxRunRequest> {
   await writeFile(path.join(root, "readonly", "file"), "original");
   return {
     root,
-    readPaths: ["."],
     writablePaths: ["allowed"],
     cwd: ".",
     executable: "/usr/bin/bash",
@@ -195,14 +194,25 @@ linux("bubblewrap isolation", () => {
     }
   }, 60000);
 
+  test("rejects legacy read restrictions before running a command", async () => {
+    const request = { ...(await fixture()), readPaths: ["readonly"] };
+    await expect(createBubblewrapSandbox().run(request)).rejects.toThrow("Unsupported readPaths");
+  });
+
+  test("rejects mixed-case Git metadata in the copy and requested directories", async () => {
+    const request = await fixture();
+    await mkdir(path.join(request.root, "allowed", ".GiT"));
+    const sandbox = createBubblewrapSandbox();
+    await expect(sandbox.run({ ...request, cwd: "allowed/.GiT" })).rejects.toThrow(
+      "Invalid sandbox relative directory",
+    );
+    await expect(sandbox.run(request)).rejects.toThrow("Git metadata");
+  });
+
   test("rejects links, traversal and bwrap option injection", async () => {
     const request = await fixture();
     const sandbox = createBubblewrapSandbox();
     await expect(sandbox.run({ ...request, cwd: "../" })).rejects.toThrow();
-    // @ts-expect-error JavaScript callers may supply an unsupported read scope.
-    await expect(sandbox.run({ ...request, readPaths: ["readonly"] })).rejects.toThrow(
-      "entire private copy",
-    );
     await expect(sandbox.run({ ...request, writablePaths: ["../etc"] })).rejects.toThrow();
     await expect(sandbox.run({ ...request, executable: "--bind" })).rejects.toThrow();
     await symlink("/etc", path.join(request.root, "allowed", "escape"));
@@ -266,7 +276,7 @@ linux("bubblewrap isolation", () => {
     directories.push(source, target);
     await mkdir(path.join(source, "copy"), { mode: 0o700 });
     const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/index.ts")).href;
-    const code = `import {createBubblewrapSandbox} from ${JSON.stringify(moduleUrl)}; try { await createBubblewrapSandbox().run({root:process.env.ROOT,readPaths:["."],writablePaths:["allowed"],cwd:".",executable:"/usr/bin/true",args:[],timeoutMs:10000,maxOutputBytes:1000,signal:new AbortController().signal}); process.exit(1); } catch (error) { if (!String(error).includes(process.env.TARGET)) { console.error(error); process.exit(2); } }`;
+    const code = `import {createBubblewrapSandbox} from ${JSON.stringify(moduleUrl)}; try { await createBubblewrapSandbox().run({root:process.env.ROOT,writablePaths:["allowed"],cwd:".",executable:"/usr/bin/true",args:[],timeoutMs:10000,maxOutputBytes:1000,signal:new AbortController().signal}); process.exit(1); } catch (error) { if (!String(error).includes(process.env.TARGET)) { console.error(error); process.exit(2); } }`;
     const cases: ReadonlyArray<readonly [string, string]> = [
       [target, target],
       [path.join(request.root, "allowed"), request.root],

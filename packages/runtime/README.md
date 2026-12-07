@@ -8,9 +8,10 @@ provider SDK, rubric, verdict, calibration, or gate implementation. Its first
 runtime contract is defined by #4.
 
 `SandboxPort` is the execution boundary for an injected sandbox adapter. Its
-request names a private host copy, the approved whole-copy read scope `["."]`,
-writable relative directories, argv, working directory, output and time limits,
-and an abort signal. An `exited` result carries the command's exit code.
+request names a private host copy, writable relative directories, argv, working
+directory, output and time limits, and an abort signal. Every command can read
+the entire copy. The caller must authorize that access before calling `run()`.
+An `exited` result carries the command's exit code.
 `timed_out`, `cancelled` and `truncated` carry a stop reason and a null exit code.
 Runtime itself does not provide isolation or authorize execution.
 

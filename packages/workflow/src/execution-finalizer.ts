@@ -23,6 +23,7 @@ export function finalizeExecution(input: {
   workspaceRecord: CapturedWorkspace;
   authorization: WorkflowAuthorization;
   workspaceRoot: string | null;
+  removeWorkspace: (() => Promise<void>) | null;
   terminal: ExecutionTerminal;
   diff: ExecutionDiff;
   comparison?: CandidateComparison;
@@ -57,6 +58,7 @@ export function finalizeExecution(input: {
     diff,
     usage,
     workspaceRoot: input.workspaceRoot,
+    removeWorkspace: input.removeWorkspace,
     observations: input.observations,
     ...(evidence ? { evidence } : {}),
     ...(detailReport ? { detailReport } : {}),
@@ -88,11 +90,8 @@ export function finalizeExecution(input: {
         detailReport?.quality === "pass" || detailReport?.quality === "fail"
           ? detailReport.quality
           : "unknown",
-      unknowns: [
-        ...unknowns,
-        ...cleanupErrors,
-        ...(diff.status === "available" ? [] : [`diff unavailable: ${diff.reason}`]),
-      ],
+      unknowns:
+        diff.status === "available" ? unknowns : [...unknowns, `diff unavailable: ${diff.reason}`],
     });
     return { ...result, records };
   } catch (error) {

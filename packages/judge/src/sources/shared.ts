@@ -17,8 +17,6 @@ export const DEFAULT_SOURCE_LIMITS: Readonly<SourceLimits> = {
   maxRequests: 128,
 };
 
-export { byteIdentity };
-
 export function sourceError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

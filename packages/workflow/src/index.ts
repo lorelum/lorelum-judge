@@ -16,4 +16,13 @@ export type {
   PlanReview,
 } from "./planning-types.js";
 export { PlanningSession } from "./session.js";
-export * from "./workspace.js";
+export {
+  type CandidateDirectory,
+  closeWorkspaceReview,
+  createWorkspaceSnapshot,
+  discoverWorkspace,
+  type WorkspaceCandidate,
+  type WorkspaceCandidateReview,
+  type WorkspaceExclusion,
+  type WorkspaceSnapshot,
+} from "./workspace.js";

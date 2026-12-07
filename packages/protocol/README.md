@@ -10,6 +10,13 @@ evidence and report identity links, plan revision, check references and completi
 Independent checks pair their approved `spec` with an observed `result`.
 The record chain resolves each spec by check ID and compares its full
 configuration with the authorization before accepting its result.
+The pre-main v1 draft changed the check observation in `workflow-evidence/v1`
+from a flat object to `{ spec, result }`. Validators reject the old flat
+format. Converting a flat observation changes the evidence identity, so reports
+that reference it must use the new evidence identity and acquire a new report identity.
+`buildWorkflowRecordChain` fills the execution, evidence and report links from their
+validated predecessors. Use `validateWorkflowRecordChain` when reading persisted
+records so a missing or changed link is reported.
 Identity covers the ordered record, including paths, commands, disclosure recipients, isolation,
 and limits. A changed record has a different identity. The limits record supports elapsed and
 per-command time, model calls, actions, commands and output bytes. File read, model input and

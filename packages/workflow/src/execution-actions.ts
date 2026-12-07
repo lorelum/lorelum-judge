@@ -100,12 +100,9 @@ export async function runActions(
         throw new Error("Command or disclosure not authorized");
       const command = permission.commands[item.index];
       if (!command) throw new Error("Command not authorized");
-      if (permission.commandReadPaths.length !== 1 || permission.commandReadPaths[0] !== ".")
-        throw new Error("Sandbox requires whole-workspace read authorization");
       const result = await budget.sandbox.run({
         ...command,
         root,
-        readPaths: ["."],
         writablePaths: permission.writablePaths,
         timeoutMs: permission.limits.commandTimeMs,
         maxOutputBytes: budget.remainingOutput,

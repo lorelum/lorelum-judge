@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loneSurrogate, safePath } from "./execution-paths.js";
 
 /** A live capability: closing it prevents any further source reads. */
 export interface SafeSourceRoot {
@@ -16,7 +17,6 @@ const helper = resolve(
 const maxOutput = 256 * 1024 * 1024;
 const sessions = new WeakMap<SafeSourceRoot, SourceSession>();
 const empty = Buffer.alloc(0);
-const loneSurrogate = /[\uD800-\uDFFF]/u;
 
 type Operation = "F" | "D" | "V";
 type SignalScope = "startup" | "lifetime";
@@ -114,23 +114,14 @@ class SourceSession {
   ): Promise<FileReply | null> {
     signal?.throwIfAborted();
     if (this.stopped) throw new Error("Closed secure source root");
-    const bytes = Buffer.byteLength(path);
-    if (
-      op !== "V" &&
-      (bytes >= 4096 ||
-        path.includes("\\") ||
-        path.includes("\0") ||
-        loneSurrogate.test(path) ||
-        path.split("/").some((p) => !p || p === "." || p === ".." || p.toLowerCase() === ".git"))
-    ) {
-      throw new Error("Invalid secure source path");
-    }
+    if (op !== "V" && !safePath(path)) throw new Error("Invalid secure source path");
     // Interrupting a frame invalidates the session, including queued requests.
     const abort = () => this.stop();
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     const response = this.tail.then(async () => {
       if (this.stopped) throw new Error("Closed secure source root");
+      const bytes = Buffer.byteLength(path);
       const frame = Buffer.allocUnsafe(9 + bytes);
       frame[0] = op.charCodeAt(0);
       frame.writeUInt32BE(limit, 1);
@@ -142,13 +133,15 @@ class SourceSession {
       const mode = header.readUInt32BE(1);
       const size = header.readUInt32BE(5);
       if (!size && !mode) {
-        if (kind === "L") throw new EntryError("Secure source exceeds output limit");
-        if (kind === "E") throw new EntryError("Secure source entry unavailable");
-        if (kind === "M" && op !== "V" && limit >= 2) return null;
+        if (kind === "L" && op === "F")
+          throw new EntryError(`Secure source exceeds output limit: ${JSON.stringify(path)}`);
+        if (kind === "E" && op !== "V")
+          throw new EntryError(`Secure source entry unavailable: ${JSON.stringify(path)}`);
+        if (kind === "M" && op !== "V") return null;
         if (kind === "V" && op === "V") return null;
       }
       if (kind === "D" && op === "D" && !size && mode <= 0o7777) return { mode, data: empty };
-      if (kind !== "F" || op !== "F" || mode > 0o777 || size + 3 + String(mode).length > limit)
+      if (kind !== "F" || op !== "F" || mode > 0o777 || size > limit)
         throw new Error("Invalid secure source response");
       const data = await this.take(size);
       if ((await this.take(1))[0] !== 0x41) throw new Error("Unverified secure source response");
@@ -209,7 +202,7 @@ export async function verifySafeSourceRoot(
   await sessionFor(root, capability).request("V", "", 0, signal);
 }
 
-/** Read one explicitly selected path beneath the live, identified root. */
+/** Read relative to the pinned descriptor. The output limit counts only file content bytes. */
 export async function readSafeSource(
   root: string,
   path: string,
@@ -235,5 +228,5 @@ export async function readSafeDirectoryMode(
   expectedRoot: SafeSourceRoot,
   signal?: AbortSignal,
 ): Promise<number | null> {
-  return (await sessionFor(root, expectedRoot).request("D", path, 16, signal))?.mode ?? null;
+  return (await sessionFor(root, expectedRoot).request("D", path, 0, signal))?.mode ?? null;
 }

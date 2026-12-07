@@ -2,12 +2,14 @@ import type { Stats } from "node:fs";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
+import { safePath } from "./execution-paths.js";
 import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
 import {
   readSafeDirectoryMode,
   readSafeSource,
   type SafeSourceRoot,
   safeSourceRoot,
+  verifySafeSourceRoot,
 } from "./safe-source.js";
 import type { CandidateDirectory } from "./workspace.js";
 
@@ -22,6 +24,8 @@ export interface FrozenCandidate {
   }[];
 }
 export interface IndependentCandidate extends FrozenCandidate {
+  /** Only the verified bytes selected for disclosure are retained after freezing. */
+  readonly disclosureFiles: readonly Extract<TreeEntry, { kind: "file" }>[];
   remove(): Promise<void>;
 }
 
@@ -52,15 +56,8 @@ async function boundedSourceRead(
   budget?: DiagnosticBudget,
 ) {
   budget?.signal.throwIfAborted();
-  if (budget && budget.remainingBytes < 32) throw new Error("Diagnostic byte limit exceeded");
-  const result = await readSafeSource(
-    root,
-    path,
-    pinned,
-    budget?.signal,
-    budget ? budget.remainingBytes - 32 : undefined,
-  );
-  if (budget) consumeDiagnosticBytes(budget, (result?.data.byteLength ?? 0) + 32);
+  const result = await readSafeSource(root, path, pinned, budget?.signal, budget?.remainingBytes);
+  consumeDiagnosticBytes(budget, result?.data.byteLength ?? 0);
   return result;
 }
 
@@ -109,9 +106,8 @@ async function walkStoppedTree(
       entries.sort();
       for (const name of entries) {
         guard();
-        if (name.toLowerCase() === ".git" || name.includes("\\"))
-          throw new Error("Unsupported candidate path");
         const path = prefix ? `${prefix}/${name}` : name;
+        if (!safePath(path)) throw new Error("Unsupported candidate path");
         const source = join(directory, name);
         const entry = await lstat(source);
         if (diagnostic && entry.isFile() && entry.size > diagnostic.remainingBytes)
@@ -120,7 +116,6 @@ async function walkStoppedTree(
           throw new Error(`Unsupported candidate entry: ${path}`);
         if (entry.isDirectory()) {
           const mode = entry.mode & 0o7777;
-          consumeDiagnosticBytes(diagnostic, 16);
           if ((await readSafeDirectoryMode(root, path, pinned, diagnostic?.signal)) !== mode)
             throw new Error(`Candidate directory changed: ${path}`);
           await visitEntry({ kind: "directory", path, mode });
@@ -142,6 +137,7 @@ async function walkStoppedTree(
     await visit(root, "");
     guard();
     if (entryChanged(rootStat, await lstat(root))) throw new Error("Candidate root changed");
+    await verifySafeSourceRoot(root, pinned, diagnostic?.signal);
   } finally {
     await pinned.close();
   }
@@ -288,21 +284,24 @@ export async function collectFailureDiff(
 export async function freezeCandidate(
   root: string,
   guard: () => void,
+  disclosurePaths?: ReadonlySet<string>,
 ): Promise<IndependentCandidate> {
   const copy = await writePrivateTree(root, "lorelum-runner-", guard, async (write) => {
     const files: { path: string; identity: string; mode: number }[] = [];
     const directories: CandidateDirectory[] = [];
+    const disclosureFiles: Extract<TreeEntry, { kind: "file" }>[] = [];
     await walkStoppedTree(root, guard, async (entry) => {
       await write(entry);
       if (entry.kind === "file") {
         files.push({ path: entry.path, identity: entry.identity, mode: entry.mode });
+        if (disclosurePaths?.has(entry.path)) disclosureFiles.push(entry);
       } else {
         directories.push({ path: entry.path, mode: entry.mode });
       }
     });
     const identity = identityOf("workflow-frozen-candidate/v2", { directories, files });
     if (!identity.ok) throw new Error("Cannot identify stopped candidate");
-    return { identity: identity.identity, directories, files };
+    return { identity: identity.identity, directories, files, disclosureFiles };
   });
   return { ...copy.value, root: copy.root, remove: copy.remove };
 }

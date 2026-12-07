@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
-import { lstat, readFile, rm } from "node:fs/promises";
+import assert from "node:assert/strict";
+import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { describe, test } from "node:test";
 import { ControlledExecutionSession, PlanningSession } from "@lorelum/judge-workflow";
 import { createBubblewrapSandbox } from "@lorelum/runtime-bubblewrap";
 import {
@@ -23,11 +24,11 @@ async function withSession(run, model = planner) {
     const disclosureIdentity = plan.grantModelDisclosure(model);
     const generate = async (runId) => {
       const outcome = await plan.generate({ model, disclosureIdentity, runId, signal });
-      expect(outcome.ok).toBe(true);
+      assert.equal(outcome.ok, true);
       return outcome.value;
     };
-    const session = new ControlledExecutionSession(plan, workspace);
     const draft = await generate("initial");
+    const session = new ControlledExecutionSession(plan, workspace);
     const confirm = (revision) =>
       plan.confirm(revision.identity, revision.revision, "test:confirm");
     const propose = (revision, command = contentCommand, overrides = {}) => {
@@ -37,15 +38,14 @@ async function withSession(run, model = planner) {
     };
     const authorize = (proposal) =>
       session.authorize(proposal.identity, implementer, "test:authorize", checker);
-    let workspaceRoot;
+    let result;
     const implement = async (sandbox) => {
-      const result = await session.implement({
+      result = await session.implement({
         model: implementer,
         sandbox,
         runId: "implementation",
         signal,
       });
-      workspaceRoot = result.workspaceRoot;
       return result;
     };
     try {
@@ -60,8 +60,11 @@ async function withSession(run, model = planner) {
         implement,
       });
     } finally {
-      session.revoke();
-      if (workspaceRoot) await rm(workspaceRoot, { recursive: true, force: true });
+      try {
+        await result?.removeWorkspace?.();
+      } finally {
+        await session.close();
+      }
     }
   });
 }
@@ -75,26 +78,26 @@ async function expectBlocked(run, model) {
     },
   };
   await withSession((session) => run(session, sandbox), model);
-  expect(sandboxCalls).toBe(0);
+  assert.equal(sandboxCalls, 0);
 }
 
-const authorizationRequired = "Independent permission and matching disclosure recipient required";
-const stalePlan = "Plan or workspace is not current";
+const authorizationRequired = /Independent permission and matching disclosure recipient required/;
+const stalePlan = /Plan or workspace is not current/;
 
-describe.skipIf(process.platform !== "linux")("controlled execution consumer", () => {
+describe("controlled execution consumer", { skip: process.platform !== "linux" }, () => {
   test("an unconfirmed draft cannot propose or execute", () =>
     expectBlocked(async ({ draft, propose, implement }, sandbox) => {
-      expect(draft.eligible).toBe(false);
-      expect(() => propose(draft)).toThrow(stalePlan);
-      await expect(implement(sandbox)).rejects.toThrow(authorizationRequired);
+      assert.equal(draft.eligible, false);
+      assert.throws(() => propose(draft), stalePlan);
+      await assert.rejects(implement(sandbox), authorizationRequired);
     }));
 
   test("a confirmed revision cannot authorize an earlier draft", () =>
     expectBlocked(async ({ draft, generate, confirm, propose, implement }, sandbox) => {
       const revised = await generate("adjusted");
-      expect(confirm(revised).ok).toBe(true);
-      expect(() => propose(draft)).toThrow(stalePlan);
-      await expect(implement(sandbox)).rejects.toThrow(authorizationRequired);
+      assert.equal(confirm(revised).ok, true);
+      assert.throws(() => propose(draft), stalePlan);
+      await assert.rejects(implement(sandbox), authorizationRequired);
     }));
 
   test("unresolved conflicts block confirmation and execution", () => {
@@ -112,32 +115,34 @@ describe.skipIf(process.platform !== "linux")("controlled execution consumer", (
       },
     };
     return expectBlocked(async ({ draft, confirm, propose, implement }, sandbox) => {
-      expect(draft.plan.conflicts[0]?.id).toBe("candidate-content");
-      expect(confirm(draft)).toMatchObject({ ok: false, error: { kind: "state" } });
-      expect(() => propose(draft)).toThrow(stalePlan);
-      await expect(implement(sandbox)).rejects.toThrow(authorizationRequired);
+      assert.equal(draft.plan.conflicts[0]?.id, "candidate-content");
+      const confirmation = confirm(draft);
+      assert.equal(confirmation.ok, false);
+      assert.equal(confirmation.error.kind, "state");
+      assert.throws(() => propose(draft), stalePlan);
+      await assert.rejects(implement(sandbox), authorizationRequired);
     }, model);
   });
 
   test("confirmation and a permission proposal still require execution authorization", () =>
     expectBlocked(async ({ draft, confirm, propose, implement }, sandbox) => {
-      expect(confirm(draft).ok).toBe(true);
+      assert.equal(confirm(draft).ok, true);
       propose(draft);
-      await expect(implement(sandbox)).rejects.toThrow(authorizationRequired);
+      await assert.rejects(implement(sandbox), authorizationRequired);
     }));
 
   test("authorized implementation cannot read outside its approved file list", () =>
     expectBlocked(async ({ draft, confirm, propose, authorize, implement }, sandbox) => {
-      expect(confirm(draft).ok).toBe(true);
+      assert.equal(confirm(draft).ok, true);
       authorize(propose(draft, contentCommand, { readPaths: [] }));
       const result = await implement(sandbox);
-      expect(result.status).toBe("failed");
-      expect(result.reason).toContain("Read or disclosure not authorized");
+      assert.equal(result.status, "failed");
+      assert.match(result.reason, /Read or disclosure not authorized/);
     }));
 
   async function runCheck(command, inspectResult, afterCheck) {
     await withSession(async ({ controller, draft, confirm, propose, authorize, implement }) => {
-      expect(confirm(draft).ok).toBe(true);
+      assert.equal(confirm(draft).ok, true);
       authorize(propose(draft, command));
       const sandbox = createBubblewrapSandbox();
       let runnerRoot;
@@ -149,60 +154,56 @@ describe.skipIf(process.platform !== "linux")("controlled execution consumer", (
           return observation;
         },
       });
-      expect(runnerRoot).toBeDefined();
-      expect(runnerRoot).not.toBe(result.workspaceRoot);
-      await expect(lstat(runnerRoot)).rejects.toMatchObject({ code: "ENOENT" });
-      expect(await readFile(join(result.workspaceRoot, "app.txt"), "utf8")).toBe(expectedContent);
+      assert.ok(runnerRoot);
+      assert.notEqual(runnerRoot, result.workspaceRoot);
+      await assert.rejects(lstat(runnerRoot), { code: "ENOENT" });
+      assert.equal(await readFile(join(result.workspaceRoot, "app.txt"), "utf8"), expectedContent);
       inspectResult(result);
     });
   }
 
-  test(
-    "a real nonzero exit supplies failure evidence to the gate",
-    () =>
-      runCheck({ ...contentCommand, args: ["missing.txt"] }, (result) => {
-        const check = result.records.evidence.checks[0];
-        expect(check.spec.id).toBe("verify");
-        expect(check.result.status).toBe("failed");
-        expect(check.result.exitCode).toBeGreaterThan(0);
-        expect(result.evidence.gate.value.decision.qualityOutcome).toBe("fail");
-        expect(result.records.report.enforcement).toBe("ineligible");
-      }),
-    120000,
+  test("a real nonzero exit supplies failure evidence to the gate", { timeout: 120000 }, () =>
+    runCheck({ ...contentCommand, args: ["missing.txt"] }, (result) => {
+      const check = result.records.evidence.checks[0];
+      assert.equal(check.spec.id, "verify");
+      assert.equal(check.result.status, "failed");
+      assert.ok(check.result.exitCode > 0);
+      assert.equal(result.evidence.gate.value.decision.qualityOutcome, "fail");
+      assert.equal(result.records.report.enforcement, "ineligible");
+    }),
   );
 
   test(
     "an unavailable command leaves the verdict insufficient and quality indeterminate",
+    { timeout: 120000 },
     () =>
       runCheck({ ...contentCommand, executable: "/workspace/missing-check" }, (result) => {
-        expect(result.records.evidence.checks[0].result).toMatchObject({
-          status: "unavailable",
-          exitCode: null,
-        });
-        expect(result.evidence.review.value.execution.attempts[0].run.verdicts[0].verdict).toBe(
+        const check = result.records.evidence.checks[0].result;
+        assert.equal(check.status, "unavailable");
+        assert.equal(check.exitCode, null);
+        assert.equal(
+          result.evidence.review.value.execution.attempts[0].run.verdicts[0].verdict,
           "insufficient",
         );
-        expect(result.evidence.gate.value.decision.qualityOutcome).toBe("indeterminate");
-        expect(result.records.report.enforcement).toBe("ineligible");
+        assert.equal(result.evidence.gate.value.decision.qualityOutcome, "indeterminate");
+        assert.equal(result.records.report.enforcement, "ineligible");
       }),
-    120000,
   );
 
   test(
     "cancellation after the real check preserves the observation and stops review",
+    { timeout: 120000 },
     () =>
       runCheck(
         contentCommand,
         (result) => {
-          expect(result.status).toBe("cancelled");
-          expect(result.evidence.checks[0].result).toMatchObject({
-            status: "passed",
-            stdout: expectedContent,
-          });
-          expect(result.evidence.review).toBeNull();
+          assert.equal(result.status, "cancelled");
+          const check = result.evidence.checks[0].result;
+          assert.equal(check.status, "passed");
+          assert.equal(check.stdout, expectedContent);
+          assert.equal(result.evidence.review, null);
         },
         (controller) => controller.abort(),
       ),
-    120000,
   );
 });

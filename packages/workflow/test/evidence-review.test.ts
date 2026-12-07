@@ -1,10 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import {
-  buildCalibration,
-  loadVerifiedCalibration,
-  type ProgramCheckerInput,
-} from "@lorelum/judge";
-import { instrumentIdentityV2, measurementDefinitionIdentityV2 } from "@lorelum/judge-protocol";
+import type { ProgramCheckerInput } from "@lorelum/judge";
 import type { SandboxPort } from "@lorelum/judge-runtime";
 import {
   composeEvidenceReport,
@@ -16,6 +11,7 @@ import {
   workflowCheckEvidenceId,
   workflowEvidenceView,
 } from "../src/index.js";
+import { enforcedGate, gatePolicy } from "./calibration-fixture.js";
 
 const firstCheckId = workflowCheckEvidenceId("test");
 
@@ -73,35 +69,6 @@ function input(sandbox: SandboxPort): EvidenceReviewInput {
         }),
       },
     },
-  };
-}
-
-function gatePolicy(
-  review: { definition: unknown; instrument: unknown },
-  criterionIds: string[] = ["c1"],
-) {
-  const definitionId = measurementDefinitionIdentityV2(review.definition);
-  const instrumentId = instrumentIdentityV2(review.instrument);
-  if (!definitionId.ok || !instrumentId.ok) throw new Error("identity fixture invalid");
-  return {
-    schema: "lorelum.judge.gate-policy/v2",
-    id: "policy",
-    definitionIdentity: definitionId.identity,
-    instrumentIdentity: instrumentId.identity,
-    scopes: [{ taskClass: "code", evidenceShape: "code", criterionIds }],
-    criteria: criterionIds.map((criterionId) => ({
-      criterionId,
-      acceptedVerdicts: ["met"],
-      requiredCaseKinds: ["decisive", "equivalent", "anti"],
-    })),
-    minimumAgreement: 1,
-    minimumGroupsPerCaseKind: 1,
-    confidenceLevel: 0.95,
-    maximumFalseAcceptRate: 0.05,
-    maximumFalseRejectRate: 0.1,
-    maximumAbstentionRate: 0.2,
-    maximumDisagreementRate: 0.2,
-    onUncalibrated: "diagnostic",
   };
 }
 
@@ -165,7 +132,7 @@ describe("independent evidence review", () => {
       async run(request) {
         expect(request.root).toBe("/independent");
         expect(request.args).toEqual(["test.js"]);
-        expect(request.readPaths).toEqual(["."]);
+        expect(request.writablePaths).toEqual([]);
         return { status: "exited", exitCode: 0, stdout: "actual", stderr: "" };
       },
     };
@@ -214,7 +181,6 @@ describe("independent evidence review", () => {
     const sandbox: SandboxPort = {
       async run(request) {
         expect(request.root).toBe("/independent");
-        expect(request.readPaths).toEqual(["."]);
         expect(request.writablePaths).toEqual([]);
         expect(request.args).toEqual(["test.js"]);
         return { status: "exited", exitCode: 0, stdout: "actual", stderr: "" };
@@ -319,90 +285,17 @@ describe("independent evidence review", () => {
       },
     });
     const first = await runEvidenceReview(options);
-    if (!first.review?.ok) throw new Error("invalid review");
-    const reviewed = first.review.value;
-    const attempt = reviewed.execution.attempts[0];
-    if (!attempt?.run || !attempt.evidenceBundle) throw new Error("missing observation");
-    const { run, evidenceBundle } = attempt;
-    const policy = {
-      ...gatePolicy(reviewed),
-      maximumFalseAcceptRate: 1,
-      maximumFalseRejectRate: 1,
-      maximumAbstentionRate: 1,
-      maximumDisagreementRate: 1,
-    };
-    const calibrationInput = {
-      definition: reviewed.definition,
-      instrument: reviewed.instrument,
-      policy,
-      validFrom: "2026-01-01T00:00:00.000Z",
-      validUntil: "2026-02-01T00:00:00.000Z",
-      dataset: {
-        schema: "lorelum.judge.calibration-dataset/v1",
-        id: "clock-fixture",
-        definitionIdentity: run.definitionIdentity,
-        instrumentIdentity: run.instrumentIdentity,
-        taskGroups: ["decisive", "equivalent", "anti"].map((caseKind, index) => {
-          const verdict = caseKind === "anti" ? "unmet" : "met";
-          return {
-            id: caseKind,
-            taskIdentity: `sha256:${String(index).repeat(64)}`,
-            split: "holdout",
-            taskClass: "code",
-            evidenceShape: "code",
-            cases: [
-              {
-                id: caseKind,
-                criterionId: "c1",
-                expectedVerdict: verdict,
-                caseKind,
-                provenance: { origin: "user", ref: "clock-fixture" },
-                evidenceIds: [firstCheckId],
-                observations: [
-                  {
-                    id: caseKind,
-                    status: "completed",
-                    run: {
-                      ...run,
-                      id: caseKind,
-                      verdicts: run.verdicts.map((item) => ({ ...item, verdict })),
-                    },
-                    evidenceBundle,
-                  },
-                ],
-              },
-            ],
-          };
-        }),
-      },
-    };
-    const built = buildCalibration(calibrationInput);
-    if (!built.ok) throw new Error(JSON.stringify(built.issues));
-    const calibration = loadVerifiedCalibration({
-      ...calibrationInput,
-      report: built.value.report,
-      artifact: { ...built.value.artifacts[0], status: "enforced" },
-    });
-    if (!calibration.ok) throw new Error(JSON.stringify(calibration.issues));
-    const gate = {
-      id: "gate",
-      taskClass: "code",
-      evidenceShape: "code",
-      policy,
-      calibration: calibration.value,
-      // Legacy callers can still supply a proposal timestamp at runtime.
-      now: calibrationInput.validFrom,
-    };
-    const review = { ...options.review, gate };
+    const { gate, validFrom, validUntil } = enforcedGate(first, "c1", firstCheckId);
+    const review = { ...options.review, gate: { ...gate, now: validFrom } };
     try {
-      setSystemTime(new Date(calibrationInput.validFrom));
+      setSystemTime(new Date(validFrom));
       const current = await runEvidenceReview({ ...options, review });
       expect(current.gate?.ok && current.gate.value.enforcementEligibility).toBe(true);
       const expired = await runEvidenceReview({
         ...options,
         review,
         authorize(stage) {
-          if (stage === "after_review") setSystemTime(new Date(calibrationInput.validUntil));
+          if (stage === "after_review") setSystemTime(new Date(validUntil));
         },
       });
       expect(expired.gate?.ok && expired.gate.value.decision.executionMode).toBe("diagnostic");

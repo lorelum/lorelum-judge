@@ -1,7 +1,6 @@
 export interface SandboxRunRequest {
+  /** Private copy the caller has authorized this command to read in full. */
   root: string;
-  /** Commands require explicit authorization to read the whole private copy. */
-  readPaths: readonly ["."];
   writablePaths: readonly string[];
   executable: string;
   args: readonly string[];

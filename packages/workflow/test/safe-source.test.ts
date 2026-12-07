@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { chmod, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { safePath } from "../src/execution-paths.js";
 import {
   readSafeDirectoryMode,
   readSafeSource,
@@ -12,8 +13,18 @@ import {
   verifySafeSourceRoot,
 } from "../src/safe-source.js";
 
+test("validates selected paths as lossless UTF-8 within the native pathname limit", () => {
+  expect(safePath("dir/\u{1f600}")).toBe(true);
+  expect(safePath("dir/\ud800")).toBe(false);
+  expect(safePath("dir/\udfff")).toBe(false);
+  expect(safePath(`${"é".repeat(2047)}a`)).toBe(true);
+  expect(safePath("é".repeat(2048))).toBe(false);
+  expect(safePath(".")).toBe(false);
+  expect(safePath(".", true)).toBe(true);
+});
+
 describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
-  test("reads bytes and mode, rejects links and a replaced root", async () => {
+  test("limits file content bytes, rejects links and verifies the named root", async () => {
     const base = await mkdtemp(join(tmpdir(), "safe-source-"));
     const root = join(base, "root");
     let identity: SafeSourceRoot | undefined;
@@ -30,20 +41,20 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
       const file = await readSafeSource(root, "file", identity);
       expect(file?.data.toString()).toBe("allowed");
       expect(file?.mode).toBe(0o640);
-      expect((await readSafeSource(root, "file", identity, undefined, 13))?.data.toString()).toBe(
+      expect((await readSafeSource(root, "file", identity, undefined, 7))?.data.toString()).toBe(
         "allowed",
       );
-      await expect(readSafeSource(root, "file", identity, undefined, 12)).rejects.toThrow(
+      await expect(readSafeSource(root, "file", identity, undefined, 6)).rejects.toThrow(
         "output limit",
       );
-      await expect(readSafeSource(root, "missing", identity, undefined, 1)).rejects.toThrow(
-        "output limit",
-      );
+      expect(await readSafeSource(root, "missing", identity, undefined, 0)).toBeNull();
       await expect(readSafeSource(root, "file", identity, undefined, -1)).rejects.toThrow(
         "output limit",
       );
       expect(await readSafeSource(root, "missing", identity)).toBeNull();
-      await expect(readSafeSource(root, "symbolic", identity)).rejects.toThrow();
+      await expect(readSafeSource(root, "symbolic", identity)).rejects.toThrow(
+        'Secure source entry unavailable: "symbolic"',
+      );
       await expect(readSafeSource(root, "hard", identity)).rejects.toThrow();
       await expect(readSafeSource(root, "../secret", identity)).rejects.toThrow();
       await expect(readSafeSource(root, "ancestor/secret", identity)).rejects.toThrow();
@@ -52,7 +63,8 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
       await rename(root, join(base, "original"));
       await mkdir(root);
       await writeFile(join(root, "file"), "replacement");
-      await expect(readSafeSource(root, "file", identity)).rejects.toThrow();
+      expect((await readSafeSource(root, "file", identity))?.data.toString()).toBe("allowed");
+      await expect(verifySafeSourceRoot(root, identity)).rejects.toThrow();
       await identity.close();
       await expect(readSafeSource(root, "file", identity)).rejects.toThrow();
     } finally {
@@ -76,7 +88,7 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
         readSafeDirectoryMode(root, "nested", pinned),
         readSafeSource(root, "missing", pinned),
         readSafeSource(root, "line\nbreak", pinned),
-        readSafeSource(root, "empty", pinned),
+        readSafeSource(root, "empty", pinned, undefined, 0),
         verifySafeSourceRoot(root, pinned),
       ]);
       expect(first?.data.equals(large)).toBe(true);
@@ -84,6 +96,40 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
       expect(missing).toBeNull();
       expect(second?.data).toEqual(Buffer.from([0, 13, 10, 255]));
       expect(zero?.data.length).toBe(0);
+    } finally {
+      await pinned.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an entry error preserves the next queued file reply", async () => {
+    const root = await mkdtemp(join(tmpdir(), "safe-source-entry-"));
+    const pinned = await safeSourceRoot(root);
+    try {
+      await mkdir(join(root, "directory"));
+      await writeFile(join(root, "file"), "next");
+      const unavailable = readSafeSource(root, "directory", pinned);
+      const next = readSafeSource(root, "file", pinned);
+      await expect(unavailable).rejects.toThrow('Secure source entry unavailable: "directory"');
+      expect((await next)?.data.toString()).toBe("next");
+    } finally {
+      await pinned.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.getuid?.() === 0)("an open failure leaves the reader usable", async () => {
+    const root = await mkdtemp(join(tmpdir(), "safe-source-permission-"));
+    const pinned = await safeSourceRoot(root);
+    try {
+      const file = join(root, "file");
+      await writeFile(file, "readable again");
+      await chmod(file, 0);
+      await expect(readSafeSource(root, "file", pinned)).rejects.toThrow(
+        'Secure source entry unavailable: "file"',
+      );
+      await chmod(file, 0o600);
+      expect((await readSafeSource(root, "file", pinned))?.data.toString()).toBe("readable again");
     } finally {
       await pinned.close();
       await rm(root, { recursive: true, force: true });

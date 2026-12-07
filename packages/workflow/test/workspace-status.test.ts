@@ -1,12 +1,14 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as source from "../src/safe-source.js";
 import {
   closeWorkspaceReview,
   createWorkspaceSnapshot,
   discoverWorkspace,
+  transferWorkspaceReview,
   type WorkspaceSnapshot,
 } from "../src/workspace.js";
 
@@ -85,6 +87,44 @@ linux("workspace Git index flags", () => {
     }
   });
 
+  test.each([false, true])("checks the final untracked inventory (added: %s)", async (added) => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-inventory-"));
+    let snapshot: WorkspaceSnapshot | undefined;
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+      git("init");
+      git("config", "user.email", "test@example.invalid");
+      git("config", "user.name", "Test");
+      await writeFile(join(root, "tracked"), "initial");
+      git("add", "tracked");
+      git("commit", "-m", "initial");
+      await writeFile(join(root, "tracked"), "reviewed");
+      const review = await discoverWorkspace(root, []);
+      const read = source.readSafeSource;
+      const reads = spyOn(source, "readSafeSource").mockImplementation(async (...args) => {
+        const verified = await read(...args);
+        await writeFile(join(root, "tracked"), "after copy");
+        if (added) await writeFile(join(root, "untracked"), "unreviewed");
+        return verified;
+      });
+      try {
+        const copying = createWorkspaceSnapshot(review, () => {});
+        if (added) await expect(copying).rejects.toThrow("Workspace changed during inventory");
+        else {
+          snapshot = await copying;
+          expect(await readFile(join(snapshot.root, "tracked"), "utf8")).toBe("reviewed");
+        }
+        expect(reads).toHaveBeenCalledTimes(1);
+      } finally {
+        reads.mockRestore();
+        await closeWorkspaceReview(review);
+      }
+    } finally {
+      await snapshot?.remove();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("copies only reviewed Git parent directories, preserving their modes and empty parents", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-directories-"));
     let snapshot: WorkspaceSnapshot | undefined;
@@ -158,7 +198,7 @@ linux("workspace Git index flags", () => {
 });
 
 linux("workspace review lifetime", () => {
-  test("snapshots reviewed bytes after the discovery signal is aborted", async () => {
+  test("transfers the live reader to one owner independently of discovery cancellation", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-lifetime-"));
     try {
       const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
@@ -170,16 +210,19 @@ linux("workspace review lifetime", () => {
       git("commit", "-m", "initial");
       const discovery = new AbortController();
       const review = await discoverWorkspace(root, [], discovery.signal);
+      const owned = transferWorkspaceReview(review);
       try {
         discovery.abort();
-        const snapshot = await createWorkspaceSnapshot(review, () => {});
+        expect(() => transferWorkspaceReview(review)).toThrow("no live source capability");
+        await closeWorkspaceReview(review);
+        const snapshot = await createWorkspaceSnapshot(owned.review, () => {});
         try {
           expect(await readFile(join(snapshot.root, "tracked.txt"), "utf8")).toBe("reviewed\n");
         } finally {
           await snapshot.remove();
         }
       } finally {
-        await closeWorkspaceReview(review);
+        await closeWorkspaceReview(owned.review);
       }
     } finally {
       await rm(root, { recursive: true, force: true });

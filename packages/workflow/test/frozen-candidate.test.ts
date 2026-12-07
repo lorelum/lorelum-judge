@@ -28,7 +28,7 @@ linux("candidate diff", () => {
       expect(await collectFailureDiff(root, baseline)).toBe(frozenDiff);
       // A single path consumes one entry and each side's bytes exactly once.
       const byteLimit =
-        "script.sh".length + 32 + before.data.byteLength * 2 + Buffer.byteLength(frozenDiff) + 1;
+        "script.sh".length + before.data.byteLength * 2 + Buffer.byteLength(frozenDiff) + 1;
       expect(await collectFailureDiff(root, baseline, { entries: 1, bytes: byteLimit })).toBe(
         frozenDiff,
       );
@@ -42,6 +42,43 @@ linux("candidate diff", () => {
       await expect(collectFailureDiff(root, baseline, { timeMs: 0 })).rejects.toThrow("time limit");
     } finally {
       await runner?.remove();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("retains only selected evidence bytes and still detects changes to the runner", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workflow-disclosure-"));
+    let frozen: IndependentCandidate | undefined;
+    try {
+      await writeFile(join(root, "included"), "approved");
+      await writeFile(join(root, "local-only"), "private");
+      frozen = await freezeCandidate(root, () => {}, new Set(["included", "missing"]));
+      expect(frozen.files.map(({ path }) => path)).toEqual(["included", "local-only"]);
+      expect(frozen.disclosureFiles.map(({ path }) => path)).toEqual(["included"]);
+      await writeFile(join(frozen.root, "included"), "later edit");
+      expect(Buffer.from(frozen.disclosureFiles[0]!.data).toString("utf8")).toBe("approved");
+      await expect(compareCandidate(new Map(), frozen)).rejects.toThrow("Frozen candidate changed");
+    } finally {
+      await frozen?.remove();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("repeated bound cleanup leaves a later workspace at the same name alone", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workflow-cleanup-"));
+    let replacement: string | undefined;
+    let frozen: IndependentCandidate | undefined;
+    try {
+      await mkdir(join(root, "read-only"), { mode: 0o500 });
+      frozen = await freezeCandidate(root, () => {});
+      await Promise.all([frozen.remove(), frozen.remove()]);
+      replacement = frozen.root;
+      await mkdir(replacement, { mode: 0o700 });
+      await frozen.remove();
+      expect((await lstat(replacement)).isDirectory()).toBe(true);
+    } finally {
+      await frozen?.remove();
+      if (replacement) await rm(replacement, { recursive: true, force: true });
       await rm(root, { recursive: true, force: true });
     }
   });

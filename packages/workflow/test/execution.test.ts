@@ -15,13 +15,14 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { validateWorkflowRecordChain } from "@lorelum/judge-protocol";
 import type { ModelPort, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
+import { runEvidenceReview } from "../src/evidence-review.js";
 import { finalizeExecution } from "../src/execution-finalizer.js";
 import { capturePermissionRecord, captureWorkspaceRecord } from "../src/execution-records.js";
 import * as candidate from "../src/frozen-candidate.js";
 import {
   ControlledExecutionSession,
-  closeWorkspaceReview,
   discoverWorkspace,
   type ExecutionPermission,
   type VerificationConfiguration,
@@ -29,6 +30,7 @@ import {
   workflowCheckEvidenceId,
 } from "../src/index.js";
 import * as workspace from "../src/workspace.js";
+import { enforcedGate } from "./calibration-fixture.js";
 import {
   actionModel,
   confirmedPlan,
@@ -70,7 +72,7 @@ linux("controlled execution", () => {
     fixture = await executionFixture(root);
   });
   afterEach(async () => {
-    await closeWorkspaceReview(fixture.workspace);
+    await fixture.session.close();
     if (copy) await rm(copy, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   });
@@ -323,6 +325,7 @@ linux("controlled execution", () => {
       authorization: { ...approved, decision: "approved", decisionRef: "test:approve" },
       workspaceRecord: { ...captured, identity: proposal.identity },
       workspaceRoot: null,
+      removeWorkspace: null,
       usage: {
         totalTimeMs: 0,
         commandTimeMs: 0,
@@ -381,6 +384,7 @@ linux("execution deadlines", () => {
     root = await mkdtemp(join(tmpdir(), "workflow-deadlines-"));
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
     git("init");
+    await writeFile(join(root, "reviewed.txt"), "checked\n");
     git(
       "-c",
       "user.name=Test",
@@ -491,8 +495,12 @@ linux("execution deadlines", () => {
         },
       ],
     });
-    const configuration: VerificationConfiguration = {
-      checks,
+    const verification: VerificationConfiguration = {
+      checks: checks.map((check) => ({
+        ...check,
+        version: "1",
+        environmentIdentity: `sha256:${"b".repeat(64)}`,
+      })),
       review: {
         input: {
           definition: llmReview(model).review.input.definition,
@@ -501,8 +509,27 @@ linux("execution deadlines", () => {
         ports: { checker },
       },
     };
+    const measured = await runEvidenceReview({
+      ...verification,
+      root,
+      candidateIdentity: `sha256:${"a".repeat(64)}`,
+      signal: new AbortController().signal,
+      authorize() {},
+      sandbox: {
+        async run() {
+          return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+        },
+      },
+    });
+    const { gate } = enforcedGate(measured, "c", workflowCheckEvidenceId("check"));
+    const configuration = { ...verification, review: { ...verification.review, gate } };
     const proposal = session.propose(
-      { ...permission, verificationIdentity: verificationIdentity(configuration) },
+      {
+        ...permission,
+        readPaths: ["reviewed.txt"],
+        disclosures: [...permission.disclosures, "file-content"],
+        verificationIdentity: verificationIdentity(configuration),
+      },
       configuration,
     );
     session.authorize(proposal.identity, model, "decision:cleanup", checker);
@@ -534,11 +561,16 @@ linux("execution deadlines", () => {
       expect(result.evidence?.stopReason).toBeNull();
       expect(result.usage.totalTimeMs).toBe(7);
       expect(result.detailReport?.totalUsage).toEqual(result.usage);
-      expect(result.records?.execution).toMatchObject({ status: "completed", usage: result.usage });
+      const records = result.records;
+      if (!records) throw new Error(result.reason);
+      expect(records.execution).toMatchObject({ status: "completed", usage: result.usage });
+      expect(records.report.enforcement).toBe("eligible");
+      expect(records.report.unknowns).toEqual([]);
+      expect(validateWorkflowRecordChain(records).ok).toBe(true);
       if (rejectCleanup) {
         const diagnostic = "Workspace cleanup failed: close rejected";
         expect(result.reason).toContain(diagnostic);
-        expect(result.records?.report.unknowns).toContain(diagnostic);
+        expect(records.execution.stopReason).toContain(diagnostic);
       }
     } finally {
       cleanup.mockRestore();

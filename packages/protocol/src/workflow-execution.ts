@@ -193,17 +193,51 @@ export function workflowReportIdentity(input: unknown): IdentityOutcome {
   return identifyValidated(validateWorkflowReport(input));
 }
 
+type ChainInput = Record<keyof WorkflowRecordChain, unknown>;
+type ChainDraft = Pick<WorkflowRecordChain, "plan" | "workspace" | "authorization"> & {
+  readonly execution: Omit<WorkflowExecution, "authorizationIdentity">;
+  readonly evidence: Omit<WorkflowEvidence, "executionIdentity">;
+  readonly report: Omit<WorkflowReport, "executionIdentity" | "evidenceIdentity">;
+};
+
+/** Supply derived links on a detached draft. An explicit link remains a claim to verify. */
+function supplyLink(record: unknown, key: string, source: IdentityOutcome): void {
+  if (source.ok && record !== null && typeof record === "object" && !Object.hasOwn(record, key))
+    (record as Record<string, unknown>)[key] = source.identity;
+}
+
+/** Bind generated records to their checked predecessors and validate the complete chain. */
+export function buildWorkflowRecordChain(draft: ChainDraft): ValidationResult<WorkflowRecordChain> {
+  return checkRecordChain(draft, "build");
+}
+
 /** Validate linked records together. This verifies consistency, not current authorization. */
 export function validateWorkflowRecordChain(
-  input: Record<keyof WorkflowRecordChain, unknown>,
+  input: ChainInput,
+): ValidationResult<WorkflowRecordChain> {
+  return checkRecordChain(input, "read");
+}
+
+function checkRecordChain(
+  input: ChainInput,
+  mode: "build" | "read",
 ): ValidationResult<WorkflowRecordChain> {
   return guarded<ValidationResult<WorkflowRecordChain>>(() => {
     const copy = snapshot(input) as typeof input;
     const plan = validateWorkflowPlan(copy.plan);
     const workspace = workspaceRecord.validateCopy(copy.workspace);
     const authorization = authorizationRecord.validateCopy(copy.authorization);
+    const authorizationId = identifyValidated(authorization);
+    if (mode === "build") supplyLink(copy.execution, "authorizationIdentity", authorizationId);
     const execution = executionRecord.validateCopy(copy.execution);
+    const executionId = identifyValidated(execution);
+    if (mode === "build") supplyLink(copy.evidence, "executionIdentity", executionId);
     const evidence = evidenceRecord.validateCopy(copy.evidence);
+    const evidenceId = identifyValidated(evidence);
+    if (mode === "build") {
+      supplyLink(copy.report, "executionIdentity", executionId);
+      supplyLink(copy.report, "evidenceIdentity", evidenceId);
+    }
     const report = reportRecord.validateCopy(copy.report);
     const issues: ValidationIssue[] = [];
     for (const [name, validation] of Object.entries({
@@ -229,9 +263,6 @@ export function validateWorkflowRecordChain(
       return { ok: false, issues };
     const planId = identifyValidated(plan);
     const workspaceId = identifyValidated(workspace);
-    const authorizationId = identifyValidated(authorization);
-    const executionId = identifyValidated(execution);
-    const evidenceId = identifyValidated(evidence);
     if (!planId.ok || !workspaceId.ok || !authorizationId.ok || !executionId.ok || !evidenceId.ok)
       return failed({
         path: "$",

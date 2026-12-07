@@ -63,7 +63,7 @@ try {
       join(repositoryRoot, "tests/workflow-execution-consumer.integration.js"),
       testPath,
     );
-    execFileSync(process.execPath, ["test", testPath], { cwd: temporaryRoot, stdio: "inherit" });
+    execFileSync("node", ["--test", testPath], { cwd: temporaryRoot, stdio: "inherit" });
   }
 } finally {
   rmSync(temporaryRoot, { recursive: true, force: true });

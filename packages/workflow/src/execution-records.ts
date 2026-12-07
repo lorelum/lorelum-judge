@@ -1,21 +1,15 @@
 import type {
   Identity,
   WorkflowAuthorization,
-  WorkflowEvidence,
-  WorkflowExecution,
   WorkflowPermission,
   WorkflowPlan,
   WorkflowRecordChain,
-  WorkflowReport,
   WorkflowWorkspace,
 } from "@lorelum/judge-protocol";
 import {
+  buildWorkflowRecordChain,
   identityOf,
   validateWorkflowPermission,
-  validateWorkflowRecordChain,
-  workflowAuthorizationIdentity,
-  workflowEvidenceIdentity,
-  workflowExecutionIdentity,
   workflowWorkspaceIdentity,
 } from "@lorelum/judge-protocol";
 import type { EvidenceReviewResult } from "./evidence-review.js";
@@ -109,60 +103,44 @@ export function createExecutionRecords(input: {
 }): WorkflowRecordChain {
   const { workspace, identity: workspaceIdentity } = input.workspaceRecord;
   const { authorization } = input;
-  const authorizationId = workflowAuthorizationIdentity(authorization);
-  if (!authorizationId.ok)
-    throw new Error(`Invalid authorization record: ${JSON.stringify(authorizationId.issues)}`);
-  const execution: WorkflowExecution = {
-    schema: "workflow-execution/v1",
-    planIdentity: authorization.planIdentity,
-    planRevision: authorization.planRevision,
-    workspaceIdentity,
-    authorizationIdentity: authorizationId.identity,
-    status: input.status,
-    stopReason: input.stopReason,
-    usage: input.usage,
-  };
-  const executionId = workflowExecutionIdentity(execution);
-  if (!executionId.ok)
-    throw new Error(`Invalid execution record: ${JSON.stringify(executionId.issues)}`);
   const candidateIdentity = input.evidence?.candidateIdentity ?? input.candidateIdentity ?? null;
-  const evidence: WorkflowEvidence = {
-    schema: "workflow-evidence/v1",
-    executionIdentity: executionId.identity,
-    candidateIdentity,
-    checks: input.evidence
-      ? input.evidence.checks.map(({ spec, result }) => ({ spec, result }))
-      : (authorization.verification?.checks ?? []).map((spec) => ({
-          spec,
-          result: { status: "not_started", exitCode: null, stdout: "", stderr: "" },
-        })),
-  };
-  const evidenceId = workflowEvidenceIdentity(evidence);
-  if (!evidenceId.ok)
-    throw new Error(`Invalid evidence record: ${JSON.stringify(evidenceId.issues)}`);
-  const report: WorkflowReport = {
-    schema: "workflow-report/v1",
-    executionIdentity: executionId.identity,
-    evidenceIdentity: evidenceId.identity,
-    planIdentity: authorization.planIdentity,
-    candidateIdentity,
-    reviewIdentity: input.reviewIdentity,
-    gateIdentity: input.gateIdentity,
-    diff: input.diff,
-    quality: input.quality === "pass" ? "passed" : input.quality === "fail" ? "failed" : "unknown",
-    checks: input.evidence?.completeness ?? "incomplete",
-    enforcement: input.evidence?.enforcement ?? "ineligible",
-    unknowns: [...input.unknowns],
-  };
-  const chain: WorkflowRecordChain = {
+  const checked = buildWorkflowRecordChain({
     plan: input.plan,
     workspace,
     authorization,
-    execution,
-    evidence,
-    report,
-  };
-  const checked = validateWorkflowRecordChain(chain);
+    execution: {
+      schema: "workflow-execution/v1",
+      planIdentity: authorization.planIdentity,
+      planRevision: authorization.planRevision,
+      workspaceIdentity,
+      status: input.status,
+      stopReason: input.stopReason,
+      usage: input.usage,
+    },
+    evidence: {
+      schema: "workflow-evidence/v1",
+      candidateIdentity,
+      checks: input.evidence
+        ? input.evidence.checks.map(({ spec, result }) => ({ spec, result }))
+        : (authorization.verification?.checks ?? []).map((spec) => ({
+            spec,
+            result: { status: "not_started", exitCode: null, stdout: "", stderr: "" },
+          })),
+    },
+    report: {
+      schema: "workflow-report/v1",
+      planIdentity: authorization.planIdentity,
+      candidateIdentity,
+      reviewIdentity: input.reviewIdentity,
+      gateIdentity: input.gateIdentity,
+      diff: input.diff,
+      quality:
+        input.quality === "pass" ? "passed" : input.quality === "fail" ? "failed" : "unknown",
+      checks: input.evidence?.completeness ?? "incomplete",
+      enforcement: input.evidence?.enforcement ?? "ineligible",
+      unknowns: [...input.unknowns],
+    },
+  });
   if (!checked.ok)
     throw new Error(`Invalid workflow record chain: ${JSON.stringify(checked.issues)}`);
   return checked.value;

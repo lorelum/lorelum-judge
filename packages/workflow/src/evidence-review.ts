@@ -152,7 +152,6 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
     try {
       const outcome = await input.sandbox.run({
         root,
-        readPaths: ["."],
         writablePaths: [],
         executable: check.executable,
         args: check.args,

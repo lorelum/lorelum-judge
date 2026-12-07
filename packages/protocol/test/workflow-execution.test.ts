@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildWorkflowRecordChain,
   identityOf,
   validateWorkflowAuthorization,
   validateWorkflowCheckResult,
@@ -10,6 +11,7 @@ import {
   validateWorkflowReport,
   validateWorkflowWorkspace,
   type WorkflowCheckResult,
+  type WorkflowRecordChain,
   workflowAuthorizationIdentity,
   workflowEvidenceIdentity,
   workflowExecutionIdentity,
@@ -510,6 +512,53 @@ describe("workflow execution records", () => {
       expect(validateWorkflowCheckResult({ ...result, status, exitCode: null }).ok).toBe(true);
       expect(validateWorkflowCheckResult({ ...result, status }).ok).toBe(false);
     }
+  });
+
+  function draftFrom(chain: WorkflowRecordChain) {
+    const { authorizationIdentity: _auth, ...execution } = chain.execution;
+    const { executionIdentity: _exec, ...evidence } = chain.evidence;
+    const { executionIdentity: _reportExec, evidenceIdentity: _evidence, ...report } = chain.report;
+    return { ...chain, execution, evidence, report };
+  }
+
+  test("builds detached records with the same links as the individual identity functions", () => {
+    const original = validateWorkflowRecordChain(records());
+    if (!original.ok) throw new Error(JSON.stringify(original.issues));
+    const draft = draftFrom(original.value);
+    expect(validateWorkflowRecordChain(draft).ok).toBe(false);
+    const built = buildWorkflowRecordChain(draft);
+    expect(built).toEqual(original);
+    if (!built.ok) throw new Error(JSON.stringify(built.issues));
+    draft.execution.usage.commands++;
+    draft.report.unknowns.push("later mutation");
+    expect(built.value.execution.usage.commands).toBe(limits.commands);
+    expect(built.value.report.unknowns).toEqual([]);
+    expect(validateWorkflowRecordChain(built.value)).toEqual(built);
+  });
+
+  test("the builder checks source data, explicit bindings and denied decisions", () => {
+    const original = validateWorkflowRecordChain(records());
+    if (!original.ok) throw new Error(JSON.stringify(original.issues));
+    const chain = original.value;
+    const check = chain.evidence.checks[0];
+    if (!check) throw new Error("missing test evidence");
+    const badResult = { ...check, result: { ...check.result, exitCode: 1 } };
+    expect(
+      buildWorkflowRecordChain({ ...chain, evidence: { ...chain.evidence, checks: [badResult] } })
+        .ok,
+    ).toBe(false);
+    const wrongLink = { ...chain.execution, authorizationIdentity: hash };
+    expect(buildWorkflowRecordChain({ ...chain, execution: wrongLink }).ok).toBe(false);
+    const denied = records("denied");
+    const deniedRead = validateWorkflowRecordChain(denied);
+    expect(deniedRead.ok).toBe(false);
+    const draft = draftFrom(chain);
+    expect(
+      buildWorkflowRecordChain({
+        ...draft,
+        authorization: { ...draft.authorization, decision: "denied" },
+      }),
+    ).toEqual(deniedRead);
   });
 
   test("reads source records once and returns the detached, validated chain", () => {

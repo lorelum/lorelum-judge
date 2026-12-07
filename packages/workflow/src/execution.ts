@@ -21,11 +21,14 @@ import {
   type CapturedWorkspace,
   capturePermissionRecord,
   captureVerificationRecord,
-  captureWorkspaceRecord,
 } from "./execution-records.js";
 import { type ApprovedReview, runImplementation } from "./execution-runner.js";
 import type { PlanningSession } from "./session.js";
-import { cloneWorkspaceReview, type WorkspaceCandidateReview } from "./workspace.js";
+import {
+  closeWorkspaceReview,
+  transferWorkspaceReview,
+  type WorkspaceCandidateReview,
+} from "./workspace.js";
 
 export interface ExecutionCommand {
   readonly executable: string;
@@ -90,6 +93,8 @@ export interface ImplementationResult {
   readonly status: "completed" | "failed" | "cancelled" | "timed_out";
   readonly reason: string;
   readonly workspaceRoot: string | null;
+  /** Bound cleanup for the stopped private workspace, when one was created. */
+  readonly removeWorkspace: (() => Promise<void>) | null;
   readonly usage: ExecutionUsage;
   readonly observations: readonly ExecutionObservation[];
   readonly diff: ExecutionDiff;
@@ -263,6 +268,7 @@ interface Proposal extends ExecutionProposal {
 
 type SessionState =
   | { readonly phase: "empty" }
+  | { readonly phase: "closed" }
   | { readonly phase: "proposed"; readonly proposal: Proposal }
   | {
       readonly phase: "approved";
@@ -308,15 +314,17 @@ export class ControlledExecutionSession {
   #state: SessionState = { phase: "empty" };
   constructor(plan: PlanningSession, workspace: WorkspaceCandidateReview) {
     this.#plan = plan;
-    this.#review = cloneWorkspaceReview(workspace);
-    this.#workspaceRecord = captureWorkspaceRecord(this.#review);
+    const owned = transferWorkspaceReview(workspace);
+    this.#review = owned.review;
+    this.#workspaceRecord = owned.record;
   }
   propose(
     permission: ExecutionPermission,
     verification?: VerificationConfiguration,
   ): ExecutionProposal {
     this.revoke();
-    if (this.#state.phase === "used") throw new Error("Execution session is single-use");
+    if (this.#state.phase === "used" || this.#state.phase === "closed")
+      throw new Error("Execution session is single-use");
     validateCommandShape(permission);
     const copy = immutableCopy(permission);
     if (Object.hasOwn(copy, "schema") || Object.hasOwn(copy, "verification"))
@@ -385,7 +393,16 @@ export class ControlledExecutionSession {
   }
   revoke(): void {
     if (this.#state.phase === "used") this.#state.controller.abort();
-    else this.#state = { phase: "empty" };
+    else if (this.#state.phase !== "closed") this.#state = { phase: "empty" };
+  }
+  /** Dispose of an abandoned session. A running implementation owns its reader until it stops. */
+  async close(): Promise<void> {
+    if (this.#state.phase === "used") {
+      this.#state.controller.abort();
+      return;
+    }
+    this.#state = { phase: "closed" };
+    await closeWorkspaceReview(this.#review);
   }
   async implement(options: ImplementationOptions): Promise<ImplementationResult> {
     const { model, sandbox, runId, signal } = options;

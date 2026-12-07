@@ -18,8 +18,9 @@ than pass the original project. Writable paths must be existing, non-overlapping
 directories strictly beneath the copy; the working directory must also exist.
 Set `TMPDIR` to an owned directory on the root filesystem when the default
 temporary directory is a separate mount. The same ancestor mount checks apply.
-Commands must be separately authorized to read the entire copy with `readPaths:
-["."]`; narrower command read scopes are rejected rather than widened.
+Every command can read the entire copy. The caller must obtain explicit
+authorization for that scope before invoking the adapter. Workflow proposals
+record it as `commandReadPaths: ["."]` and reject narrower command scopes.
 This adapter does not authorize commands or prepare the copy. Do not put secrets
 in the copy or in the read-only toolchain.
 
