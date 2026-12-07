@@ -33,10 +33,17 @@ state/response explanation. Invalid constructor input throws.
 The host presents that review to the user. Only an explicit host call to
 `confirm(identity, revision, hostDecisionRef)` can confirm the exact displayed draft. Unresolved
 conflicts prevent confirmation.
-Only the host can allow a revision to remove known conflicts. After the user
-resolves all conflicts in the displayed plan, pass its identity as
-`resolvedConflictsOf` and the user's resolution in `instructions` to `generate`.
-The returned draft requires its own confirmation.
+On revision, the model must copy each known conflict's description and ordered
+`sourceIds` exactly while all cited IDs still exist in the host manifest. If the
+host removes a cited ID via `updateInputs`, the next draft can omit that conflict.
+Changing content, version or availability under an existing ID keeps the rule in force.
+
+After the user resolves all conflicts in the displayed plan, pass its identity
+as `resolvedConflictsOf` and their resolution in `instructions` to `generate`.
+If generation fails, the host can retry against the same displayed identity.
+This input guides drafting. Hosts that need an audit trail for the resolution
+record it alongside the instructions. Confirming the resulting draft is a
+separate decision and requires a `hostDecisionRef`.
 
 `isEligible(identity, revision)` checks that exact confirmation. Eligibility means only that the plan is confirmed, **not** that
 network access, installation, credentials, file changes, command execution, review,

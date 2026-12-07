@@ -215,6 +215,36 @@ describe("planning session", () => {
     ).toBe(true);
   });
 
+  test("revisions retain the exact conflict while its cited sources remain in the manifest", async () => {
+    const extra: WorkflowSource = { ...required(sources[0]), id: "s2", kind: "reference" };
+    const session = new PlanningSession("plan1", { task, sources: [...sources, extra] });
+    const retained = { description: "Which JSON shape?", sourceIds: ["s1"] };
+    const removed = { description: "The guide specifies CSV", sourceIds: ["s1", "s2"] };
+    const withConflicts = (conflicts: WorkflowPlan["conflicts"]) =>
+      modelFor((plan) => ({ ...plan, conflicts }));
+    const original = await generate(session, withConflicts([retained, removed]));
+    if (!original.ok) throw new Error("expected a conflicting draft");
+    expect(
+      await generate(
+        session,
+        withConflicts([{ ...retained, description: "Which JSON format?" }, removed]),
+      ),
+    ).toMatchObject({ ok: false, error: { kind: "state" } });
+    expect(session.review()?.identity).toBe(original.value.identity);
+    expect(session.updateInputs(inputs).ok).toBe(true);
+    expect(await generate(session, withConflicts([]))).toMatchObject({
+      ok: false,
+      error: { kind: "state" },
+    });
+    const next = await generate(session, withConflicts([retained]));
+    if (!next.ok) throw new Error("expected a draft based on the remaining source");
+    expect(next.value.plan.conflicts).toEqual([retained]);
+    expect(next.value.decision).toBeNull();
+    expect(session.confirm(next.value.identity, next.value.revision, "event:confirm").ok).toBe(
+      false,
+    );
+  });
+
   test("revocation and premise invalidation block eligibility", async () => {
     const session = new PlanningSession("plan1", inputs);
     const first = await generate(session);
