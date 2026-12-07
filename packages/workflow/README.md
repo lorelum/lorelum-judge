@@ -33,19 +33,21 @@ state/response explanation. Invalid constructor input throws.
 The host presents that review to the user. Only an explicit host call to
 `confirm(identity, revision, hostDecisionRef)` can confirm the exact displayed draft. Unresolved
 conflicts prevent confirmation.
-On revision, the model must copy each known conflict's description and ordered
-`sourceIds` exactly while all cited IDs still exist in the host manifest. If the
-host removes a cited ID via `updateInputs`, the next draft can omit that conflict.
-Changing content, version or availability under an existing ID keeps the rule in force.
+Each conflict has a stable `id`, a description and at least one source ID.
+On revision the session carries forward each open conflict whose cited IDs
+remain in the manifest, then appends new conflicts from the model. Reusing
+an ID from the previous plan rejects the proposal, including on a resolution.
+Removing a cited source via `updateInputs` drops the affected conflict from
+the next draft. Changing a source under the same ID carries the conflict forward.
 
-After the user resolves all conflicts in the displayed plan, pass its identity
-as `resolvedConflictsOf` and their resolution in `instructions` to `generate`.
-If the host task or a cited source has changed since that review, generate a revised draft and
-request a resolution for the new identity. If the model repeats a resolved
-conflict exactly, generation fails and preserves the reviewed identity for retry.
-This input guides drafting. Hosts that need an audit trail for the resolution
-record it alongside the instructions. Confirming the resulting draft is a
-separate decision and requires a `hostDecisionRef`.
+To resolve specific conflicts, pass `resolution: { planIdentity, conflictIds,
+hostDecisionRef }` and the user's `instructions` to `generate`. Use the
+displayed identity, distinct open conflict IDs and the host audit event for
+that decision. A change to the host task or a source cited by a selected
+conflict requires a new review before resolving it. Other open conflicts
+carry forward and block confirmation. `PlanReview.resolution` records the
+resolution applied to that revision. The model receives the selected IDs and
+instructions. The audit reference stays with the host.
 
 `isEligible(identity, revision)` checks that exact confirmation. Eligibility means only that the plan is confirmed, **not** that
 network access, installation, credentials, file changes, command execution, review,

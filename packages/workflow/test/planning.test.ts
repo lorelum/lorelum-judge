@@ -76,6 +76,36 @@ function generate(session: PlanningSession, model = modelFor(), instructions?: s
   });
 }
 
+type Conflict = WorkflowPlan["conflicts"][number];
+const shape: Conflict = { id: "shape", description: "Which JSON shape?", sourceIds: ["s1"] };
+const format: Conflict = {
+  id: "format",
+  description: "The guide specifies CSV",
+  sourceIds: ["s1", "s2"],
+};
+const guide: WorkflowSource = { ...required(sources[0]), id: "s2", kind: "reference" };
+const withGuide = { task, sources: [...sources, guide] };
+const withConflicts = (...conflicts: WorkflowPlan["conflicts"]) =>
+  modelFor((plan) => ({ ...plan, conflicts }));
+
+async function conflictingDraft() {
+  const session = new PlanningSession("plan1", withGuide);
+  const first = await generate(session, withConflicts(shape, format));
+  if (!first.ok) throw new Error("expected conflicting draft");
+  const options = {
+    model: modelFor(),
+    runId: "resolution",
+    signal,
+    instructions: "Use a JSON array",
+    resolution: {
+      planIdentity: first.value.identity,
+      conflictIds: [shape.id],
+      hostDecisionRef: "private:choose-array",
+    },
+  };
+  return { session, first: first.value, options };
+}
+
 describe("planning session", () => {
   test("generates a reviewable proposal without tools or implicit approval", async () => {
     const session = new PlanningSession("plan1", inputs);
@@ -173,107 +203,134 @@ describe("planning session", () => {
     expect(session.confirm(first.value.identity, first.value.revision, "event:confirm").ok).toBe(
       false,
     );
-    const revised = await generate(
-      session,
-      modelFor((plan) => ({
-        ...plan,
-        conflicts: [{ description: "Different requirements", sourceIds: ["s1", "s2"] }],
-      })),
-    );
+    const revised = await generate(session, withConflicts(format));
     if (!revised.ok) throw new Error("expected conflicting proposal");
     expect(revised.value.plan.conflicts).toHaveLength(1);
     expect(
       session.confirm(revised.value.identity, revised.value.revision, "event:confirm").ok,
     ).toBe(false);
-    expect((await generate(session, modelFor(), "Shorten the steps")).ok).toBe(false);
-    expect(session.review()?.plan.conflicts).toEqual(revised.value.plan.conflicts);
-    const options = {
-      model: modelFor(),
-      runId: "resolution",
-      signal,
-      instructions: "Use the JSON requirement from s1",
-    };
-    expect(
-      (await session.generate({ ...options, resolvedConflictsOf: first.value.identity })).ok,
-    ).toBe(false);
-    const unapplied = await session.generate({
-      ...options,
-      resolvedConflictsOf: revised.value.identity,
-      model: modelFor((plan) => ({ ...plan, conflicts: revised.value.plan.conflicts })),
-    });
-    expect(unapplied).toMatchObject({ ok: false, error: { kind: "state" } });
+  });
+
+  test("session carries omitted conflicts and appends only newly proposed conflicts", async () => {
+    const { session } = await conflictingDraft();
+    const ordering: Conflict = { id: "order", description: "Which sort order?", sourceIds: ["s1"] };
+    const next = await generate(
+      session,
+      modelFor((plan, request) => {
+        expect(JSON.parse(required(request.messages[1]).content).knownConflicts).toEqual([
+          shape,
+          format,
+        ]);
+        return { ...plan, conflicts: [ordering] };
+      }),
+    );
+    if (!next.ok) throw new Error("expected revised draft");
+    expect(next.value.plan.conflicts).toEqual([shape, format, ordering]);
+  });
+
+  test("model cannot restate or rewrite a previous ID, even one selected for resolution", async () => {
+    const { session, first, options } = await conflictingDraft();
+    const rewritten = { ...shape, description: "Changed" };
+    for (const model of [withConflicts(shape), withConflicts(rewritten)]) {
+      expect(await generate(session, model)).toMatchObject({ ok: false, error: { kind: "state" } });
+      expect(await session.generate({ ...options, model })).toMatchObject({
+        ok: false,
+        error: { kind: "state" },
+      });
+      expect(session.review()?.identity).toBe(first.identity);
+    }
+  });
+
+  test("partial resolution records the host decision but keeps other conflicts blocking confirmation", async () => {
+    const { session, options } = await conflictingDraft();
     let reads = 0;
-    const resolved = await session.generate({
+    const next = await session.generate({
       ...options,
       model: modelFor((plan, request) => {
         const prompt = JSON.parse(required(request.messages[1]).content);
-        if (prompt.resolvedConflictsOf !== revised.value.identity)
-          throw new Error("Missing displayed plan identity");
+        expect(prompt.knownConflicts).toEqual([format]);
+        expect(prompt.resolution).toEqual({
+          planIdentity: options.resolution.planIdentity,
+          conflictIds: [shape.id],
+        });
+        expect(JSON.stringify(request)).not.toContain(options.resolution.hostDecisionRef);
         return plan;
       }),
-      resolvedConflictsOf: revised.value.identity,
       get instructions() {
         return ++reads === 1 ? options.instructions : "";
       },
     });
-    if (!resolved.ok)
-      throw new Error("expected a revised draft after explicit conflict resolution");
-    expect(resolved.value.plan.steps[0]?.description).toBe(options.instructions);
-    expect(resolved.value.plan.conflicts).toEqual([]);
-    expect(resolved.value.eligible).toBe(false);
-    expect(
-      session.confirm(resolved.value.identity, resolved.value.revision, "event:resolved-confirm")
-        .ok,
-    ).toBe(true);
-  });
-
-  test("revisions retain the exact conflict while its cited sources remain in the manifest", async () => {
-    const extra: WorkflowSource = { ...required(sources[0]), id: "s2", kind: "reference" };
-    const session = new PlanningSession("plan1", { task, sources: [...sources, extra] });
-    const retained = { description: "Which JSON shape?", sourceIds: ["s1"] };
-    const removed = { description: "The guide specifies CSV", sourceIds: ["s1", "s2"] };
-    const withConflicts = (conflicts: WorkflowPlan["conflicts"]) =>
-      modelFor((plan) => ({ ...plan, conflicts }));
-    const original = await generate(session, withConflicts([retained, removed]));
-    if (!original.ok) throw new Error("expected a conflicting draft");
-    expect(
-      await generate(
-        session,
-        withConflicts([{ ...retained, description: "Which JSON format?" }, removed]),
-      ),
-    ).toMatchObject({ ok: false, error: { kind: "state" } });
-    expect(session.review()?.identity).toBe(original.value.identity);
-    const updatedTask = {
-      ...task,
-      acceptance: [{ ...required(task.acceptance[0]), text: "Print a JSON array" }],
-    };
-    for (const changed of [
-      { task, sources: [...sources, { ...extra, version: "2" }] },
-      { task: updatedTask, sources: [...sources, extra] },
-    ]) {
-      expect(session.updateInputs(changed).ok).toBe(true);
-      expect(
-        await session.generate({
-          model: withConflicts([]),
-          runId: "old-resolution",
-          signal,
-          resolvedConflictsOf: original.value.identity,
-          instructions: "Use JSON",
-        }),
-      ).toMatchObject({ ok: false, error: { kind: "state" } });
-    }
-    expect(session.updateInputs(inputs).ok).toBe(true);
-    expect(await generate(session, withConflicts([]))).toMatchObject({
-      ok: false,
-      error: { kind: "state" },
-    });
-    const next = await generate(session, withConflicts([retained]));
-    if (!next.ok) throw new Error("expected a draft based on the remaining source");
-    expect(next.value.plan.conflicts).toEqual([retained]);
-    expect(next.value.decision).toBeNull();
+    if (!next.ok) throw new Error("expected partially resolved draft");
+    expect(next.value.resolution).toEqual(options.resolution);
+    expect(next.value.plan.steps[0]?.description).toBe(options.instructions);
+    expect(next.value.plan.conflicts).toEqual([format]);
     expect(session.confirm(next.value.identity, next.value.revision, "event:confirm").ok).toBe(
       false,
     );
+
+    const last = await session.generate({
+      ...options,
+      instructions: "Follow the user request for JSON",
+      resolution: {
+        planIdentity: next.value.identity,
+        conflictIds: [format.id],
+        hostDecisionRef: "private:choose-json",
+      },
+    });
+    if (!last.ok) throw new Error("expected resolved draft");
+    expect(last.value.status).toBe("draft");
+    expect(last.value.plan.conflicts).toEqual([]);
+    expect(last.value.eligible).toBe(false);
+    expect(session.confirm(last.value.identity, last.value.revision, "event:confirm").ok).toBe(
+      true,
+    );
+  });
+
+  test("removing a source drops only conflicts citing it", async () => {
+    const { session } = await conflictingDraft();
+    expect(session.updateInputs(inputs).ok).toBe(true);
+    const next = await generate(session);
+    if (!next.ok) throw new Error("expected draft with remaining source");
+    expect(next.value.plan.conflicts).toEqual([shape]);
+  });
+
+  test("a changed source stales only resolutions of conflicts citing it", async () => {
+    const { session, options } = await conflictingDraft();
+    const updated = { task, sources: [...sources, { ...guide, version: "2" }] };
+    expect(session.updateInputs(updated).ok).toBe(true);
+    expect(
+      await session.generate({
+        ...options,
+        resolution: { ...options.resolution, conflictIds: [format.id] },
+      }),
+    ).toMatchObject({ ok: false, error: { kind: "state" } });
+    const next = await session.generate(options);
+    if (!next.ok) throw new Error("unrelated source change must not stale the selection");
+    expect(next.value.plan.conflicts).toEqual([format]);
+  });
+
+  test("resolution requires the displayed identity, a valid selection and an explicit host decision", async () => {
+    const { session, first, options } = await conflictingDraft();
+    const revision = await generate(session);
+    if (!revision.ok) throw new Error("expected revised draft");
+    const resolution = { ...options.resolution, planIdentity: revision.value.identity };
+    for (const invalid of [
+      { resolution: { ...resolution, planIdentity: first.identity } },
+      { resolution: { ...resolution, conflictIds: [] } },
+      { resolution: { ...resolution, conflictIds: [shape.id, shape.id] } },
+      { resolution: { ...resolution, conflictIds: [shape.id, "unknown"] } },
+      { resolution: { ...resolution, hostDecisionRef: "  " } },
+      { resolution, instructions: "  " },
+    ]) {
+      expect((await session.generate({ ...options, ...invalid })).ok).toBe(false);
+      expect(session.review()?.identity).toBe(revision.value.identity);
+    }
+    const changed = { ...withGuide, task: { ...task, text: "Updated task" } };
+    expect(session.updateInputs(changed).ok).toBe(true);
+    expect(await session.generate({ ...options, resolution })).toMatchObject({
+      ok: false,
+      error: { kind: "state" },
+    });
   });
 
   test("revocation and premise invalidation block eligibility", async () => {

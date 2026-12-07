@@ -1,7 +1,7 @@
 import { PlanningSession } from "@lorelum/judge-workflow";
 import { assert } from "./shared.js";
 
-/** Offline consumer: propose, request adjustment, then explicitly confirm the revision. */
+/** Offline consumer: revise a draft, resolve a displayed conflict, then confirm. */
 export async function runWorkflowPlanning() {
   const task = {
     schema: "lorelum.judge.task-contract/v1",
@@ -16,6 +16,14 @@ export async function runWorkflowPlanning() {
       locator: "request:1",
       version: "1",
       content: "输出 JSON",
+      status: "available",
+    },
+    {
+      id: "guide",
+      kind: "reference",
+      locator: "docs:cli",
+      version: "1",
+      content: "输出 CSV",
       status: "available",
     },
   ];
@@ -48,7 +56,10 @@ export async function runWorkflowPlanning() {
           checks: [{ id: "verify", description: "解析输出并核对内容", acceptanceIds: ["json"] }],
           nonGoals: ["发布"],
           missing: [],
-          conflicts: [],
+          conflicts:
+            input.revision === 1
+              ? [{ id: "format", description: "JSON 还是 CSV？", sourceIds: ["request", "guide"] }]
+              : [],
         },
       };
     },
@@ -60,28 +71,42 @@ export async function runWorkflowPlanning() {
     model,
     runId: "revision",
     signal,
-    instructions: "使用格式化 JSON",
+    instructions: "补充输出验证步骤",
   });
   assert(revision.ok, "revised plan must be generated");
   assert(
     !session.isEligible(first.value.identity, first.value.revision),
     "old plan must not be eligible",
   );
+  const conflict = revision.value.plan.conflicts[0];
+  assert(conflict?.id === "format", "the session must carry the unresolved format conflict");
+  const resolved = await session.generate({
+    model,
+    runId: "resolve-format",
+    signal,
+    instructions: "采用用户要求的 JSON 格式",
+    resolution: {
+      planIdentity: revision.value.identity,
+      conflictIds: [conflict.id],
+      hostDecisionRef: "example:choose-json",
+    },
+  });
+  assert(resolved.ok && !resolved.value.eligible, "resolution must produce a new draft");
   const confirmed = session.confirm(
-    revision.value.identity,
-    revision.value.revision,
-    "example:confirm-2",
+    resolved.value.identity,
+    resolved.value.revision,
+    "example:confirm-3",
   );
   assert(
-    confirmed.ok && session.isEligible(revision.value.identity, revision.value.revision),
+    confirmed.ok && session.isEligible(resolved.value.identity, resolved.value.revision),
     "revised plan must be explicitly confirmed",
   );
   const handoff = confirmed.value.decision;
   assert(
     handoff?.action === "confirm" &&
-      handoff.planIdentity === revision.value.identity &&
-      handoff.revision === revision.value.revision &&
-      handoff.hostDecisionRef === "example:confirm-2",
+      handoff.planIdentity === resolved.value.identity &&
+      handoff.revision === resolved.value.revision &&
+      handoff.hostDecisionRef === "example:confirm-3",
     "host must receive the decision bound to the displayed revision",
   );
   assert(
@@ -89,8 +114,8 @@ export async function runWorkflowPlanning() {
     "plan confirmation must not authorize operations",
   );
   return {
-    revision: revision.value.revision,
-    acceptanceProposed: revision.value.acceptanceProposed,
+    revision: resolved.value.revision,
+    acceptanceProposed: resolved.value.acceptanceProposed,
     hostDecisionRef: handoff.hostDecisionRef,
     operationAuthorized: false,
   };

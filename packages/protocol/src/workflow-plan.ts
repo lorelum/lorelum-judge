@@ -142,9 +142,11 @@ export function validateWorkflowPlan(input: unknown): ValidationResult<WorkflowP
           issue(`$.task.acceptance[${index}].id`, `acceptance has no ${kind} reference`);
       });
     }
+    const conflictIds = new Set<string>();
     value.conflicts.forEach((conflict, index) => {
-      if (!conflict.sourceIds.length)
-        issue(`$.conflicts[${index}].sourceIds`, "conflict requires a source");
+      if (conflictIds.has(conflict.id))
+        issue(`$.conflicts[${index}].id`, `duplicate conflict id "${conflict.id}"`);
+      conflictIds.add(conflict.id);
       const refs = new Set<string>();
       conflict.sourceIds.forEach((id, refIndex) => {
         const path = `$.conflicts[${index}].sourceIds[${refIndex}]`;

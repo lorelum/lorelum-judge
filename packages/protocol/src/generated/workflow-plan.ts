@@ -16,8 +16,12 @@ checks: WorkItem[]
 nonGoals: Strings
 missing: Strings
 conflicts: {
+id: string
 description: string
-sourceIds: Strings
+/**
+ * @minItems 1
+ */
+sourceIds: [string, ...(string)[]]
 }[]
 }
 export interface TaskContract {

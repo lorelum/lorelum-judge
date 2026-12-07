@@ -64,6 +64,7 @@ describe("workflow plan", () => {
     });
     value.missing.push("doc:1");
     value.conflicts.push({
+      id: "conflict-1",
       description: "Review differing requirements",
       sourceIds: ["user-1", "ref"],
     });
@@ -152,10 +153,37 @@ describe("workflow plan", () => {
       expect(validateWorkflowPlan(missing).ok).toBe(false);
     }
     const conflict = plan();
-    conflict.conflicts.push({ description: "conflict", sourceIds: ["absent"] });
+    conflict.conflicts.push({ id: "conflict-1", description: "conflict", sourceIds: ["absent"] });
     expect(validateWorkflowPlan(conflict).ok).toBe(false);
-    required(conflict.conflicts[0]).sourceIds = [];
-    expect(validateWorkflowPlan(conflict).ok).toBe(false);
+  });
+
+  test("requires conflict ids and nonempty source lists in external input", () => {
+    for (const conflict of [
+      { description: "conflict", sourceIds: ["user-1"] },
+      { id: "", description: "conflict", sourceIds: ["user-1"] },
+      { id: "conflict-1", description: "conflict", sourceIds: [] },
+    ]) {
+      const input: unknown = { ...plan(), conflicts: [conflict] };
+      expect(validateWorkflowPlan(input).ok).toBe(false);
+    }
+  });
+
+  test("rejects repeated conflict ids even when descriptions differ", () => {
+    const value = plan();
+    value.conflicts.push(
+      { id: "conflict-1", description: "First", sourceIds: ["user-1"] },
+      { id: "conflict-1", description: "Second", sourceIds: ["user-1"] },
+    );
+    expect(validateWorkflowPlan(value)).toEqual({
+      ok: false,
+      issues: [
+        {
+          path: "$.conflicts[1].id",
+          code: "schema",
+          message: 'duplicate conflict id "conflict-1"',
+        },
+      ],
+    });
   });
 
   test("enforces schema, source version and content, task validation, and safe revisions", () => {
