@@ -18,4 +18,5 @@ export * from "./measurement-v2-execution.js";
 export * from "./rubric.js";
 export * from "./task-contract.js";
 export type { IssueCode, ValidationIssue, ValidationResult } from "./validation.js";
-export { SHA256_IDENTITY, snapshot } from "./validation.js";
+export { SHA256_IDENTITY, snapshot, snapshotResult } from "./validation.js";
+export * from "./workflow-plan.js";

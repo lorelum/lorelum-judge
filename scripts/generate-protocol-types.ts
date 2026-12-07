@@ -60,7 +60,16 @@ function schemaForReference(
 async function generate(): Promise<ReadonlyMap<string, string>> {
   const outputs = new Map<string, string>();
   const schemas = loadSchemas();
-  const byId = new Map(schemas.map((loaded) => [loaded.id, loaded.schema]));
+  // External $refs to WorkflowSource use its generated module. Its own compilation
+  // still uses the full schema, as do the existing self-contained declarations.
+  const byId = new Map<string, Schema>(
+    schemas.map(({ id, file, title, schema }) => [
+      id,
+      file === "workflow-source.schema.json"
+        ? { tsType: `import("./workflow-source.js").${title}` }
+        : schema,
+    ]),
+  );
 
   for (const { file, title, schema } of schemas) {
     const body = await compile(schema, title, {
