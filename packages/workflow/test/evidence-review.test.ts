@@ -1,6 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setSystemTime, test } from "bun:test";
 import type { ProgramCheckerInput } from "@lorelum/judge";
-import { instrumentIdentityV2, measurementDefinitionIdentityV2 } from "@lorelum/judge-protocol";
 import type { SandboxPort } from "@lorelum/judge-runtime";
 import {
   composeEvidenceReport,
@@ -8,6 +7,14 @@ import {
   type EvidenceReviewInput,
   runEvidenceReview,
 } from "../src/evidence-review.js";
+import {
+  workflowCandidateEvidenceId,
+  workflowCheckEvidenceId,
+  workflowEvidenceView,
+} from "../src/index.js";
+import { enforcedGate, gatePolicy } from "./calibration-fixture.js";
+
+const firstCheckId = workflowCheckEvidenceId("test");
 
 const definition = {
   schema: "lorelum.judge.measurement-definition/v2",
@@ -24,7 +31,7 @@ const definition = {
         { verdict: "met", description: "satisfied" },
         { verdict: "unmet", description: "not satisfied" },
       ],
-      evidence: [{ evidenceId: "check-1", role: "primary" }],
+      evidence: [{ evidenceId: firstCheckId, role: "primary" }],
     },
   ],
   metadata: [{ criterionId: "c1", role: "decisive", covers: [], appliesTo: ["code"] }],
@@ -32,7 +39,7 @@ const definition = {
 const check = {
   id: "test",
   version: "1",
-  environmentIdentity: "env",
+  environmentIdentity: `sha256:${"a".repeat(64)}`,
   executable: "node",
   args: ["test.js"],
   cwd: ".",
@@ -100,15 +107,34 @@ describe("independent evidence review", () => {
       "unknown approved check fields",
     );
   });
+  test("rejects a narrower read scope before requesting authorization", async () => {
+    let calls = 0;
+    const options = input({
+      async run() {
+        calls++;
+        throw new Error("unexpected command");
+      },
+    });
+    await expect(
+      runEvidenceReview({
+        ...options,
+        checks: [{ ...check, readPaths: ["src"] }],
+        authorize() {
+          calls++;
+        },
+      }),
+    ).rejects.toThrow("whole-candidate read access");
+    expect(calls).toBe(0);
+  });
   test("retains the candidate and approved command snapshot across asynchronous authorization", async () => {
-    let material = "";
+    let seen: ProgramCheckerInput["evidence"] = [];
     const mutableCheck = { ...check, args: [...check.args], readPaths: [...check.readPaths] };
     const sandbox: SandboxPort = {
       async run(request) {
         expect(request.root).toBe("/independent");
         expect(request.args).toEqual(["test.js"]);
-        expect(request.readPaths).toEqual(["."]);
-        return { status: "completed", exitCode: 0, stdout: "actual", stderr: "" };
+        expect(request.writablePaths).toEqual([]);
+        return { status: "exited", exitCode: 0, stdout: "actual", stderr: "" };
       },
     };
     const options = input(sandbox);
@@ -127,14 +153,14 @@ describe("independent evidence review", () => {
         ...options.review,
         ports: {
           checker: ({ evidence }: ProgramCheckerInput) => {
-            material = evidence[0]!.text!;
+            seen = evidence;
             return {
               verdicts: [
                 {
                   schema: "lorelum.judge.verdict/v1",
                   criterionId: "c1",
                   verdict: "met",
-                  evidenceIds: ["check-1"],
+                  evidenceIds: [firstCheckId],
                 },
               ],
             };
@@ -143,38 +169,40 @@ describe("independent evidence review", () => {
       },
     };
     const result = await runEvidenceReview(mutable);
-    const recorded = JSON.parse(material);
-    expect(recorded.candidateIdentity).toBe("sha256:candidate");
-    expect(recorded.args).toEqual(["test.js"]);
-    expect(recorded.readPaths).toEqual(["."]);
+    const material = workflowEvidenceView(seen).check("test");
+    expect(material?.candidateIdentity).toBe("sha256:candidate");
+    expect(material?.spec.args).toEqual(["test.js"]);
+    expect(material?.spec.readPaths).toEqual(["."]);
     expect(result.candidateIdentity).toBe("sha256:candidate");
   });
   test("passes actual output and candidate identity to the real judge", async () => {
-    let seen = "";
+    const path = "src/résumé.txt";
+    const content = `${"字".repeat(40_000)}e\u0301\u1100\u1161\r\n`;
+    let seen: ProgramCheckerInput["evidence"] = [];
     const sandbox: SandboxPort = {
       async run(request) {
         expect(request.root).toBe("/independent");
-        expect(request.readPaths).toEqual(["."]);
         expect(request.writablePaths).toEqual([]);
         expect(request.args).toEqual(["test.js"]);
-        return { status: "completed", exitCode: 0, stdout: "actual", stderr: "" };
+        return { status: "exited", exitCode: 0, stdout: "actual", stderr: "" };
       },
     };
     const options = input(sandbox);
     const result = await runEvidenceReview({
       ...options,
+      candidateEvidence: [{ path, identity: "file-digest", content }],
       review: {
         ...options.review,
         ports: {
           checker: ({ evidence }) => {
-            seen = evidence[0]!.text!;
+            seen = evidence;
             return {
               verdicts: [
                 {
                   schema: "lorelum.judge.verdict/v1",
                   criterionId: "c1",
                   verdict: "met",
-                  evidenceIds: ["check-1"],
+                  evidenceIds: [firstCheckId],
                 },
               ],
             };
@@ -182,48 +210,55 @@ describe("independent evidence review", () => {
         },
       },
     });
-    expect(seen).toContain("actual");
-    expect(seen).toContain("sha256:candidate");
+    const envelope = seen.find((item) => item.id === workflowCandidateEvidenceId(path));
+    expect(envelope?.text?.length ?? Infinity).toBeLessThan(200_000);
+    const view = workflowEvidenceView(seen);
+    expect(view.candidate(path)).toEqual({
+      evidenceId: workflowCandidateEvidenceId(path),
+      candidateIdentity: "sha256:candidate",
+      path,
+      identity: "file-digest",
+      content,
+    });
+    expect(view.candidate("missing")).toBeUndefined();
+    expect(view.check("test")?.result.stdout).toBe("actual");
+    expect(view.check("test")?.candidateIdentity).toBe("sha256:candidate");
+    expect(view.check("missing")).toBeUndefined();
     expect(result.review?.ok).toBe(true);
-    expect(result.checks[0]?.status).toBe("passed");
+    expect(result.checks[0]?.result.status).toBe("passed");
     expect(result.usage).toEqual({ commands: 1, outputBytes: 6 });
     expect(result.enforcement).toBe("unknown");
-    expect(composeEvidenceReport({ diff: "actual diff" }, result).quality).toBe("unknown");
+    const report = composeEvidenceReport(
+      {
+        diff: "actual diff",
+        changes: [path],
+        deleted: [],
+        workspaceIdentity: "workspace",
+        planIdentity: "plan",
+        planRevision: 1,
+        totalUsage: {
+          totalTimeMs: 1,
+          commandTimeMs: 1,
+          actions: 0,
+          commands: 1,
+          modelCalls: 0,
+          outputBytes: 6,
+        },
+      },
+      result,
+    );
+    expect(report.quality).toBe("unknown");
   });
   test("uses the real gate and does not invent calibration", async () => {
     const sandbox: SandboxPort = {
       async run() {
-        return { status: "completed", exitCode: 0, stdout: "ok", stderr: "" };
+        return { status: "exited", exitCode: 0, stdout: "ok", stderr: "" };
       },
     };
     const options = input(sandbox);
     const first = await runEvidenceReview(options);
     if (!first.review?.ok) throw new Error("review fixture invalid");
-    const definitionId = measurementDefinitionIdentityV2(first.review.value.definition);
-    const instrumentId = instrumentIdentityV2(first.review.value.instrument);
-    if (!definitionId.ok || !instrumentId.ok) throw new Error("identity fixture invalid");
-    const policy = {
-      schema: "lorelum.judge.gate-policy/v2",
-      id: "policy",
-      definitionIdentity: definitionId.identity,
-      instrumentIdentity: instrumentId.identity,
-      scopes: [{ taskClass: "code", evidenceShape: "code", criterionIds: ["c1"] }],
-      criteria: [
-        {
-          criterionId: "c1",
-          acceptedVerdicts: ["met"],
-          requiredCaseKinds: ["decisive", "equivalent", "anti"],
-        },
-      ],
-      minimumAgreement: 1,
-      minimumGroupsPerCaseKind: 1,
-      confidenceLevel: 0.95,
-      maximumFalseAcceptRate: 0.05,
-      maximumFalseRejectRate: 0.1,
-      maximumAbstentionRate: 0.2,
-      maximumDisagreementRate: 0.2,
-      onUncalibrated: "diagnostic",
-    };
+    const policy = gatePolicy(first.review.value);
     const result = await runEvidenceReview({
       ...options,
       review: {
@@ -233,7 +268,6 @@ describe("independent evidence review", () => {
           taskClass: "code",
           evidenceShape: "code",
           policy,
-          now: "2026-10-18T00:00:00.000Z",
         },
       },
     });
@@ -245,12 +279,81 @@ describe("independent evidence review", () => {
     expect(result.gate.value.reasons).toContain("calibration_unavailable");
     expect(result.enforcement).toBe("ineligible");
   });
+  test("calibration expiring during review cannot enforce at its expiry boundary", async () => {
+    const options = input({
+      async run() {
+        return { status: "exited", exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    const first = await runEvidenceReview(options);
+    const { gate, validFrom, validUntil } = enforcedGate(first, "c1", firstCheckId);
+    const review = { ...options.review, gate: { ...gate, now: validFrom } };
+    try {
+      setSystemTime(new Date(validFrom));
+      const current = await runEvidenceReview({ ...options, review });
+      expect(current.gate?.ok && current.gate.value.enforcementEligibility).toBe(true);
+      const expired = await runEvidenceReview({
+        ...options,
+        review,
+        authorize(stage) {
+          if (stage === "after_review") setSystemTime(new Date(validUntil));
+        },
+      });
+      expect(expired.gate?.ok && expired.gate.value.decision.executionMode).toBe("diagnostic");
+      expect(expired.gate?.ok && expired.gate.value.enforcementEligibility).toBe(false);
+      expect(expired.enforcement).toBe("ineligible");
+    } finally {
+      setSystemTime();
+    }
+  });
+  test("a malformed adapter outcome never produces negative check evidence", async () => {
+    for (const outcome of [
+      { status: "exited", exitCode: null },
+      { status: "failed", exitCode: 0 },
+      { status: "exited", exitCode: -1 },
+      { status: "exited", exitCode: 256 },
+    ]) {
+      const options = input({
+        // @ts-expect-error Malformed JavaScript adapter results still fail closed at runtime.
+        async run() {
+          return { ...outcome, stdout: "", stderr: "check unavailable" };
+        },
+      });
+      let received: ProgramCheckerInput["evidence"] = [];
+      const result = await runEvidenceReview({
+        ...options,
+        review: {
+          ...options.review,
+          ports: {
+            checker: ({ evidence }) => {
+              received = evidence;
+              return {
+                verdicts: [
+                  {
+                    schema: "lorelum.judge.verdict/v1",
+                    criterionId: "c1",
+                    verdict: "insufficient",
+                    evidenceIds: [],
+                  },
+                ],
+              };
+            },
+          },
+        },
+      });
+      expect(result.checks[0]?.result.status).toBe("unavailable");
+      expect(result.checks[0]?.result.exitCode).toBeNull();
+      expect(received).toEqual([{ id: firstCheckId, status: "unavailable" }]);
+      expect(workflowEvidenceView(received).check("test")).toBeUndefined();
+      expect(result.enforcement).toBe("ineligible");
+    }
+  });
   test("records failure and truncation without treating either as success", async () => {
     let n = 0;
     const sandbox: SandboxPort = {
       async run() {
         return ++n === 1
-          ? { status: "completed", exitCode: 1, stdout: "", stderr: "failed" }
+          ? { status: "exited", exitCode: 1, stdout: "", stderr: "failed" }
           : { status: "truncated", exitCode: null, stdout: "partial", stderr: "" };
       },
     };
@@ -259,7 +362,7 @@ describe("independent evidence review", () => {
       ...options,
       checks: [check, { ...check, id: "other" }],
     });
-    expect(result.checks.map((item) => item.status)).toEqual(["failed", "truncated"]);
+    expect(result.checks.map(({ result }) => result.status)).toEqual(["failed", "truncated"]);
     expect(result.completeness).toBe("incomplete");
     expect(result.enforcement).toBe("ineligible");
   });
@@ -272,7 +375,7 @@ describe("independent evidence review", () => {
           ...definition.criteria[0]!,
           id: "c2",
           source: { origin: "contract", ref: "AC-2" },
-          evidence: [{ evidenceId: "check-2", role: "primary" }],
+          evidence: [{ evidenceId: workflowCheckEvidenceId("truncated"), role: "primary" }],
         },
       ],
       metadata: [definition.metadata[0]!, { ...definition.metadata[0]!, criterionId: "c2" }],
@@ -283,7 +386,7 @@ describe("independent evidence review", () => {
       async run() {
         const position = calls++ % 4;
         if (position === 0)
-          return { status: "completed", exitCode: 1, stdout: "", stderr: "real failure" };
+          return { status: "exited", exitCode: 1, stdout: "", stderr: "real failure" };
         if (position === 1)
           return { status: "truncated", exitCode: null, stdout: "partial output", stderr: "" };
         if (position === 2)
@@ -294,19 +397,19 @@ describe("independent evidence review", () => {
     const options = input(sandbox);
     const checker = ({ evidence }: ProgramCheckerInput) => {
       received = evidence;
-      const first = evidence.find((item) => item.id === "check-1");
-      const failed = first?.status === "present" && JSON.parse(first.text!).status === "failed";
+      const first = workflowEvidenceView(evidence).check("test");
       return {
-        verdicts: failed
-          ? [
-              {
-                schema: "lorelum.judge.verdict/v1",
-                criterionId: "c1",
-                verdict: "unmet",
-                evidenceIds: ["check-1"],
-              },
-            ]
-          : [],
+        verdicts:
+          first?.result.status === "failed"
+            ? [
+                {
+                  schema: "lorelum.judge.verdict/v1",
+                  criterionId: "c1",
+                  verdict: "unmet",
+                  evidenceIds: [first.evidenceId],
+                },
+              ]
+            : [],
       };
     };
     const review = {
@@ -321,29 +424,7 @@ describe("independent evidence review", () => {
     ];
     const first = await runEvidenceReview({ ...options, checks, review });
     if (!first.review?.ok) throw new Error("review fixture invalid");
-    const definitionId = measurementDefinitionIdentityV2(first.review.value.definition);
-    const instrumentId = instrumentIdentityV2(first.review.value.instrument);
-    if (!definitionId.ok || !instrumentId.ok) throw new Error("identity fixture invalid");
-    const policy = {
-      schema: "lorelum.judge.gate-policy/v2",
-      id: "policy",
-      definitionIdentity: definitionId.identity,
-      instrumentIdentity: instrumentId.identity,
-      scopes: [{ taskClass: "code", evidenceShape: "code", criterionIds: ["c1", "c2"] }],
-      criteria: ["c1", "c2"].map((criterionId) => ({
-        criterionId,
-        acceptedVerdicts: ["met"],
-        requiredCaseKinds: ["decisive", "equivalent", "anti"],
-      })),
-      minimumAgreement: 1,
-      minimumGroupsPerCaseKind: 1,
-      confidenceLevel: 0.95,
-      maximumFalseAcceptRate: 0.05,
-      maximumFalseRejectRate: 0.1,
-      maximumAbstentionRate: 0.2,
-      maximumDisagreementRate: 0.2,
-      onUncalibrated: "diagnostic",
-    };
+    const policy = gatePolicy(first.review.value, ["c1", "c2"]);
     const result = await runEvidenceReview({
       ...options,
       checks,
@@ -354,19 +435,18 @@ describe("independent evidence review", () => {
           taskClass: "code",
           evidenceShape: "code",
           policy,
-          now: "2026-10-18T00:00:00.000Z",
         },
       },
     });
     expect(received[0]?.status).toBe("present");
-    expect(JSON.parse(received[0]!.text!).stderr).toBe("real failure");
-    expect(received.slice(1)).toEqual([
-      { id: "check-2", status: "unavailable" },
-      { id: "check-3", status: "unavailable" },
-      { id: "check-4", status: "unavailable" },
-    ]);
-    expect(result.checks[1]?.stdout).toBe("partial output");
-    expect(result.checks[2]?.stdout).toBe("timed output");
+    const view = workflowEvidenceView(received);
+    expect(view.check("test")?.result.stderr).toBe("real failure");
+    for (const id of ["truncated", "timeout", "unavailable"]) {
+      expect(view.check(id)).toBeUndefined();
+      expect(received).toContainEqual({ id: workflowCheckEvidenceId(id), status: "unavailable" });
+    }
+    expect(result.checks[1]?.result.stdout).toBe("partial output");
+    expect(result.checks[2]?.result.stdout).toBe("timed output");
     expect(result.checks[3]?.error).toContain("sandbox unavailable");
     expect(result.review?.ok).toBe(true);
     if (!result.review?.ok) return;
@@ -383,7 +463,7 @@ describe("independent evidence review", () => {
     const sandbox: SandboxPort = {
       async run() {
         calls++;
-        return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
       },
     };
     const options = input(sandbox);
@@ -395,7 +475,7 @@ describe("independent evidence review", () => {
       },
     });
     expect(calls).toBe(1);
-    expect(result.checks[1]?.status).toBe("not_started");
+    expect(result.checks[1]?.result.status).toBe("not_started");
     expect(result.stopReason).toContain("revoked");
     expect(result.review).toBeNull();
     expect(result.enforcement).toBe("ineligible");
@@ -409,11 +489,11 @@ describe("independent evidence review", () => {
       },
     };
     const cancelled = await runEvidenceReview({ ...input(sandbox), signal: controller.signal });
-    expect(cancelled.checks[0]?.status).toBe("not_started");
+    expect(cancelled.checks[0]?.result.status).toBe("not_started");
     expect(cancelled.stopReason).toBe("cancelled");
     const ok: SandboxPort = {
       async run() {
-        return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
       },
     };
     const revoked = await runEvidenceReview({
@@ -432,7 +512,7 @@ describe("independent evidence review", () => {
     const result = await runEvidenceReview({
       ...input({
         async run() {
-          return { status: "completed", exitCode: 0, stdout: "secret output", stderr: "" };
+          return { status: "exited", exitCode: 0, stdout: "secret output", stderr: "" };
         },
       }),
       guard: () => {},
@@ -481,7 +561,7 @@ describe("independent evidence review", () => {
       },
       onEvent: (event) => events.push(event),
     });
-    expect(result.checks.map((item) => item.status)).toEqual(["truncated", "not_started"]);
+    expect(result.checks.map(({ result }) => result.status)).toEqual(["truncated", "not_started"]);
     expect(events).toContainEqual({
       kind: "check",
       id: "test",
@@ -504,7 +584,7 @@ describe("independent evidence review", () => {
     const options = input({
       async run() {
         runs++;
-        return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
       },
     });
     await expect(runEvidenceReview({ ...options, onEvent: () => {} })).rejects.toThrow("guard");
@@ -520,7 +600,7 @@ describe("independent evidence review", () => {
       },
     });
     expect(runs).toBe(0);
-    expect(result.checks[0]?.status).toBe("not_started");
+    expect(result.checks[0]?.result.status).toBe("not_started");
     expect(events).toContainEqual({
       kind: "check",
       id: "test",
@@ -537,7 +617,7 @@ describe("independent evidence review", () => {
       ...input({
         async run() {
           calls++;
-          return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
+          return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
         },
       }),
       signal: controller.signal,
@@ -557,7 +637,7 @@ describe("independent evidence review", () => {
         async run() {
           calls++;
           return calls === 1
-            ? { status: "completed", exitCode: 1, stdout: "", stderr: "" }
+            ? { status: "exited", exitCode: 1, stdout: "", stderr: "" }
             : { status: "cancelled", exitCode: null, stdout: "", stderr: "" };
         },
       }),
@@ -565,7 +645,7 @@ describe("independent evidence review", () => {
       guard: () => {},
       onEvent: (event) => events.push(event),
     });
-    expect(result.checks.map((item) => item.status)).toEqual(["failed", "cancelled"]);
+    expect(result.checks.map(({ result }) => result.status)).toEqual(["failed", "cancelled"]);
     expect(events).toContainEqual({ kind: "check", id: "test", stage: "result", status: "failed" });
     expect(events).toContainEqual({
       kind: "check",
@@ -581,7 +661,7 @@ describe("independent evidence review", () => {
     let checkerCalls = 0;
     const options = input({
       async run() {
-        return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
       },
     });
     const events: EvidenceLifecycleEvent[] = [];

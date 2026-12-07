@@ -1,11 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import {
+  buildWorkflowRecordChain,
   identityOf,
   validateWorkflowAuthorization,
+  validateWorkflowCheckResult,
+  validateWorkflowCheckSpec,
   validateWorkflowEvidence,
+  validateWorkflowPermission,
   validateWorkflowRecordChain,
   validateWorkflowReport,
   validateWorkflowWorkspace,
+  type WorkflowCheckResult,
+  type WorkflowRecordChain,
   workflowAuthorizationIdentity,
   workflowEvidenceIdentity,
   workflowExecutionIdentity,
@@ -55,12 +61,13 @@ function id(outcome: { ok: true; identity: string } | { ok: false }): string {
   if (!outcome.ok) throw new Error("invalid test record");
   return outcome.identity;
 }
-function records() {
+function records(decision: "approved" | "denied" = "approved", timeoutMs = 100) {
   const workspace = {
     schema: "workflow-workspace/v1",
     sourceIdentity: hash,
     gitIdentity: hash,
     rootIdentity: { dev: "1", ino: "2" },
+    directories: [{ path: "src", mode: 0o750 }],
     files: [
       {
         path: "src/a",
@@ -80,7 +87,7 @@ function records() {
     cwd: ".",
     version: "1",
     environmentIdentity: hash,
-    timeoutMs: 100,
+    timeoutMs,
     maxOutputBytes: 100,
     readPaths: ["."],
   };
@@ -106,7 +113,7 @@ function records() {
     verificationIdentity: id(identityOf(verification.schema, verification)),
     isolation: "linux-bwrap",
     limits,
-    decision: "approved",
+    decision,
     decisionRef: "host:1",
   };
   const execution = {
@@ -119,11 +126,12 @@ function records() {
     stopReason: "done",
     usage: limits,
   };
+  const observation = { spec: check, result: checkResult("passed", 0) };
   const evidence = {
     schema: "workflow-evidence/v1",
     executionIdentity: id(workflowExecutionIdentity(execution)),
     candidateIdentity: hash,
-    checks: [{ ...check, status: "passed", exitCode: 0, stdout: "", stderr: "" }],
+    checks: [observation] as const,
   };
   const report = {
     schema: "workflow-report/v1",
@@ -142,7 +150,17 @@ function records() {
   return { plan, workspace, authorization, execution, evidence, report };
 }
 
+function checkResult(status: WorkflowCheckResult["status"], exitCode: number | null) {
+  return { status, exitCode, stdout: "", stderr: "" };
+}
+
 describe("workflow execution records", () => {
+  test("validates evidence read back from JSON against the approved numeric limits", () => {
+    const chain = records("approved", -0);
+    const evidence = JSON.parse(JSON.stringify(chain.evidence));
+    expect(validateWorkflowRecordChain({ ...chain, evidence }).ok).toBe(true);
+  });
+
   test("validates linked records and detects changed identities and revisions", () => {
     const r = records();
     expect(validateWorkflowRecordChain(r).ok).toBe(true);
@@ -158,7 +176,6 @@ describe("workflow execution records", () => {
     ).not.toEqual(workflowAuthorizationIdentity(r.authorization));
     for (const change of [
       { writablePaths: ["other"] },
-      { commandReadPaths: [".", "src"] },
       { modelRecipient: "model:2" },
       { expiresAt: "2030-01-01T00:00:00.000Z" },
     ]) {
@@ -203,14 +220,22 @@ describe("workflow execution records", () => {
     expect(validateWorkflowAuthorization({ ...r.authorization, expiresAt: "not-a-date" }).ok).toBe(
       false,
     );
-    const changedEvidence = { ...r.evidence, checks: [{ ...r.evidence.checks[0], timeoutMs: 1 }] };
-    expect(
-      validateWorkflowRecordChain({
-        ...r,
-        evidence: changedEvidence,
-        report: { ...r.report, evidenceIdentity: id(workflowEvidenceIdentity(changedEvidence)) },
-      }).ok,
-    ).toBe(false);
+    const { spec, result } = r.evidence.checks[0];
+    for (const change of [
+      { id: "another" },
+      { executable: "/bin/another" },
+      { cwd: "elsewhere" },
+      { args: ["extra"] },
+      { version: "2" },
+      { environmentIdentity: null },
+      { timeoutMs: 1 },
+      { maxOutputBytes: 1 },
+      { readPaths: ["src"] },
+    ]) {
+      const evidence = { ...r.evidence, checks: [{ spec: { ...spec, ...change }, result }] };
+      const report = { ...r.report, evidenceIdentity: id(workflowEvidenceIdentity(evidence)) };
+      expect(validateWorkflowRecordChain({ ...r, evidence, report }).ok).toBe(false);
+    }
     const excluded = {
       path: ".env",
       source: "unknown",
@@ -225,6 +250,106 @@ describe("workflow execution records", () => {
       validateWorkflowWorkspace({ ...r.workspace, files: [{ ...excluded, contentIdentity: hash }] })
         .ok,
     ).toBe(false);
+  });
+  test("preflight applies the same permission constraints as the decision record", () => {
+    const { decision, decisionRef, ...permission } = records().authorization;
+    expect(validateWorkflowPermission(permission).ok).toBe(true);
+    const scoped = {
+      ...permission.verification,
+      checks: permission.verification.checks.map((check) => ({ ...check, readPaths: ["src"] })),
+    };
+    for (const change of [
+      { readPaths: ["src", "src"] },
+      { commandReadPaths: ["src"], verification: null, verificationIdentity: null },
+      { commandReadPaths: [], verification: null, verificationIdentity: null },
+      { verification: scoped, verificationIdentity: id(identityOf(scoped.schema, scoped)) },
+      { verificationIdentity: null },
+      { commands: [] },
+      { limits: { ...limits, commandTimeMs: 1 } },
+    ]) {
+      const proposed = { ...permission, ...change };
+      const preflight = validateWorkflowPermission(proposed);
+      if (preflight.ok) throw new Error("Expected permission preflight to reject the proposal");
+      expect(validateWorkflowAuthorization({ ...proposed, decision, decisionRef })).toEqual(
+        preflight,
+      );
+    }
+    expect(
+      validateWorkflowPermission({
+        ...permission,
+        commands: [],
+        commandReadPaths: [],
+        verification: null,
+        verificationIdentity: null,
+      }).ok,
+    ).toBe(true);
+    expect(validateWorkflowPermission({ ...permission, decision, decisionRef }).ok).toBe(false);
+  });
+  test("validates directory paths and binds their modes in the workspace identity", () => {
+    const { workspace } = records();
+    const directory = { path: "src", mode: 0o750 };
+    for (const directories of [
+      [directory, directory],
+      [{ ...directory, path: "../src" }],
+      [{ ...directory, path: "." }],
+      [{ ...directory, path: "src/a" }],
+      [{ ...directory, mode: 0o10000 }],
+    ])
+      expect(validateWorkflowWorkspace({ ...workspace, directories }).ok).toBe(false);
+    const changed = workflowWorkspaceIdentity({
+      ...workspace,
+      directories: [{ ...directory, mode: 0o700 }],
+    });
+    expect(changed.ok).toBe(true);
+    expect(changed).not.toEqual(workflowWorkspaceIdentity(workspace));
+  });
+  test("rejects work under a denied decision even when every identity matches", () => {
+    const denied = validateWorkflowRecordChain(records("denied"));
+    expect(denied.ok).toBe(false);
+    if (!denied.ok)
+      expect(denied.issues.map((item) => item.path)).toEqual([
+        "$.execution.status",
+        "$.execution.usage",
+        "$.evidence.candidateIdentity",
+        "$.evidence.checks",
+        "$.report",
+      ]);
+  });
+  test("retains denied stops with elapsed time and checks that never started", () => {
+    const r = records("denied");
+    const execution = {
+      ...r.execution,
+      status: "cancelled",
+      stopReason: "host denied execution",
+      usage: {
+        totalTimeMs: 1,
+        commandTimeMs: 0,
+        modelCalls: 0,
+        actions: 0,
+        commands: 0,
+        outputBytes: 0,
+      },
+    };
+    const executionIdentity = id(workflowExecutionIdentity(execution));
+    const evidence = {
+      ...r.evidence,
+      executionIdentity,
+      candidateIdentity: null,
+      checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("not_started", null) }],
+    };
+    const report = {
+      ...r.report,
+      executionIdentity,
+      evidenceIdentity: id(workflowEvidenceIdentity(evidence)),
+      candidateIdentity: null,
+      reviewIdentity: null,
+      gateIdentity: null,
+      quality: "unknown",
+      checks: "incomplete",
+      enforcement: "ineligible",
+      unknowns: ["execution denied"],
+    };
+    expect(validateWorkflowRecordChain({ ...r, execution, evidence, report }).ok).toBe(true);
   });
   test("rejects traversal, duplicate files, inconsistent deletion and malformed identities", () => {
     const r = records();
@@ -270,16 +395,34 @@ describe("workflow execution records", () => {
   });
   test("keeps failures and unavailable evidence distinct from completion", () => {
     const r = records();
+    for (const [exitCode, valid] of [
+      [null, false],
+      [0, false],
+      [1, true],
+    ] as const) {
+      const failed = {
+        ...r.evidence,
+        checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("failed", exitCode) }],
+      };
+      expect(validateWorkflowEvidence(failed).ok).toBe(valid);
+      const report = {
+        ...r.report,
+        evidenceIdentity: id(identityOf(failed.schema, failed)),
+        quality: "failed",
+        enforcement: "ineligible",
+      };
+      expect(validateWorkflowRecordChain({ ...r, evidence: failed, report }).ok).toBe(valid);
+    }
     expect(
       validateWorkflowEvidence({
         ...r.evidence,
-        checks: [{ ...r.evidence.checks[0], exitCode: 1 }],
+        checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("passed", 1) }],
       }).ok,
     ).toBe(false);
     expect(validateWorkflowReport({ ...r.report, checks: "incomplete" }).ok).toBe(false);
     const evidence = {
       ...r.evidence,
-      checks: [{ ...r.evidence.checks[0], status: "unavailable", exitCode: null }],
+      checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("unavailable", null) }],
     };
     const report = {
       ...r.report,
@@ -299,7 +442,7 @@ describe("workflow execution records", () => {
     const evidence = {
       ...r.evidence,
       candidateIdentity: null,
-      checks: [{ ...r.evidence.checks[0], status: "not_started", exitCode: null }],
+      checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("not_started", null) }],
     };
     const report = {
       ...r.report,
@@ -330,8 +473,107 @@ describe("workflow execution records", () => {
     expect(
       validateWorkflowEvidence({
         ...evidence,
-        checks: [{ ...evidence.checks[0], stdout: "output" }],
+        checks: evidence.checks.map(({ spec, result }) => ({
+          spec,
+          result: { ...result, stdout: "output" },
+        })),
       }).ok,
     ).toBe(false);
+  });
+  test("validates shared check schemas at both boundaries", () => {
+    const { authorization, evidence } = records();
+    const { spec, result } = evidence.checks[0];
+    for (const change of [
+      { args: ["x\0"] },
+      { executable: "x\0" },
+      { cwd: ".." },
+      { readPaths: ["a//b"] },
+      { timeoutMs: -1 },
+      { environmentIdentity: "invalid" },
+    ]) {
+      const invalid = { ...spec, ...change };
+      const verification = { ...authorization.verification, checks: [invalid] };
+      expect(validateWorkflowCheckSpec(invalid).ok).toBe(false);
+      expect(
+        validateWorkflowEvidence({ ...evidence, checks: [{ spec: invalid, result }] }).ok,
+      ).toBe(false);
+      expect(
+        validateWorkflowAuthorization({
+          ...authorization,
+          verification,
+          verificationIdentity: id(identityOf(verification.schema, verification)),
+        }).ok,
+      ).toBe(false);
+    }
+    expect(validateWorkflowEvidence({ ...evidence, checks: [{ ...spec, ...result }] }).ok).toBe(
+      false,
+    );
+    for (const status of ["cancelled", "timed_out", "truncated", "unavailable", "not_started"]) {
+      expect(validateWorkflowCheckResult({ ...result, status, exitCode: null }).ok).toBe(true);
+      expect(validateWorkflowCheckResult({ ...result, status }).ok).toBe(false);
+    }
+  });
+
+  function draftFrom(chain: WorkflowRecordChain) {
+    const { authorizationIdentity: _auth, ...execution } = chain.execution;
+    const { executionIdentity: _exec, ...evidence } = chain.evidence;
+    const { executionIdentity: _reportExec, evidenceIdentity: _evidence, ...report } = chain.report;
+    return { ...chain, execution, evidence, report };
+  }
+
+  test("builds detached records with the same links as the individual identity functions", () => {
+    const original = validateWorkflowRecordChain(records());
+    if (!original.ok) throw new Error(JSON.stringify(original.issues));
+    const draft = draftFrom(original.value);
+    expect(validateWorkflowRecordChain(draft).ok).toBe(false);
+    const built = buildWorkflowRecordChain(draft);
+    expect(built).toEqual(original);
+    if (!built.ok) throw new Error(JSON.stringify(built.issues));
+    draft.execution.usage.commands++;
+    draft.report.unknowns.push("later mutation");
+    expect(built.value.execution.usage.commands).toBe(limits.commands);
+    expect(built.value.report.unknowns).toEqual([]);
+    expect(validateWorkflowRecordChain(built.value)).toEqual(built);
+  });
+
+  test("the builder checks source data, explicit bindings and denied decisions", () => {
+    const original = validateWorkflowRecordChain(records());
+    if (!original.ok) throw new Error(JSON.stringify(original.issues));
+    const chain = original.value;
+    const check = chain.evidence.checks[0];
+    if (!check) throw new Error("missing test evidence");
+    const badResult = { ...check, result: { ...check.result, exitCode: 1 } };
+    expect(
+      buildWorkflowRecordChain({ ...chain, evidence: { ...chain.evidence, checks: [badResult] } })
+        .ok,
+    ).toBe(false);
+    const wrongLink = { ...chain.execution, authorizationIdentity: hash };
+    expect(buildWorkflowRecordChain({ ...chain, execution: wrongLink }).ok).toBe(false);
+    const denied = records("denied");
+    const deniedRead = validateWorkflowRecordChain(denied);
+    expect(deniedRead.ok).toBe(false);
+    const draft = draftFrom(chain);
+    expect(
+      buildWorkflowRecordChain({
+        ...draft,
+        authorization: { ...draft.authorization, decision: "denied" },
+      }),
+    ).toEqual(deniedRead);
+  });
+
+  test("reads source records once and returns the detached, validated chain", () => {
+    const r = records();
+    let reads = 0;
+    const checked = validateWorkflowRecordChain({
+      ...r,
+      get evidence() {
+        if (++reads !== 1) throw new Error("evidence was read twice");
+        return r.evidence;
+      },
+    });
+    if (!checked.ok) throw new Error(JSON.stringify(checked.issues));
+    r.evidence.checks[0].spec.readPaths.push("elsewhere");
+    expect(checked.value.evidence.checks[0]?.spec.readPaths).toEqual(["."]);
+    expect(validateWorkflowRecordChain(checked.value).ok).toBe(true);
   });
 });

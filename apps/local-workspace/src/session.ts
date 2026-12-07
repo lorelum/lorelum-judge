@@ -16,7 +16,9 @@ import {
   codeEvaluationReportIdentity,
   type Identity,
   identityOf,
+  validateWorkflowDecision,
   validateWorkflowSessionEvent,
+  type WorkflowDecision,
   type WorkflowSessionEvent,
 } from "@lorelum/judge-protocol";
 import {
@@ -38,6 +40,9 @@ import {
   verificationIdentity,
   type WorkspaceCandidateReview,
   type WorkspaceExclusion,
+  workflowCandidateEvidenceId,
+  workflowCheckEvidenceId,
+  workflowEvidenceView,
 } from "@lorelum/judge-workflow";
 import {
   describeEndpoint,
@@ -57,6 +62,7 @@ type HostModel = {
 type PendingDisclosure = {
   readonly identity: Identity;
   readonly instructions: string;
+  readonly resolution?: WorkflowDecision;
   readonly request: unknown;
   readonly recipient: string;
   readonly mode: string;
@@ -182,6 +188,41 @@ type ReviewProgress = {
   operations: ReviewOperation[];
   endedAt?: number;
 };
+type ReviewTurn = {
+  id: string;
+  userText: string;
+  kind: "evaluation" | "suggestions";
+  progress: ReviewProgress;
+  evaluation: ReviewState | null;
+  suggestions: ReviewState | null;
+};
+type ChatTurn = {
+  id: string;
+  userText: string;
+  reply: string | null;
+  status: "running" | "completed" | "failed" | "cancelled";
+  progress: ReviewProgress;
+};
+function newProgress(): ReviewProgress {
+  return {
+    startedAt: Date.now(),
+    githubRequests: 0,
+    githubPending: 0,
+    modelRequests: 0,
+    modelPending: false,
+    operations: [],
+  };
+}
+function finishChatTurn(turn: ChatTurn, status: Exclude<ChatTurn["status"], "running">) {
+  turn.status = status;
+  turn.progress.endedAt = Date.now();
+  turn.progress.modelPending = false;
+  const operation = turn.progress.operations[0];
+  if (operation) {
+    operation.status = status;
+    operation.durationMs = Math.max(0, turn.progress.endedAt - operation.startedAt);
+  }
+}
 type ActiveReview = {
   readonly kind: "evaluation" | "suggestions";
   readonly controller: AbortController;
@@ -229,6 +270,14 @@ const PROTOCOL_FIELDS = [
   "evaluation",
   "suggestions",
   "reviewProgress",
+  "reviewTurns",
+  "chatTurns",
+  "userText",
+  "progress",
+  "reply",
+  "conflictIds",
+  "resolution",
+  "hostDecisionRef",
   "planningRunning",
   "operations",
   "endedAt",
@@ -273,6 +322,7 @@ const PROTOCOL_FIELDS = [
   "description",
   "acceptanceIds",
   "checks",
+  "spec",
   "nonGoals",
   "missing",
   "conflicts",
@@ -412,7 +462,8 @@ export class SessionRouter {
   readonly #listeners = new Set<(event: unknown) => void>();
   #sequence = 0;
   #generation = 0;
-  #reviewProgress: ReviewProgress | undefined;
+  readonly #reviewTurns: ReviewTurn[] = [];
+  readonly #chatTurns: ChatTurn[] = [];
   #workspace: WorkspaceCandidateReview | undefined;
   #sandboxAvailable: boolean | null = null;
   #model: ModelSelection | undefined;
@@ -448,6 +499,9 @@ export class SessionRouter {
   readonly #actions = new Map<string, WorkflowSessionEvent>();
   readonly #actionDetails = new Map<string, { path?: string; commandIndex?: number }>();
   readonly #previousResults: unknown[] = [];
+  readonly #pendingWork = new Set<Promise<unknown>>();
+  readonly #removeCandidates = new Set<() => Promise<void>>();
+  #closed = false;
   #pendingDiff: string | null = null;
   #diffRevealed = false;
   readonly #githubToken: string | undefined;
@@ -597,70 +651,73 @@ export class SessionRouter {
     };
   }
   snapshot(): unknown {
-    return this.#safe(
-      structuredClone({
-        sessionId: this.#id,
-        sequence: this.#sequence,
-        workspace: this.#workspace ?? null,
-        diagnostics: {
-          platform: process.platform,
-          secureDiscovery: this.#workspace ? "passed" : "not_checked",
-          bubblewrap:
-            this.#sandboxAvailable === null
-              ? "not_checked"
-              : this.#sandboxAvailable
-                ? "present"
-                : "unavailable",
-          isolation: "not_checked_until_execution",
-        },
-        model: this.#model
-          ? {
-              ...(this.#model.mode === "configured"
-                ? { selectionId: this.#model.selectionId }
-                : {}),
-              mode: this.#model.mode,
-              recipient: this.#model.recipient,
-              config: this.#model.config ?? null,
-            }
-          : null,
-        plan: this.#plan?.review() ?? null,
-        planningRunning:
-          !!this.#planningController && this.#planningController === this.#controller,
-        disclosure: this.#disclosure ?? null,
-        chatDisclosure: this.#chatDisclosure ?? null,
-        executionDisclosure: this.#executionDisclosure
-          ? {
-              identity: this.#executionDisclosure.identity,
-              recipient: this.#executionDisclosure.recipient,
-              request: this.#executionDisclosure.request,
-            }
-          : null,
-        chat: { messages: this.#chatMessages, status: this.#chatStatus },
-        evaluation: this.#evaluation,
-        suggestions: this.#suggestions,
-        reviewProgress: this.#reviewProgress ?? null,
-        execution: {
-          status: this.#executionStatus,
-          proposal: this.#proposal ?? null,
-          verification: this.#verification,
-          result: this.#result,
-          diffAvailable: this.#pendingDiff !== null,
-          diffRevealed: this.#diffRevealed,
-          previousResults: this.#previousResults,
-          actions: [...this.#actions.values()].map((event) => ({
-            event,
-            ...this.#actionDetails.get(event.actionId ?? ""),
-          })),
-        },
-      }),
-    );
+    return this.#safe({
+      sessionId: this.#id,
+      sequence: this.#sequence,
+      workspace: this.#workspace ?? null,
+      diagnostics: {
+        platform: process.platform,
+        secureDiscovery: this.#workspace ? "passed" : "not_checked",
+        bubblewrap:
+          this.#sandboxAvailable === null
+            ? "not_checked"
+            : this.#sandboxAvailable
+              ? "present"
+              : "unavailable",
+        isolation: "not_checked_until_execution",
+      },
+      model: this.#model
+        ? {
+            ...(this.#model.mode === "configured" ? { selectionId: this.#model.selectionId } : {}),
+            mode: this.#model.mode,
+            recipient: this.#model.recipient,
+            config: this.#model.config ?? null,
+          }
+        : null,
+      plan: this.#plan?.review() ?? null,
+      planningRunning: !!this.#planningController && this.#planningController === this.#controller,
+      disclosure: this.#disclosure ?? null,
+      chatDisclosure: this.#chatDisclosure ?? null,
+      executionDisclosure: this.#executionDisclosure
+        ? {
+            identity: this.#executionDisclosure.identity,
+            recipient: this.#executionDisclosure.recipient,
+            request: this.#executionDisclosure.request,
+          }
+        : null,
+      chat: { messages: this.#chatMessages, status: this.#chatStatus },
+      evaluation: this.#evaluation,
+      suggestions: this.#suggestions,
+      reviewProgress: this.#reviewTurns.at(-1)?.progress ?? null,
+      reviewTurns: this.#reviewTurns,
+      chatTurns: this.#chatTurns,
+      execution: {
+        status: this.#executionStatus,
+        proposal: this.#proposal ?? null,
+        verification: this.#verification,
+        result: this.#result,
+        diffAvailable: this.#pendingDiff !== null,
+        diffRevealed: this.#diffRevealed,
+        previousResults: this.#previousResults,
+        actions: [...this.#actions.values()].map((event) => ({
+          event,
+          ...this.#actionDetails.get(event.actionId ?? ""),
+        })),
+      },
+    });
   }
-  #clearExecution(): void {
+  #clearExecution(reuseSource = false): void {
     this.#executionDisclosure?.decide(false);
-    if (this.#executionStatus === "running") this.#workspace = undefined;
     this.#controller?.abort();
-    this.#execution?.revoke();
-    this.#execution = undefined;
+    if (this.#execution) {
+      this.#execution.revoke();
+      if (!reuseSource || this.#executionStatus === "running") {
+        // Construction transferred the pinned reader. Only its owning session may close it.
+        void this.#track(this.#execution.close());
+        this.#execution = undefined;
+        this.#workspace = undefined;
+      }
+    }
     if (this.#result !== null) this.#previousResults.push(this.#result);
     this.#proposal = undefined;
     this.#pendingDiff = null;
@@ -668,10 +725,13 @@ export class SessionRouter {
     this.#verification = null;
     this.#checker = undefined;
     this.#controller = undefined;
+    this.#planningController = undefined;
     this.#executionStatus = "idle";
     this.#result = null;
   }
   #invalidateChat(): void {
+    const turn = this.#chatTurns.at(-1);
+    if (turn?.status === "running") finishChatTurn(turn, "cancelled");
     this.#chatGeneration++;
     this.#chatController?.abort();
     this.#chatController = undefined;
@@ -746,6 +806,7 @@ export class SessionRouter {
       throw new Error("Model recipient or configuration cannot be safely displayed");
     const model: ModelPort = {
       generate: async (request) => {
+        request.signal.throwIfAborted();
         if ([...this.#secrets].some((key) => containsSecret(request.messages, key)))
           throw new Error("Credential disclosure refused");
         if (
@@ -831,7 +892,11 @@ export class SessionRouter {
       }
     if (review.kind === "evaluation") {
       this.#evaluation.status = "cancelled";
-      if (review.suggestionsActionId) this.#suggestions = skippedSuggestions(true);
+      if (review.suggestionsActionId) {
+        this.#suggestions = skippedSuggestions(true);
+        const turn = this.#reviewTurns.at(-1);
+        if (turn) turn.suggestions = this.#suggestions;
+      }
     } else this.#suggestions.status = "cancelled";
     this.#emit("model", "result", "cancelled", review.actionId);
     if (review.suggestionsActionId)
@@ -846,6 +911,8 @@ export class SessionRouter {
           includeSuggestions: boolean;
         }
       | { evaluation: CodeEvaluationReport },
+    userText: string,
+    turnId: string,
   ): void {
     if (
       this.#review?.controller.signal.aborted === false ||
@@ -865,20 +932,11 @@ export class SessionRouter {
       model: { provider: PROVIDER_LABEL, name: modelName },
       ...(Object.keys(decoding).length ? { decoding } : {}),
     };
-    // A new review replaces the previous operation history.
     this.#invalidate();
     this.#plan = undefined;
     const controller = new AbortController();
     const signal = controller.signal;
-    const progress: ReviewProgress = {
-      startedAt: Date.now(),
-      githubRequests: 0,
-      githubPending: 0,
-      modelRequests: 0,
-      modelPending: false,
-      operations: [],
-    };
-    this.#reviewProgress = progress;
+    const progress = newProgress();
     const beginOperation = (kind: ReviewOperation["kind"], label: string): ReviewOperation => {
       const operation: ReviewOperation = {
         id: progress.githubRequests + progress.modelRequests,
@@ -911,7 +969,8 @@ export class SessionRouter {
         try {
           const response = await fetch(url, options);
           operation.httpStatus = response.status;
-          operation.status = response.ok ? "completed" : "failed";
+          if (operation.status === "running")
+            operation.status = response.ok ? "completed" : "failed";
           return response;
         } catch (error) {
           operation.status = signal.aborted ? "cancelled" : "failed";
@@ -926,7 +985,7 @@ export class SessionRouter {
     const review: ActiveReview = {
       controller,
       kind: "target" in input ? "evaluation" : "suggestions",
-      actionId: randomUUID(),
+      actionId: turnId,
       progress,
       ...("target" in input && input.includeSuggestions
         ? { suggestionsActionId: randomUUID() }
@@ -937,6 +996,16 @@ export class SessionRouter {
       this.#evaluation = { ...emptyEvaluation(), status: "running" };
       this.#suggestions = emptyReview();
     } else this.#suggestions = { ...emptyReview(), status: "running" };
+    const turn: ReviewTurn = {
+      id: review.actionId,
+      userText,
+      kind: review.kind,
+      progress,
+      evaluation: review.kind === "evaluation" ? this.#evaluation : null,
+      suggestions: review.kind === "suggestions" ? this.#suggestions : null,
+    };
+    if (this.#reviewTurns.length === 40) this.#reviewTurns.shift();
+    this.#reviewTurns.push(turn);
     let queue = Promise.resolve();
     const model: ModelPort = {
       generate: (modelRequest) => {
@@ -964,7 +1033,7 @@ export class SessionRouter {
               ...modelRequest,
               signal: AbortSignal.any([signal, modelRequest.signal]),
             });
-            operation.status = "completed";
+            if (operation.status === "running") operation.status = "completed";
             return response;
           } catch (error) {
             operation.status = signal.aborted ? "cancelled" : "failed";
@@ -1041,13 +1110,14 @@ export class SessionRouter {
         // subsequently returns a cancelled report instead of throwing during source setup.
         if (phase.kind === "evaluation" && state.status === "cancelled" && state.report) {
           this.#evaluation = { ...state, identity: null };
+          turn.evaluation = this.#evaluation;
           emitResult(state, phase.actionId);
         }
         return;
       }
       if (phase.kind === "suggestions") {
         progress.endedAt = Date.now();
-        this.#suggestions = state;
+        turn.suggestions = this.#suggestions = state;
         this.#review = undefined;
         emitResult(state, phase.actionId);
         return;
@@ -1060,7 +1130,11 @@ export class SessionRouter {
         evaluation.source.items.some((item) => item.role === "target")
           ? codeEvaluationReportIdentity(evaluation)
           : null;
-      this.#evaluation = { ...state, identity: identity?.ok ? identity.identity : null };
+      this.#evaluation = {
+        ...state,
+        identity: identity?.ok ? identity.identity : null,
+      };
+      turn.evaluation = this.#evaluation;
       const suggestionsActionId = phase.suggestionsActionId;
       const next: ActiveReview | undefined =
         suggestionsActionId && this.#evaluation.identity && evaluation
@@ -1073,7 +1147,7 @@ export class SessionRouter {
         suggestionState = next
           ? { ...emptyReview(), status: "running" }
           : skippedSuggestions(state.status === "cancelled");
-        this.#suggestions = suggestionState;
+        turn.suggestions = this.#suggestions = suggestionState;
       }
       emitResult(state, phase.actionId);
       if (next && evaluation && this.#review === next && !controller.signal.aborted) {
@@ -1086,40 +1160,55 @@ export class SessionRouter {
 
     this.#emit("model", "started", "started", review.actionId);
     if ("evaluation" in input) {
-      void run(review, () => generateCodeSuggestions({ evaluation: input.evaluation }, ports));
+      void this.#track(
+        run(review, () => generateCodeSuggestions({ evaluation: input.evaluation }, ports)),
+      );
       return;
     }
     const { target, request } = input;
-    void run(review, async () => {
-      let repositories: string[] | undefined;
-      if (typeof target === "string") {
-        const source = await this.#pullRequestRepositories(target, signal, fetchGitHub);
-        if (!source.repositories)
-          return {
-            ok: false,
-            issues: [{ path: "$.target", code: "github_pr_unavailable", message: source.error }],
-          };
-        repositories = source.repositories;
-      }
-      return evaluateCode(
-        { target, ...(request === undefined ? {} : { request }) },
-        {
-          ...ports,
-          ...(repositories
-            ? {
-                limits: { evidenceBudget: 112_000 },
-                sources: {
-                  github: {
-                    repositories,
-                    fetch: fetchGitHub,
-                    ...(this.#githubToken ? { token: this.#githubToken } : {}),
+    void this.#track(
+      run(review, async () => {
+        let repositories: string[] | undefined;
+        if (typeof target === "string") {
+          const source = await this.#pullRequestRepositories(target, signal, fetchGitHub);
+          if (!source.repositories)
+            return {
+              ok: false,
+              issues: [{ path: "$.target", code: "github_pr_unavailable", message: source.error }],
+            };
+          repositories = source.repositories;
+        }
+        return evaluateCode(
+          { target, ...(request === undefined ? {} : { request }) },
+          {
+            ...ports,
+            ...(repositories
+              ? {
+                  limits: { evidenceBudget: 112_000 },
+                  sources: {
+                    github: {
+                      repositories,
+                      fetch: fetchGitHub,
+                      ...(this.#githubToken ? { token: this.#githubToken } : {}),
+                    },
                   },
-                },
-              }
-            : {}),
-        },
-      );
-    });
+                }
+              : {}),
+          },
+        );
+      }),
+    );
+  }
+  #turnId(value: unknown): string {
+    if (value === undefined) return randomUUID();
+    if (
+      typeof value !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(value) ||
+      this.#reviewTurns.some((turn) => turn.id === value) ||
+      this.#chatTurns.some((turn) => turn.id === value)
+    )
+      throw new Error("Invalid or duplicate turn ID");
+    return value;
   }
   #requirePlan(): PlanningSession {
     if (!this.#plan) throw new Error("Create a planning session first");
@@ -1184,21 +1273,15 @@ export class SessionRouter {
         return "verification_unavailable";
       return "error_or_unavailable";
     };
-    const source =
-      result.report && typeof result.report === "object"
-        ? (result.report as Record<string, unknown>)
-        : {};
+    const source = result.records?.report;
     const report = {
-      candidateIdentity:
-        typeof source.candidateIdentity === "string" ? source.candidateIdentity : null,
-      quality: typeof source.quality === "string" ? source.quality : "unknown",
-      checks:
-        result.evidence?.completeness ??
-        (typeof source.checks === "string" ? source.checks : "incomplete"),
-      enforcement: typeof source.enforcement === "string" ? source.enforcement : "unknown",
+      candidateIdentity: source?.candidateIdentity ?? null,
+      quality: result.detailReport?.quality ?? "unknown",
+      checks: result.evidence?.completeness ?? source?.checks ?? "incomplete",
+      enforcement: source?.enforcement ?? "unknown",
       diff: null,
       diffUnavailable:
-        typeof source.diff === "string"
+        result.diff.status === "available"
           ? "Explicit local diff reveal required"
           : "Candidate diff unavailable",
     };
@@ -1206,11 +1289,14 @@ export class SessionRouter {
       ? {
           candidateIdentity: result.evidence.candidateIdentity,
           candidateEvidenceAvailable: result.evidence.candidateEvidenceAvailable,
-          checks: result.evidence.checks.map(({ error, stdout, stderr, ...check }) => ({
-            ...check,
+          checks: result.evidence.checks.map(({ spec, result: observation, error }) => ({
+            spec,
+            result: {
+              ...observation,
+              stdout: permission.disclosures.includes("command-output") ? observation.stdout : null,
+              stderr: permission.disclosures.includes("command-output") ? observation.stderr : null,
+            },
             error: reason(error),
-            stdout: permission.disclosures.includes("command-output") ? stdout : null,
-            stderr: permission.disclosures.includes("command-output") ? stderr : null,
           })),
           review: result.evidence.review?.ok ? result.evidence.review : null,
           gate: result.evidence.gate?.ok ? result.evidence.gate : null,
@@ -1241,7 +1327,28 @@ export class SessionRouter {
       report,
     });
   }
-  async dispatch(action: string, payload: unknown): Promise<unknown> {
+  #track<T>(work: Promise<T>): Promise<T> {
+    this.#pendingWork.add(work);
+    return work.finally(() => this.#pendingWork.delete(work));
+  }
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#listeners.clear();
+    this.#invalidate();
+    if (this.#workspace) {
+      const workspace = this.#workspace;
+      this.#workspace = undefined;
+      await closeWorkspaceReview(workspace);
+    }
+    await Promise.allSettled(this.#pendingWork);
+    await Promise.all([...this.#removeCandidates].map((remove) => remove()));
+    this.#removeCandidates.clear();
+  }
+  dispatch(action: string, payload: unknown): Promise<unknown> {
+    if (this.#closed) return Promise.reject(new Error("Session is closed"));
+    return this.#track(this.#dispatch(action, payload));
+  }
+  async #dispatch(action: string, payload: unknown): Promise<unknown> {
     let candidateSecret = "";
     try {
       if (
@@ -1283,11 +1390,23 @@ export class SessionRouter {
           throw new Error("Request must be nonempty text");
         if ([...this.#secrets].some((key) => containsSecret([target, data.request], key)))
           throw new Error("Credential disclosure refused");
-        this.#startReview(selected, {
-          target: target as string | { kind: "snippet"; text: string },
-          ...(typeof data.request === "string" ? { request: data.request } : {}),
-          includeSuggestions: data.includeSuggestions === true,
-        });
+        const source = target as string | { kind: "snippet"; text: string };
+        const userText =
+          data.userText === undefined
+            ? typeof source === "string"
+              ? source
+              : source.text
+            : text(data.userText, "userText");
+        this.#startReview(
+          selected,
+          {
+            target: source,
+            ...(typeof data.request === "string" ? { request: data.request } : {}),
+            includeSuggestions: data.includeSuggestions === true,
+          },
+          userText,
+          this.#turnId(data.turnId),
+        );
         return { ok: true, state: this.snapshot() };
       }
       if (action === "suggestions.start") {
@@ -1297,7 +1416,12 @@ export class SessionRouter {
           throw new Error("A usable evaluation is required for suggestions");
         if (data.evaluationIdentity !== this.#evaluation.identity)
           throw new Error("Evaluation identity does not match the current report");
-        this.#startReview(selected, { evaluation });
+        this.#startReview(
+          selected,
+          { evaluation },
+          data.userText === undefined ? "生成修改建议" : text(data.userText, "userText"),
+          this.#turnId(data.turnId),
+        );
         return { ok: true, state: this.snapshot() };
       }
       if (
@@ -1455,17 +1579,41 @@ export class SessionRouter {
               throw new Error("Credential disclosure refused");
             model = selected;
             config = selected.config;
-            actionId = randomUUID();
+            actionId = this.#turnId(data.turnId);
           }
           this.#invalidateChat();
           const generation = ++this.#chatGeneration;
           const controller = new AbortController();
           this.#chatController = controller;
           this.#chatStatus = "running";
+          const turn: ChatTurn | undefined = connectionTest
+            ? undefined
+            : {
+                id: actionId,
+                userText: messages[messages.length - 1]!.content,
+                reply: null,
+                status: "running",
+                progress: newProgress(),
+              };
+          if (turn) {
+            if (this.#chatTurns.length === 40) this.#chatTurns.shift();
+            this.#chatTurns.push(turn);
+          }
           this.#emit("model", "started", "started", actionId);
           try {
             if (generation !== this.#chatGeneration || controller.signal.aborted)
               throw new Error("Chat was superseded");
+            if (turn) {
+              turn.progress.modelRequests++;
+              turn.progress.modelPending = true;
+              turn.progress.operations.push({
+                id: 1,
+                kind: "model",
+                label: `model.generate(${config.model})`,
+                startedAt: Date.now(),
+                status: "running",
+              });
+            }
             const response = await model.model.generate({
               runId: randomUUID(),
               stepIndex: 0,
@@ -1478,10 +1626,24 @@ export class SessionRouter {
             if (response.kind !== "message") throw new Error("Configured model request failed");
             if (!connectionTest)
               this.#chatMessages = [...messages, { role: "assistant", content: response.content }];
+            if (turn) {
+              turn.reply = response.content;
+              finishChatTurn(turn, "completed");
+            }
             this.#chatStatus = "completed";
             this.#emit("model", "result", "completed", actionId);
           } catch (error) {
             if (generation !== this.#chatGeneration) throw new Error("Chat was superseded");
+            if (turn) {
+              turn.reply = chatFailureMessage(error);
+              if (
+                isModelPortError(error) &&
+                error.httpStatus !== undefined &&
+                turn.progress.operations[0]
+              )
+                turn.progress.operations[0].httpStatus = error.httpStatus;
+              finishChatTurn(turn, "failed");
+            }
             this.#chatStatus = "failed";
             this.#emit("model", "result", "failed", actionId, "error");
             return {
@@ -1734,16 +1896,34 @@ export class SessionRouter {
           if (data.instructions !== undefined && typeof data.instructions !== "string")
             throw new Error("instructions must be a string");
           const instructions = (data.instructions as string | undefined) ?? "";
-          const preview = plan.previewModelDisclosure(model.model, instructions, model.config);
+          let resolution: WorkflowDecision | undefined;
+          if (data.resolution !== undefined) {
+            const { planId, revision, planIdentity, conflictIds } = object(data.resolution);
+            const decision = validateWorkflowDecision({
+              schema: "workflow-decision/v1",
+              action: "resolve",
+              planId,
+              revision,
+              planIdentity,
+              conflictIds,
+              hostDecisionRef: `local:resolve:${randomUUID()}`,
+            });
+            if (!decision.ok) throw new Error("Invalid conflict resolution");
+            resolution = decision.value;
+          }
+          const preview = plan.previewModelDisclosure(
+            model.model,
+            instructions,
+            model.config,
+            resolution,
+          );
           const messages = planningModelMessages(preview.request);
           if (
             [...this.#secrets].some(
               (key) =>
                 containsSecret(preview.request, key) ||
                 containsSecret(messages, key) ||
-                containsSecretKey(preview.request.task, key) ||
-                containsSecretKey(preview.request.sources, key) ||
-                containsSecretKey(preview.request.previousPlan, key),
+                containsSecretKey(preview.request, key),
             )
           )
             throw new Error("Credential disclosure refused");
@@ -1751,6 +1931,7 @@ export class SessionRouter {
             ...preview,
             request: { ...preview.request, messages },
             instructions,
+            ...(resolution ? { resolution } : {}),
             recipient: model.recipient,
             mode: model.mode,
             authorized: false,
@@ -1782,18 +1963,33 @@ export class SessionRouter {
           this.#planningController = controller;
           this.#disclosure = undefined;
           this.#emit("planning", "started", "started");
-          const result = await plan.generate({
-            model: model.model,
-            runId: randomUUID(),
-            signal: controller.signal,
-            disclosureIdentity: pending.identity,
-            instructions: pending.instructions,
-            ...(model.config ? { config: model.config } : {}),
-          });
-          if (generation !== this.#generation) throw new Error("Planning was superseded");
-          this.#planningController = undefined;
-          this.#controller = undefined;
-          this.#unwrap(result);
+          try {
+            const result = await plan.generate({
+              model: model.model,
+              runId: randomUUID(),
+              signal: controller.signal,
+              disclosureIdentity: pending.identity,
+              instructions: pending.instructions,
+              ...(pending.resolution ? { resolution: pending.resolution } : {}),
+              ...(model.config ? { config: model.config } : {}),
+            });
+            if (generation !== this.#generation) throw new Error("Planning was superseded");
+            if (!result.ok) {
+              this.#planningController = undefined;
+              this.#controller = undefined;
+              this.#emit("planning", "result", "failed", undefined, "error");
+            }
+            if (!result.ok && result.error.kind === "response")
+              throw new Error(
+                "Model returned an invalid plan proposal. Preview and authorize a new request to retry.",
+              );
+            this.#unwrap(result);
+          } finally {
+            if (this.#planningController === controller) {
+              this.#planningController = undefined;
+              this.#controller = undefined;
+            }
+          }
           this.#invalidateChat();
           this.#emit("planning", "result", "completed");
           break;
@@ -1815,18 +2011,24 @@ export class SessionRouter {
             this.#requirePlan().confirm(
               text(data.identity, "identity") as Identity,
               data.revision as number,
+              `local:confirm:${randomUUID()}`,
             ),
           );
           this.#invalidateChat();
+          this.#disclosure = undefined;
           this.#emit("planning", "authorization", "allowed");
           break;
         }
         case "planning.reject": {
           const plan = this.#requirePlan();
           const review = plan.review();
-          if (!review) throw new Error("No plan to reject");
+          if (!review || review.identity !== data.identity || review.revision !== data.revision)
+            throw new Error("Plan identity or revision does not match");
           this.#clearExecution();
-          this.#unwrap(review.status === "confirmed" ? plan.revoke() : plan.invalidate());
+          const decisionRef = `local:reject:${randomUUID()}`;
+          this.#unwrap(
+            review.status === "confirmed" ? plan.revoke(decisionRef) : plan.invalidate(decisionRef),
+          );
           this.#invalidateChat();
           this.#disclosure = undefined;
           this.#emit("planning", "authorization", "denied");
@@ -1842,8 +2044,9 @@ export class SessionRouter {
           const model = this.#requireModel();
           if (!this.#workspace) throw new Error("Discover a workspace first");
           if (!this.#sandboxAvailable) throw new Error("Linux bubblewrap is unavailable");
-          this.#clearExecution();
-          if (!this.#workspace) throw new Error("Discover a workspace first");
+          if (this.#executionStatus === "running" || this.#planningController)
+            throw new Error("Another background operation is running");
+          this.#clearExecution(true);
           const permissionData = object(data.permission);
           const permissionKeys = [
             "planIdentity",
@@ -1886,6 +2089,9 @@ export class SessionRouter {
                 );
               if (v.checks.length !== 1)
                 throw new Error("Offline review requires exactly one independent check");
+              const checkId = text(object(v.checks[0]).id, "check id");
+              const fileEvidenceId = workflowCandidateEvidenceId(offline.targetPath);
+              const checkEvidenceId = workflowCheckEvidenceId(checkId);
               const definition = {
                 schema: "lorelum.judge.measurement-definition/v2",
                 id: "offline-replacement-review",
@@ -1903,8 +2109,8 @@ export class SessionRouter {
                       { verdict: "unmet", description: "An observation is not satisfied" },
                     ],
                     evidence: [
-                      { evidenceId: "candidate-1", role: "primary" },
-                      { evidenceId: "check-1", role: "primary" },
+                      { evidenceId: fileEvidenceId, role: "primary" },
+                      { evidenceId: checkEvidenceId, role: "primary" },
                     ],
                   },
                 ],
@@ -1919,39 +2125,23 @@ export class SessionRouter {
               };
               const checker: ProgramChecker = ({ evidence, signal }) => {
                 signal.throwIfAborted();
-                const candidate = evidence.find((item) => item.id === "candidate-1");
-                const check = evidence.find((item) => item.id === "check-1");
-                let verdict = "insufficient";
-                if (
-                  candidate?.status === "present" &&
-                  check?.status === "present" &&
-                  typeof candidate.text === "string" &&
-                  typeof check.text === "string"
-                ) {
-                  const file = JSON.parse(candidate.text) as { path?: unknown; content?: unknown };
-                  const observed = JSON.parse(check.text) as {
-                    status?: unknown;
-                    exitCode?: unknown;
-                  };
-                  if (
-                    file.path === offline.targetPath &&
-                    typeof file.content === "string" &&
-                    (observed.status === "passed" || observed.status === "failed")
-                  )
-                    verdict =
-                      file.content === offline.replacement &&
-                      observed.status === "passed" &&
-                      observed.exitCode === 0
-                        ? "met"
-                        : "unmet";
-                }
+                const view = workflowEvidenceView(evidence);
+                const candidate = view.candidate(offline.targetPath);
+                const check = view.check(checkId);
+                const verdict =
+                  !candidate || !check || candidate.candidateIdentity !== check.candidateIdentity
+                    ? "insufficient"
+                    : candidate.content === offline.replacement && check.result.status === "passed"
+                      ? "met"
+                      : "unmet";
                 return {
                   verdicts: [
                     {
                       schema: "lorelum.judge.verdict/v1",
                       criterionId: "offline-result",
                       verdict,
-                      evidenceIds: verdict === "insufficient" ? [] : ["candidate-1", "check-1"],
+                      evidenceIds:
+                        verdict === "insufficient" ? [] : [fileEvidenceId, checkEvidenceId],
                     },
                   ],
                 };
@@ -2001,7 +2191,7 @@ export class SessionRouter {
                     { verdict: "met", description: "The independent check passed" },
                     { verdict: "unmet", description: "The independent check failed" },
                   ],
-                  evidence: [{ evidenceId: `check-${index + 1}`, role: "primary" }],
+                  evidence: [{ evidenceId: workflowCheckEvidenceId(id), role: "primary" }],
                 };
               });
               const definition = {
@@ -2050,9 +2240,8 @@ export class SessionRouter {
               throw new Error("Verification identity does not match configuration");
             permission = { ...permission, verificationIdentity: identity };
           }
-          const execution = new ControlledExecutionSession(plan, this.#workspace);
-          this.#proposal = execution.propose(permission, verification);
-          this.#execution = execution;
+          this.#execution ??= new ControlledExecutionSession(plan, this.#workspace);
+          this.#proposal = this.#execution.propose(permission, verification);
           this.#verification = verification
             ? {
                 checks: verification.checks,
@@ -2134,28 +2323,24 @@ export class SessionRouter {
                 );
               },
             });
+            if (result.removeWorkspace) this.#removeCandidates.add(result.removeWorkspace);
             const projected = this.#projectResult(result, permission, terminalReason);
             if (generation === this.#generation && this.#execution === execution) {
-              const report = result.report;
-              this.#pendingDiff =
-                report &&
-                typeof report === "object" &&
-                "diff" in report &&
-                typeof report.diff === "string"
-                  ? report.diff
-                  : null;
+              this.#pendingDiff = result.diff.status === "available" ? result.diff.text : null;
               this.#controller = undefined;
               this.#executionStatus = result.status;
               this.#result = projected;
-              const consumedWorkspace = this.#workspace;
               this.#workspace = undefined;
-              if (consumedWorkspace) await closeWorkspaceReview(consumedWorkspace);
+              this.#execution = undefined;
             } else this.#previousResults.push(projected);
             if (terminalStatus)
               this.#emit("terminal", "terminal", terminalStatus, undefined, terminalReason);
           } catch (error) {
             if (this.#execution === execution) {
               this.#controller = undefined;
+              void this.#track(execution.close());
+              this.#workspace = undefined;
+              this.#execution = undefined;
               this.#executionStatus = controller.signal.aborted ? "cancelled" : "failed";
               this.#result = { status: this.#executionStatus, report: null, evidence: null };
             }
@@ -2264,6 +2449,10 @@ export class SessionRouter {
         "Unknown action",
         "Workspace discovery was superseded",
         "Planning was superseded",
+        "Model returned an invalid plan proposal. Preview and authorize a new request to retry.",
+        "Invalid conflict resolution",
+        "Invalid or duplicate turn ID",
+        "Plan identity or revision does not match",
         "Offline model does not support chat",
         "Chat preview is only available for the fixed connection test",
         "Chat messages must be a nonempty array",

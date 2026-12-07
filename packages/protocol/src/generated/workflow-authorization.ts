@@ -1,23 +1,19 @@
 // Generated from src/schemas by scripts/generate-protocol-types.ts. Do not edit.
 
 
-export type Identity = string
-export type Strings = string[]
-export type Count = number
-
-export interface WorkflowAuthorization {
+export type WorkflowAuthorization = {
 schema: "workflow-authorization/v1"
 planIdentity: Identity
 planRevision: number
 workspaceIdentity: Identity
-readPaths: Strings
-writePaths: Strings
-writablePaths: Strings
-commandReadPaths: Strings
+readPaths: Paths
+writePaths: Paths
+writablePaths: Paths
+commandReadPaths: (".")[]
 commands: {
 executable: string
-args: string[]
-cwd: string
+args: Args
+cwd: ("." | string)
 }[]
 disclosures: Strings
 modelRecipient: (string | null)
@@ -29,20 +25,16 @@ limits: Limits
 decision: ("approved" | "denied")
 decisionRef: string
 }
+export type Identity = string
+export type Paths = ("." | string)[]
+export type Args = string[]
+export type Strings = string[]
+export type Count = number
+
 export interface Verification {
 schema: "workflow-verification/v1"
 reviewConfigurationIdentity: (string | null)
-checks: {
-id: string
-executable: string
-args: string[]
-cwd: string
-version: (string | null)
-environmentIdentity: (string | null)
-timeoutMs: Count
-maxOutputBytes: Count
-readPaths: Strings
-}[]
+checks: import("./workflow-check-spec.js").WorkflowCheckSpec[]
 }
 export interface Limits {
 totalTimeMs: Count

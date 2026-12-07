@@ -111,6 +111,11 @@ export function snapshot(input: unknown): unknown {
   return copyValue(input, "$", new Set(), "strict");
 }
 
+/** Reads untrusted input once and reports a structured issue if it cannot be copied. */
+export function snapshotResult(input: unknown): ValidationResult<unknown> {
+  return guarded<ValidationResult<unknown>>(() => ({ ok: true, value: snapshot(input) }), failed);
+}
+
 /**
  * The copy used before identity. It rejects exactly what `snapshot` rejects, except that
  * it also rejects `undefined` values (in properties and array elements), so that the

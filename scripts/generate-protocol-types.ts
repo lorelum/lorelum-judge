@@ -60,7 +60,24 @@ function schemaForReference(
 async function generate(): Promise<ReadonlyMap<string, string>> {
   const outputs = new Map<string, string>();
   const schemas = loadSchemas();
-  const byId = new Map(schemas.map((loaded) => [loaded.id, loaded.schema]));
+  // Consumers of these shared schemas import their generated types. Keep definitions
+  // available for references to individual constraints in the same schema.
+  const shared = [
+    "workflow-source.schema.json",
+    "workflow-check-spec.schema.json",
+    "workflow-check-result.schema.json",
+  ];
+  const byId = new Map<string, Schema>(
+    schemas.map(({ id, file, title, schema }) => [
+      id,
+      shared.includes(file)
+        ? {
+            ...(schema.definitions && { definitions: schema.definitions }),
+            tsType: `import("./${file.replace(".schema.json", ".js")}").${title}`,
+          }
+        : schema,
+    ]),
+  );
 
   for (const { file, title, schema } of schemas) {
     const body = await compile(schema, title, {

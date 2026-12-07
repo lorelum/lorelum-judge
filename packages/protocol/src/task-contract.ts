@@ -13,11 +13,25 @@ import {
 } from "./validation.js";
 
 export type { TaskContract };
+export type TaskMetadata = Omit<TaskContract, "acceptance">;
 
 /** The task class that means "applies to every class". It is never a real class. */
 export const ANY_TASK_CLASS = "*";
 
 const checkContract = compileSchema<TaskContract>(taskContractSchema);
+const checkMetadata = compileSchema<TaskMetadata>({
+  $ref: `${taskContractSchema.$id}#/definitions/metadataOnly`,
+});
+
+/** Validates the metadata shape without acceptance criteria or workflow applicability rules. */
+export function validateTaskMetadata(input: unknown): ValidationResult<TaskMetadata> {
+  return guarded<ValidationResult<TaskMetadata>>(() => {
+    const value = snapshot(input);
+    return checkMetadata(value)
+      ? { ok: true, value }
+      : { ok: false, issues: schemaIssues(checkMetadata.errors) };
+  }, failed);
+}
 
 /**
  * Validates a task contract: acceptance ids are unique, every acceptance item has a

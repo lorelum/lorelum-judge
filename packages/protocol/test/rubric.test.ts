@@ -8,6 +8,7 @@ import {
   validateRubricAgainstContract,
   validateRubricSet,
   validateTaskContract,
+  validateTaskMetadata,
 } from "../src/index.js";
 
 const hex = (character: string) => `sha256:${character.repeat(64)}`;
@@ -119,6 +120,29 @@ function report(overrides: Record<string, unknown> = {}): Record<string, unknown
 describe("task contract", () => {
   test("accepts a contract with sourced acceptance items", () => {
     expect(validateTaskContract(contract()).ok).toBe(true);
+  });
+
+  test("metadata and contracts share field rules, but only contracts accept acceptance", () => {
+    const { acceptance, ...metadata } = contract();
+    expect(validateTaskMetadata(metadata).ok).toBe(true);
+    const whitespace = { ...metadata, id: " ", taskClass: " ", text: " " };
+    expect(validateTaskMetadata(whitespace).ok).toBe(true);
+    expect(validateTaskContract({ ...whitespace, acceptance }).ok).toBe(true);
+    for (const change of [
+      { schema: "lorelum.judge.task-contract/v2" },
+      { id: "" },
+      { taskClass: 1 },
+      { text: undefined },
+      { extra: undefined },
+      { ["__proto__"]: "extra" },
+    ]) {
+      expect(validateTaskMetadata({ ...metadata, ...change }).ok).toBe(false);
+      expect(validateTaskContract({ ...metadata, acceptance, ...change }).ok).toBe(false);
+    }
+    expect(validateTaskMetadata({ ...metadata, taskClass: "*" }).ok).toBe(true);
+    expect(validateTaskMetadata({ ...metadata, acceptance }).ok).toBe(false);
+    expect(validateTaskMetadata({ ...metadata, acceptance: undefined }).ok).toBe(false);
+    expect(validateTaskContract(metadata).ok).toBe(false);
   });
 
   test("rejects a duplicate acceptance id", () => {

@@ -1,10 +1,9 @@
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { CodeTarget } from "@lorelum/judge-protocol";
+import { byteIdentity, type CodeTarget } from "@lorelum/judge-protocol";
 import { collectGitSource } from "./git.js";
 import {
-  byteIdentity,
   recordVerificationFailure,
   SourceChangedError,
   SourceCollector,

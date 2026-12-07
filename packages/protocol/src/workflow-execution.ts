@@ -1,6 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
+import canonicalize from "canonicalize";
 import type { WorkflowAuthorization } from "./generated/workflow-authorization.js";
+import type { WorkflowCheckResult } from "./generated/workflow-check-result.js";
+import type { WorkflowCheckSpec } from "./generated/workflow-check-spec.js";
 import type { WorkflowEvidence } from "./generated/workflow-evidence.js";
 import type { WorkflowExecution } from "./generated/workflow-execution.js";
+import type { WorkflowPlan } from "./generated/workflow-plan.js";
 import type { WorkflowReport } from "./generated/workflow-report.js";
 import type { WorkflowWorkspace } from "./generated/workflow-workspace.js";
 import { identifyValidated, identityOf } from "./identity.js";
@@ -8,6 +13,8 @@ import type { IdentityOutcome } from "./measurement.js";
 import authorizationSchema from "./schemas/workflow-authorization.schema.json" with {
   type: "json",
 };
+import checkResultSchema from "./schemas/workflow-check-result.schema.json" with { type: "json" };
+import checkSpecSchema from "./schemas/workflow-check-spec.schema.json" with { type: "json" };
 import evidenceSchema from "./schemas/workflow-evidence.schema.json" with { type: "json" };
 import executionSchema from "./schemas/workflow-execution.schema.json" with { type: "json" };
 import reportSchema from "./schemas/workflow-report.schema.json" with { type: "json" };
@@ -21,244 +28,153 @@ import {
   type ValidationIssue,
   type ValidationResult,
 } from "./validation.js";
-import { validateWorkflowPlan, workflowPlanIdentity } from "./workflow-plan.js";
+import { validateWorkflowPlan } from "./workflow-plan.js";
 
 export type {
   WorkflowAuthorization,
+  WorkflowCheckResult,
+  WorkflowCheckSpec,
   WorkflowEvidence,
   WorkflowExecution,
   WorkflowReport,
   WorkflowWorkspace,
 };
 
-const checkAuthorization = compileSchema<WorkflowAuthorization>(authorizationSchema);
-const checkEvidence = compileSchema<WorkflowEvidence>(evidenceSchema);
-const checkExecution = compileSchema<WorkflowExecution>(executionSchema);
-const checkReport = compileSchema<WorkflowReport>(reportSchema);
-const checkWorkspace = compileSchema<WorkflowWorkspace>(workspaceSchema);
-
-// Only normalized, relative POSIX paths can identify workspace entries or directories.
-function relativePath(path: string): boolean {
-  return (
-    path === "." ||
-    (!path.startsWith("/") &&
-      !path.includes("\\") &&
-      !path.includes("\0") &&
-      path.split("/").every((part) => part !== "" && part !== "." && part !== ".."))
-  );
+export interface WorkflowRecordChain {
+  readonly plan: WorkflowPlan;
+  readonly workspace: WorkflowWorkspace;
+  readonly authorization: WorkflowAuthorization;
+  readonly execution: WorkflowExecution;
+  readonly evidence: WorkflowEvidence;
+  readonly report: WorkflowReport;
 }
+
+/** Proposed authorization record before the host makes its decision. */
+export type WorkflowPermission = Omit<WorkflowAuthorization, "decision" | "decisionRef">;
+
+function recordValidator<T>(
+  schema: object,
+  inspect?: (record: T, issues: ValidationIssue[]) => void,
+) {
+  const check = compileSchema<T>(schema);
+  function validateCopy(value: unknown): ValidationResult<T> {
+    if (!check(value)) return { ok: false, issues: schemaIssues(check.errors) };
+    if (inspect) {
+      const issues: ValidationIssue[] = [];
+      inspect(value, issues);
+      if (issues.length) return { ok: false, issues };
+    }
+    return { ok: true, value };
+  }
+  return {
+    validateCopy,
+    validate(input: unknown): ValidationResult<T> {
+      return guarded(() => validateCopy(snapshot(input)), failed);
+    },
+  };
+}
+
+// Compile referenced schemas before their consumers on the shared validator.
+const workspaceRecord = recordValidator<WorkflowWorkspace>(workspaceSchema, inspectWorkspace);
+export const validateWorkflowCheckSpec =
+  recordValidator<WorkflowCheckSpec>(checkSpecSchema).validate;
+export const validateWorkflowCheckResult =
+  recordValidator<WorkflowCheckResult>(checkResultSchema).validate;
+const authorizationRecord = recordValidator<WorkflowAuthorization>(
+  authorizationSchema,
+  inspectPermission,
+);
+const {
+  decision: _decision,
+  decisionRef: _decisionRef,
+  ...permissionProperties
+} = authorizationSchema.properties;
+const permissionRecord = recordValidator<WorkflowPermission>(
+  {
+    ...authorizationSchema,
+    $id: "urn:lorelum:judge:workflow-permission:v1",
+    required: authorizationSchema.required.filter((key) =>
+      Object.hasOwn(permissionProperties, key),
+    ),
+    properties: permissionProperties,
+  },
+  inspectPermission,
+);
+const executionRecord = recordValidator<WorkflowExecution>(executionSchema);
+const evidenceRecord = recordValidator<WorkflowEvidence>(evidenceSchema, inspectEvidence);
+const reportRecord = recordValidator<WorkflowReport>(reportSchema);
+
+/** An inventory of the captured workspace. */
+export const validateWorkflowWorkspace = workspaceRecord.validate;
+/** A descriptive record of the host's authorization decision. */
+export const validateWorkflowAuthorization = authorizationRecord.validate;
+export const validateWorkflowPermission = permissionRecord.validate;
+export const validateWorkflowExecution = executionRecord.validate;
+export const validateWorkflowEvidence = evidenceRecord.validate;
+export const validateWorkflowReport = reportRecord.validate;
+
 function issue(issues: ValidationIssue[], path: string, message: string): void {
   issues.push({ path, code: "schema", message });
 }
-function result<T>(value: T, issues: ValidationIssue[]): ValidationResult<T> {
-  return issues.length ? { ok: false, issues } : { ok: true, value };
+
+function inspectWorkspace(value: WorkflowWorkspace, issues: ValidationIssue[]): void {
+  const directories = new Set<string>();
+  value.directories.forEach(({ path }, i) => {
+    if (directories.has(path))
+      issue(issues, `$.directories[${i}].path`, "duplicate directory path");
+    directories.add(path);
+  });
+  const paths = new Set<string>();
+  value.files.forEach(({ path, status }, i) => {
+    if (paths.has(path)) issue(issues, `$.files[${i}].path`, "duplicate path");
+    paths.add(path);
+    if (status === "present" && directories.has(path))
+      issue(issues, `$.files[${i}].path`, "a present file and directory cannot share a path");
+  });
 }
 
-/** An inventory, not a grant to access the host workspace. */
-export function validateWorkflowWorkspace(input: unknown): ValidationResult<WorkflowWorkspace> {
-  return guarded<ValidationResult<WorkflowWorkspace>>(() => {
-    const value = snapshot(input);
-    if (!checkWorkspace(value)) return { ok: false, issues: schemaIssues(checkWorkspace.errors) };
-    const issues: ValidationIssue[] = [];
-    const paths = new Set<string>();
-    value.files.forEach((file, i) => {
-      if (!relativePath(file.path) || file.path === ".")
-        issue(issues, `$.files[${i}].path`, "expected a normalized relative file path");
-      if (paths.has(file.path)) issue(issues, `$.files[${i}].path`, "duplicate path");
-      paths.add(file.path);
-      if (file.excluded) {
-        if (
-          file.exclusionReason === null ||
-          file.status !== "unknown" ||
-          file.contentIdentity !== null ||
-          file.mode !== null
-        )
-          issue(
-            issues,
-            `$.files[${i}]`,
-            "excluded files require a reason and unknown, unread content",
-          );
-      } else if (
-        file.exclusionReason !== null ||
-        file.source === "unknown" ||
-        file.status === "unknown" ||
-        (file.status === "present"
-          ? file.contentIdentity === null || file.mode === null
-          : file.contentIdentity !== null || file.mode !== null)
-      )
-        issue(
-          issues,
-          `$.files[${i}]`,
-          "included files require known source and consistent content metadata",
-        );
-    });
-    return result(value, issues);
-  }, failed);
-}
-
-/** A host decision record is descriptive only; it cannot authenticate or grant authority. */
-export function validateWorkflowAuthorization(
-  input: unknown,
-): ValidationResult<WorkflowAuthorization> {
-  return guarded<ValidationResult<WorkflowAuthorization>>(() => {
-    const value = snapshot(input);
-    if (!checkAuthorization(value))
-      return { ok: false, issues: schemaIssues(checkAuthorization.errors) };
-    const issues: ValidationIssue[] = [];
-    for (const key of ["readPaths", "writePaths", "writablePaths", "commandReadPaths"] as const)
-      value[key].forEach((path, i) => {
-        if (!relativePath(path))
-          issue(issues, `$.${key}[${i}]`, "expected a normalized relative path");
-      });
-    value.commands.forEach((command, i) => {
-      if (!relativePath(command.cwd))
-        issue(issues, `$.commands[${i}].cwd`, "expected a normalized relative path");
-      if (command.executable.includes("\0") || command.args.some((arg) => arg.includes("\0")))
-        issue(issues, `$.commands[${i}]`, "command contains NUL");
-    });
-    if (value.disclosures.length > 0 && value.modelRecipient === null)
-      issue(issues, "$.modelRecipient", "disclosure requires a named recipient");
+function inspectPermission(value: WorkflowPermission, issues: ValidationIssue[]): void {
+  if (
+    value.expiresAt !== null &&
+    (!Number.isFinite(Date.parse(value.expiresAt)) ||
+      new Date(value.expiresAt).toISOString() !== value.expiresAt)
+  )
+    issue(issues, "$.expiresAt", "expected a canonical UTC timestamp");
+  const verification = value.verification;
+  if (verification === null) return;
+  const verificationId = identityOf(verification.schema, verification);
+  if (!verificationId.ok || verificationId.identity !== value.verificationIdentity)
+    issue(issues, "$.verificationIdentity", "verification identity does not match configuration");
+  const ids = new Set<string>();
+  verification.checks.forEach((spec, i) => {
+    const path = `$.verification.checks[${i}]`;
+    if (ids.has(spec.id)) issue(issues, `${path}.id`, "duplicate check id");
+    ids.add(spec.id);
+    if (!isDeepStrictEqual(spec.readPaths, value.commandReadPaths))
+      issue(issues, `${path}.readPaths`, "check read scope must match recorded command access");
     if (
-      value.expiresAt !== null &&
-      (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.expiresAt) ||
-        !Number.isFinite(Date.parse(value.expiresAt)) ||
-        new Date(value.expiresAt).toISOString() !== value.expiresAt)
+      !value.commands.some(
+        (command) =>
+          command.executable === spec.executable &&
+          command.cwd === spec.cwd &&
+          isDeepStrictEqual(command.args, spec.args),
+      )
     )
-      issue(issues, "$.expiresAt", "expected a canonical UTC timestamp");
-    if ((value.verification === null) !== (value.verificationIdentity === null))
-      issue(
-        issues,
-        "$.verificationIdentity",
-        "verification and its identity must both be present or both null",
-      );
-    if (value.verification !== null) {
-      const verificationId = identityOf(value.verification.schema, value.verification);
-      if (!verificationId.ok || verificationId.identity !== value.verificationIdentity)
-        issue(
-          issues,
-          "$.verificationIdentity",
-          "verification identity does not match configuration",
-        );
-      const ids = new Set<string>();
-      value.verification.checks.forEach((check, i) => {
-        if (ids.has(check.id))
-          issue(issues, `$.verification.checks[${i}].id`, "duplicate check id");
-        ids.add(check.id);
-        if (!relativePath(check.cwd))
-          issue(issues, `$.verification.checks[${i}].cwd`, "expected a normalized relative path");
-        check.readPaths.forEach((path, j) => {
-          if (!relativePath(path))
-            issue(
-              issues,
-              `$.verification.checks[${i}].readPaths[${j}]`,
-              "expected a normalized relative path",
-            );
-          if (
-            !value.commandReadPaths.some(
-              (allowed) => allowed === "." || path === allowed || path.startsWith(`${allowed}/`),
-            )
-          )
-            issue(
-              issues,
-              `$.verification.checks[${i}].readPaths[${j}]`,
-              "check read path exceeds recorded command access",
-            );
-        });
-        if (check.executable.includes("\0") || check.args.some((arg) => arg.includes("\0")))
-          issue(issues, `$.verification.checks[${i}]`, "command contains NUL");
-        if (
-          !value.commands.some(
-            (command) =>
-              command.executable === check.executable &&
-              command.cwd === check.cwd &&
-              command.args.length === check.args.length &&
-              command.args.every((arg, index) => arg === check.args[index]),
-          )
-        )
-          issue(
-            issues,
-            `$.verification.checks[${i}]`,
-            "check command is not recorded in authorization",
-          );
-        if (
-          check.timeoutMs > value.limits.commandTimeMs ||
-          check.maxOutputBytes > value.limits.outputBytes
-        )
-          issue(
-            issues,
-            `$.verification.checks[${i}]`,
-            "check limits exceed recorded authorization",
-          );
-      });
-    }
-    return result(value, issues);
-  }, failed);
-}
-
-export function validateWorkflowExecution(input: unknown): ValidationResult<WorkflowExecution> {
-  return guarded<ValidationResult<WorkflowExecution>>(() => {
-    const value = snapshot(input);
-    return checkExecution(value)
-      ? { ok: true, value }
-      : { ok: false, issues: schemaIssues(checkExecution.errors) };
-  }, failed);
-}
-
-export function validateWorkflowEvidence(input: unknown): ValidationResult<WorkflowEvidence> {
-  return guarded<ValidationResult<WorkflowEvidence>>(() => {
-    const value = snapshot(input);
-    if (!checkEvidence(value)) return { ok: false, issues: schemaIssues(checkEvidence.errors) };
-    const issues: ValidationIssue[] = [];
-    const ids = new Set<string>();
-    value.checks.forEach((check, i) => {
-      if (ids.has(check.id)) issue(issues, `$.checks[${i}].id`, "duplicate check id");
-      ids.add(check.id);
-      if (!relativePath(check.cwd))
-        issue(issues, `$.checks[${i}].cwd`, "expected a normalized relative path");
-      if (check.status === "passed" && check.exitCode !== 0)
-        issue(issues, `$.checks[${i}].exitCode`, "passed check requires exit code zero");
-      if (check.status === "failed" && check.exitCode === 0)
-        issue(issues, `$.checks[${i}].exitCode`, "failed check cannot have exit code zero");
-      if (
-        check.status === "not_started" &&
-        (check.exitCode !== null || check.stdout !== "" || check.stderr !== "")
-      )
-        issue(
-          issues,
-          `$.checks[${i}]`,
-          "a check that did not start cannot have an exit code or output",
-        );
-      if (
-        value.candidateIdentity === null &&
-        (check.status === "passed" || check.status === "failed")
-      )
-        issue(issues, `$.checks[${i}]`, "a completed check requires a candidate identity");
-    });
-    return result(value, issues);
-  }, failed);
-}
-
-export function validateWorkflowReport(input: unknown): ValidationResult<WorkflowReport> {
-  return guarded<ValidationResult<WorkflowReport>>(() => {
-    const value = snapshot(input);
-    if (!checkReport(value)) return { ok: false, issues: schemaIssues(checkReport.errors) };
-    const issues: ValidationIssue[] = [];
+      issue(issues, path, "check command is not recorded in authorization");
     if (
-      value.enforcement === "eligible" &&
-      (value.candidateIdentity === null ||
-        value.quality !== "passed" ||
-        value.checks !== "complete" ||
-        value.unknowns.length !== 0 ||
-        value.reviewIdentity === null ||
-        value.gateIdentity === null)
+      spec.timeoutMs > value.limits.commandTimeMs ||
+      spec.maxOutputBytes > value.limits.outputBytes
     )
-      issue(
-        issues,
-        "$.enforcement",
-        "eligibility requires a candidate, passing quality, complete checks, judge identities and no unknowns",
-      );
-    return result(value, issues);
-  }, failed);
+      issue(issues, path, "check limits exceed recorded authorization");
+  });
+}
+
+function inspectEvidence(value: WorkflowEvidence, issues: ValidationIssue[]): void {
+  const ids = new Set<string>();
+  value.checks.forEach(({ spec }, i) => {
+    if (ids.has(spec.id)) issue(issues, `$.checks[${i}].spec.id`, "duplicate check id");
+    ids.add(spec.id);
+  });
 }
 
 export function workflowWorkspaceIdentity(input: unknown): IdentityOutcome {
@@ -277,23 +193,52 @@ export function workflowReportIdentity(input: unknown): IdentityOutcome {
   return identifyValidated(validateWorkflowReport(input));
 }
 
+type ChainInput = Record<keyof WorkflowRecordChain, unknown>;
+type ChainDraft = Pick<WorkflowRecordChain, "plan" | "workspace" | "authorization"> & {
+  readonly execution: Omit<WorkflowExecution, "authorizationIdentity">;
+  readonly evidence: Omit<WorkflowEvidence, "executionIdentity">;
+  readonly report: Omit<WorkflowReport, "executionIdentity" | "evidenceIdentity">;
+};
+
+/** Supply derived links on a detached draft. An explicit link remains a claim to verify. */
+function supplyLink(record: unknown, key: string, source: IdentityOutcome): void {
+  if (source.ok && record !== null && typeof record === "object" && !Object.hasOwn(record, key))
+    (record as Record<string, unknown>)[key] = source.identity;
+}
+
+/** Bind generated records to their checked predecessors and validate the complete chain. */
+export function buildWorkflowRecordChain(draft: ChainDraft): ValidationResult<WorkflowRecordChain> {
+  return checkRecordChain(draft, "build");
+}
+
 /** Validate linked records together. This verifies consistency, not current authorization. */
-export function validateWorkflowRecordChain(input: {
-  plan: unknown;
-  workspace: unknown;
-  authorization: unknown;
-  execution: unknown;
-  evidence: unknown;
-  report: unknown;
-}): ValidationResult<true> {
-  return guarded<ValidationResult<true>>(() => {
+export function validateWorkflowRecordChain(
+  input: ChainInput,
+): ValidationResult<WorkflowRecordChain> {
+  return checkRecordChain(input, "read");
+}
+
+function checkRecordChain(
+  input: ChainInput,
+  mode: "build" | "read",
+): ValidationResult<WorkflowRecordChain> {
+  return guarded<ValidationResult<WorkflowRecordChain>>(() => {
     const copy = snapshot(input) as typeof input;
     const plan = validateWorkflowPlan(copy.plan);
-    const workspace = validateWorkflowWorkspace(copy.workspace);
-    const authorization = validateWorkflowAuthorization(copy.authorization);
-    const execution = validateWorkflowExecution(copy.execution);
-    const evidence = validateWorkflowEvidence(copy.evidence);
-    const report = validateWorkflowReport(copy.report);
+    const workspace = workspaceRecord.validateCopy(copy.workspace);
+    const authorization = authorizationRecord.validateCopy(copy.authorization);
+    const authorizationId = identifyValidated(authorization);
+    if (mode === "build") supplyLink(copy.execution, "authorizationIdentity", authorizationId);
+    const execution = executionRecord.validateCopy(copy.execution);
+    const executionId = identifyValidated(execution);
+    if (mode === "build") supplyLink(copy.evidence, "executionIdentity", executionId);
+    const evidence = evidenceRecord.validateCopy(copy.evidence);
+    const evidenceId = identifyValidated(evidence);
+    if (mode === "build") {
+      supplyLink(copy.report, "executionIdentity", executionId);
+      supplyLink(copy.report, "evidenceIdentity", evidenceId);
+    }
+    const report = reportRecord.validateCopy(copy.report);
     const issues: ValidationIssue[] = [];
     for (const [name, validation] of Object.entries({
       plan,
@@ -316,11 +261,8 @@ export function validateWorkflowRecordChain(input: {
       !report.ok
     )
       return { ok: false, issues };
-    const planId = workflowPlanIdentity(plan.value);
-    const workspaceId = workflowWorkspaceIdentity(workspace.value);
-    const authorizationId = workflowAuthorizationIdentity(authorization.value);
-    const executionId = workflowExecutionIdentity(execution.value);
-    const evidenceId = workflowEvidenceIdentity(evidence.value);
+    const planId = identifyValidated(plan);
+    const workspaceId = identifyValidated(workspace);
     if (!planId.ok || !workspaceId.ok || !authorizationId.ok || !executionId.ok || !evidenceId.ok)
       return failed({
         path: "$",
@@ -361,55 +303,56 @@ export function validateWorkflowRecordChain(input: {
       "$.report.candidateIdentity",
       report.value.candidateIdentity === evidence.value.candidateIdentity,
     );
+    if (authorization.value.decision === "denied") {
+      if (execution.value.status === "completed")
+        issue(issues, "$.execution.status", "denied execution cannot be completed");
+      const usage = execution.value.usage;
+      if (
+        usage.actions ||
+        usage.modelCalls ||
+        usage.commands ||
+        usage.commandTimeMs ||
+        usage.outputBytes
+      )
+        issue(issues, "$.execution.usage", "denied execution cannot record work or output");
+      if (evidence.value.candidateIdentity !== null)
+        issue(
+          issues,
+          "$.evidence.candidateIdentity",
+          "denied execution cannot produce a candidate",
+        );
+      if (evidence.value.checks.some(({ result }) => result.status !== "not_started"))
+        issue(issues, "$.evidence.checks", "denied execution cannot start verification checks");
+      if (
+        report.value.reviewIdentity !== null ||
+        report.value.gateIdentity !== null ||
+        report.value.diff !== "" ||
+        report.value.quality !== "unknown" ||
+        report.value.checks !== "incomplete" ||
+        report.value.enforcement === "eligible"
+      )
+        issue(issues, "$.report", "denied execution cannot report review or candidate results");
+    }
     const checkIds = new Set(plan.value.checks.map((check) => check.id));
     const configuredChecks = new Map(
       (authorization.value.verification?.checks ?? []).map((check) => [check.id, check]),
     );
-    for (const [id] of configuredChecks)
+    for (const id of configuredChecks.keys())
       if (!checkIds.has(id))
         issue(issues, "$.authorization.verification.checks", `unknown plan check "${id}"`);
-    for (const [i, check] of evidence.value.checks.entries()) {
-      if (!checkIds.has(check.id))
-        issue(issues, `$.evidence.checks[${i}].id`, "unknown plan check");
-      const configured = configuredChecks.get(check.id);
-      if (
-        !configured ||
-        configured.executable !== check.executable ||
-        configured.cwd !== check.cwd ||
-        configured.version !== check.version ||
-        configured.environmentIdentity !== check.environmentIdentity ||
-        configured.timeoutMs !== check.timeoutMs ||
-        configured.maxOutputBytes !== check.maxOutputBytes ||
-        configured.readPaths.length !== check.readPaths.length ||
-        configured.readPaths.some((path, index) => path !== check.readPaths[index]) ||
-        configured.args.length !== check.args.length ||
-        configured.args.some((arg, index) => arg !== check.args[index])
-      )
+    for (const [i, { spec }] of evidence.value.checks.entries()) {
+      const approved = configuredChecks.get(spec.id);
+      if (!approved || canonicalize(approved) !== canonicalize(spec))
         issue(
           issues,
-          `$.evidence.checks[${i}]`,
+          `$.evidence.checks[${i}].spec`,
           "check does not match the recorded verification configuration",
-        );
-      if (
-        (check.status === "passed" || check.status === "failed") &&
-        !authorization.value.commands.some(
-          (command) =>
-            command.executable === check.executable &&
-            command.cwd === check.cwd &&
-            command.args.length === check.args.length &&
-            command.args.every((arg, index) => arg === check.args[index]),
-        )
-      )
-        issue(
-          issues,
-          `$.evidence.checks[${i}]`,
-          "completed check command is not in the recorded authorization",
         );
     }
     const complete =
       evidence.value.checks.length === checkIds.size &&
       evidence.value.checks.every(
-        (check) => check.status === "passed" || check.status === "failed",
+        ({ result }) => result.status === "passed" || result.status === "failed",
       );
     if (report.value.checks === "complete" && !complete)
       issue(
@@ -429,8 +372,8 @@ export function validateWorkflowRecordChain(input: {
     if (
       report.value.enforcement === "eligible" &&
       evidence.value.checks.some(
-        (check) =>
-          check.status !== "passed" || check.version === null || check.environmentIdentity === null,
+        ({ result, spec }) =>
+          result.status !== "passed" || spec.version === null || spec.environmentIdentity === null,
       )
     )
       issue(
@@ -438,6 +381,17 @@ export function validateWorkflowRecordChain(input: {
         "$.report.enforcement",
         "failed, incomplete or unprovenanced checks cannot be eligible",
       );
-    return result(true as const, issues);
+    if (issues.length) return { ok: false, issues };
+    return {
+      ok: true,
+      value: {
+        plan: plan.value,
+        workspace: workspace.value,
+        authorization: authorization.value,
+        execution: execution.value,
+        evidence: evidence.value,
+        report: report.value,
+      },
+    };
   }, failed);
 }

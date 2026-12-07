@@ -1,5 +1,5 @@
-import type { CodeSide, CodeSourceRole } from "@lorelum/judge-protocol";
-import { byteIdentity, matchesPath, SourceCollector, sourceError, validRequest } from "./shared.js";
+import { byteIdentity, type CodeSide, type CodeSourceRole } from "@lorelum/judge-protocol";
+import { matchesPath, SourceCollector, sourceError, validRequest } from "./shared.js";
 import type { DirectTarget, SourceOptions, SourceReadRequest, SourceSession } from "./types.js";
 
 export async function collectDirectSource(

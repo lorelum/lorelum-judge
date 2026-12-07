@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import type { SandboxPort, SandboxRunRequest, SandboxRunResult } from "@lorelum/judge-runtime";
 import { rejectMountedSubtrees, validateToolchain } from "./host-validation.js";
 
@@ -17,7 +18,9 @@ function relativeDirectory(value: string, allowRoot: boolean): string {
     value.includes("\\") ||
     value.includes("\0") ||
     path.posix.isAbsolute(value) ||
-    value.split("/").some((part) => !part || part === "." || part === ".." || part === ".git")
+    value
+      .split("/")
+      .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
   ) {
     throw new Error(`Invalid sandbox relative directory: ${value}`);
   }
@@ -46,7 +49,8 @@ async function validateCopy(root: string, checkpoint: () => void): Promise<void>
     checkpoint();
     for (const name of await readdir(directory)) {
       checkpoint();
-      if (name === ".git") throw new Error("Git metadata cannot be exposed to the sandbox");
+      if (name.toLowerCase() === ".git")
+        throw new Error("Git metadata cannot be exposed to the sandbox");
       const entry = path.join(directory, name);
       const stat = await lstat(entry);
       checkpoint();
@@ -76,12 +80,8 @@ async function validate(request: SandboxRunRequest, checkpoint: () => void): Pro
   ) {
     throw new Error("Sandbox time and output limits must be positive safe integers");
   }
-  if (
-    !Array.isArray(request.readPaths) ||
-    request.readPaths.length !== 1 ||
-    request.readPaths[0] !== "."
-  ) {
-    throw new Error("bubblewrap requires explicit authorization to read the entire private copy");
+  if ("readPaths" in request) {
+    throw new Error("Unsupported readPaths: sandbox commands read the entire private copy");
   }
   if (
     !request.executable ||
@@ -114,6 +114,54 @@ async function validate(request: SandboxRunRequest, checkpoint: () => void): Pro
   }
 }
 
+// Bubblewrap's monitor reports exit-code only after a successful exec. Its
+// child-pid record alone only confirms that namespace setup has begun.
+async function readCommandExit(stream: Readable | null): Promise<number | null> {
+  if (stream === null) return null;
+  try {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of stream) {
+      bytes += chunk.length;
+      if (bytes > 16 * 1024) return null;
+      chunks.push(chunk);
+    }
+    const text = Buffer.concat(chunks, bytes).toString("utf8");
+    if (!text.endsWith("\n")) return null;
+    let started = false;
+    let exitCode: number | null = null;
+    for (const line of text.slice(0, -1).split("\n")) {
+      const record = JSON.parse(line);
+      if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+      if (Object.hasOwn(record, "child-pid")) {
+        const pid = record["child-pid"];
+        if (started || !Number.isSafeInteger(pid) || pid <= 0) return null;
+        started = true;
+      }
+      if (Object.hasOwn(record, "exit-code")) {
+        const code = record["exit-code"];
+        if (!started || exitCode !== null || !Number.isInteger(code) || code < 0 || code > 255)
+          return null;
+        exitCode = code;
+      }
+    }
+    return exitCode;
+  } catch {
+    // A broken stream or incomplete JSON cannot establish a command outcome.
+    return null;
+  }
+}
+
+function decodeOutput(chunks: Buffer[], budget: number) {
+  const text = Buffer.concat(chunks).toString("utf8");
+  const size = Buffer.byteLength(text);
+  if (size <= budget) return { text, size, truncated: false };
+  // Keep complete UTF-8 characters when a replacement character expanded the input.
+  const prefix = Buffer.from(text).subarray(0, budget);
+  const bounded = new TextDecoder("utf-8", { ignoreBOM: true }).decode(prefix, { stream: true });
+  return { text: bounded, size: Buffer.byteLength(bounded), truncated: true };
+}
+
 async function runChecked(
   request: SandboxRunRequest,
   deadline: number,
@@ -123,7 +171,10 @@ async function runChecked(
   checkpoint();
 
   // All bubblewrap options are constructed here, never from the command argv.
+  // FD 3 belongs to the bwrap monitor and is closed inside the sandbox.
   const options = [
+    "--json-status-fd",
+    "3",
     "--unshare-user",
     "--unshare-pid",
     "--unshare-net",
@@ -208,8 +259,11 @@ async function runChecked(
     const child = spawn("/usr/bin/bwrap", options, {
       detached: true,
       env: {},
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
     });
+    const monitor = child.stdio?.[3];
+    const commandExit = readCommandExit(monitor instanceof Readable ? monitor : null);
+    let launchError: Error | undefined;
     let stop: "cancelled" | "timed_out" | "truncated" | undefined;
     let used = 0;
     const stdout: Buffer[] = [];
@@ -235,8 +289,8 @@ async function runChecked(
         used += Math.min(chunk.length, Math.max(remaining, 0));
         if (chunk.length > remaining) terminate("truncated");
       };
-    child.stdout.on("data", capture(stdout));
-    child.stderr.on("data", capture(stderr));
+    child.stdout?.on("data", capture(stdout));
+    child.stderr?.on("data", capture(stderr));
     const abort = (): void => terminate("cancelled");
     request.signal.addEventListener("abort", abort, { once: true });
     let timer: NodeJS.Timeout | undefined;
@@ -251,19 +305,27 @@ async function runChecked(
     armDeadline();
     if (request.signal.aborted) abort();
     child.once("error", (error) => {
-      clearTimeout(timer);
-      request.signal.removeEventListener("abort", abort);
-      reject(error);
+      launchError = error;
     });
-    child.once("close", (exitCode) => {
+    child.once("close", (monitorExit, signal) => {
       clearTimeout(timer);
       request.signal.removeEventListener("abort", abort);
-      resolve({
-        status: stop ?? (exitCode === 0 ? "completed" : "failed"),
-        exitCode,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-      });
+      resolve(
+        commandExit.then((exitCode): SandboxRunResult => {
+          if (launchError) throw launchError;
+          const out = decodeOutput(stdout, request.maxOutputBytes);
+          const err = decodeOutput(stderr, request.maxOutputBytes - out.size);
+          const output = { stdout: out.text, stderr: err.text };
+          if (stop) return { status: stop, exitCode: null, ...output };
+          if (signal || exitCode === null || monitorExit !== exitCode) {
+            throw new Error("Bubblewrap did not confirm execution and exit of the sandbox command");
+          }
+          if (out.truncated || err.truncated) {
+            return { status: "truncated", exitCode: null, ...output };
+          }
+          return { status: "exited", exitCode, ...output };
+        }),
+      );
     });
   });
 }

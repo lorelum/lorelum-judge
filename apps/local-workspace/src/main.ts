@@ -46,7 +46,12 @@ const server = createWorkspaceServer({
 });
 console.log(`Local workspace: ${server.url}`);
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.once(signal, () => {
+  process.once(signal, async () => {
     server.stop();
-    process.exit(0);
+    try {
+      await session.close();
+    } catch {
+      console.error("Could not clean up the local workspace session");
+      process.exitCode = 1;
+    }
   });

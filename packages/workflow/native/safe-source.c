@@ -1,7 +1,9 @@
 #define _GNU_SOURCE
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/openat2.h>
 #include <linux/magic.h>
 #include <stdint.h>
@@ -13,7 +15,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-/* All output is provisional until this process exits successfully. */
+/* Replies are ordered. File bytes are provisional until the final 'A'. */
 static void fail(const char *what) {
   int e = errno;
   fprintf(stderr, "safe-source: %s: %s\n", what, strerror(e));
@@ -53,13 +55,34 @@ static int safe_path(const char *path) {
   return 1;
 }
 
-static uintmax_t number(const char *s) {
-  char *end;
-  if (!*s || *s == '-' || *s == '+') { errno = EINVAL; fail("identity"); }
-  errno = 0;
-  uintmax_t n = strtoumax(s, &end, 10);
-  if (errno || *end) { errno = EINVAL; fail("identity"); }
-  return n;
+/* EOF is clean only between requests. */
+static int receive(void *buffer, size_t length, int allow_eof) {
+  char *p = buffer;
+  while (length) {
+    ssize_t n = read(STDIN_FILENO, p, length);
+    if (n < 0 && errno == EINTR) continue;
+    if (!n && allow_eof && p == buffer) return 0;
+    if (n <= 0) { errno = EPIPE; fail("incomplete request"); }
+    p += n;
+    length -= (size_t)n;
+  }
+  return 1;
+}
+
+/* Wire integers are unsigned and big-endian, with no struct padding. */
+static uint32_t u32(const unsigned char *p) {
+  uint32_t n;
+  memcpy(&n, p, sizeof(n));
+  return be32toh(n);
+}
+
+static void reply(char kind, uint32_t mode, uint32_t size) {
+  unsigned char header[9] = { (unsigned char)kind };
+  mode = htobe32(mode);
+  size = htobe32(size);
+  memcpy(header + 1, &mode, 4);
+  memcpy(header + 5, &size, 4);
+  emit(header, sizeof(header));
 }
 
 static int unchanged(const struct stat *a, const struct stat *b) {
@@ -70,61 +93,13 @@ static int unchanged(const struct stat *a, const struct stat *b) {
     a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
-int main(int argc, char **argv) {
-  if ((argc != 3 && argc != 6) || argv[2][0] != '/' ||
-      (strcmp(argv[1], "root") && strcmp(argv[1], "read")) ||
-      (argc == 3) != (strcmp(argv[1], "root") == 0)) {
-    errno = EINVAL; fail("arguments");
-  }
-  int slash = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
-  if (slash < 0) fail("open filesystem root");
-  const char *root_path = argv[2][1] ? argv[2] + 1 : ".";
-  int root = open_beneath(slash, root_path, O_PATH | O_DIRECTORY | O_CLOEXEC,
+static int open_root(int slash, const char *path) {
+  return open_beneath(slash, path, O_PATH | O_DIRECTORY | O_CLOEXEC,
     RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
-  if (root < 0) fail("open project root");
-  close(slash);
-  struct stat root_stat;
-  if (fstat(root, &root_stat)) fail("stat project root");
-  if (argc == 3) {
-    char header[128];
-    int n = snprintf(header, sizeof(header), "R %ju %ju\n", (uintmax_t)root_stat.st_dev, (uintmax_t)root_stat.st_ino);
-    if (n < 0 || (size_t)n >= sizeof(header)) { errno = EOVERFLOW; fail("root header"); }
-    if (dup2(root, 3) < 0) fail("pin project root");
-    emit(header, (size_t)n);
-    char byte;
-    ssize_t nread;
-    do { nread = read(STDIN_FILENO, &byte, 1); } while (nread < 0 && errno == EINTR);
-    if (nread < 0) fail("root handoff");
-    if (nread != 1) { errno = EPIPE; fail("root handoff"); }
-    emit("A\n", 2);
-    do { nread = read(STDIN_FILENO, &byte, 1); } while (nread < 0 && errno == EINTR);
-    if (nread < 0) fail("root release");
-    return 0;
-  }
-  if ((uintmax_t)root_stat.st_dev != number(argv[3]) || (uintmax_t)root_stat.st_ino != number(argv[4])) {
-    errno = ESTALE; fail("project root changed");
-  }
-  struct stat pinned;
-  if (fstat(3, &pinned) || !S_ISDIR(pinned.st_mode) ||
-      pinned.st_dev != root_stat.st_dev || pinned.st_ino != root_stat.st_ino) {
-    errno = ESTALE; fail("pinned project root changed");
-  }
-  close(root);
-  root = 3;
-  if (!safe_path(argv[5])) { errno = EINVAL; fail("path"); }
-  int file = open_beneath(root, argv[5], O_PATH | O_CLOEXEC,
-    RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV);
-  if (file < 0) {
-    if (errno == ENOENT) { emit("M\n", 2); return 0; }
-    fail("open source");
-  }
-  struct stat path_stat, before, after;
-  if (fstat(file, &path_stat)) fail("stat source");
-  if (!S_ISREG(path_stat.st_mode) || path_stat.st_nlink != 1 || path_stat.st_size < 0) {
-    errno = EINVAL; fail("source is not a singly linked regular file");
-  }
-  /* Reopen the pinned regular inode through the kernel's procfs descriptor
-     portal, never by re-resolving the attacker-controlled source pathname. */
+}
+
+/* Reopen already-pinned regular inodes via the kernel's procfs portal. */
+static int open_descriptors(void) {
   int proc = open("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   struct statfs proc_stat;
   if (proc < 0 || fstatfs(proc, &proc_stat) || (unsigned long)proc_stat.f_type != PROC_SUPER_MAGIC) {
@@ -136,23 +111,28 @@ int main(int argc, char **argv) {
   int descriptors = open_beneath(proc, descriptors_path, O_PATH | O_DIRECTORY | O_CLOEXEC,
     RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV);
   if (descriptors < 0) fail("open proc descriptors");
+  close(proc);
+  return descriptors;
+}
+
+static void serve_file(int file, const struct stat *path_stat, int descriptors, uint32_t limit) {
+  struct stat before, after;
   char descriptor[32];
   int descriptor_len = snprintf(descriptor, sizeof(descriptor), "%d", file);
-  if (descriptor_len < 0 || (size_t)descriptor_len >= sizeof(descriptor)) { errno = EOVERFLOW; fail("descriptor"); }
+  if (descriptor_len < 0 || (size_t)descriptor_len >= sizeof(descriptor)) goto unavailable;
   int readable = openat(descriptors, descriptor, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-  if (readable < 0) fail("reopen pinned source");
-  close(descriptors);
-  close(proc);
+  if (readable < 0) goto unavailable;
   close(file);
   file = readable;
-  if (fstat(file, &before)) fail("stat reopened source");
-  if (!unchanged(&path_stat, &before) || !S_ISREG(before.st_mode) || before.st_nlink != 1) {
-    errno = ESTALE; fail("source changed before reading");
+  if (fstat(file, &before) || !unchanged(path_stat, &before)) goto unavailable;
+  uint32_t mode = (uint32_t)(before.st_mode & 0777);
+  if ((uintmax_t)before.st_size > limit) {
+    close(file);
+    reply('L', 0, 0);
+    return;
   }
-  char header[64];
-  int n = snprintf(header, sizeof(header), "F %u\n", (unsigned)(before.st_mode & 0777));
-  if (n < 0 || (size_t)n >= sizeof(header)) { errno = EOVERFLOW; fail("file header"); }
-  emit(header, (size_t)n);
+  /* From the first byte of the F frame, any error must terminate the session. */
+  reply('F', mode, (uint32_t)before.st_size);
   char buffer[65536];
   uintmax_t count = 0;
   for (;;) {
@@ -161,6 +141,7 @@ int main(int argc, char **argv) {
     if (read_count < 0) fail("read source");
     if (!read_count) break;
     count += (uintmax_t)read_count;
+    if (count > (uintmax_t)before.st_size) { errno = ESTALE; fail("source grew"); }
     emit(buffer, (size_t)read_count);
   }
   if (fstat(file, &after)) fail("restat source");
@@ -168,5 +149,76 @@ int main(int argc, char **argv) {
     errno = ESTALE; fail("source changed while reading");
   }
   if (close(file)) fail("close source");
+  emit("A", 1);
+  return;
+
+unavailable:
+  close(file);
+  reply('E', 0, 0);
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2 || argv[1][0] != '/') { errno = EINVAL; fail("arguments"); }
+  int slash = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (slash < 0) fail("open filesystem root");
+  const char *path = argv[1][1] ? argv[1] + 1 : ".";
+  int root = open_root(slash, path);
+  struct stat pinned;
+  if (root < 0 || fstat(root, &pinned)) fail("pin project root");
+  unsigned char hello[17] = { 'R' };
+  uint64_t dev = htobe64((uint64_t)pinned.st_dev), ino = htobe64((uint64_t)pinned.st_ino);
+  memcpy(hello + 1, &dev, 8);
+  memcpy(hello + 9, &ino, 8);
+  emit(hello, sizeof(hello));
+
+  int descriptors = -1;
+  unsigned char request[9];
+  char selected[PATH_MAX];
+  while (receive(request, sizeof(request), 1)) {
+    char op = (char)request[0];
+    uint32_t limit = u32(request + 1), size = u32(request + 5);
+    if ((op != 'F' && op != 'D' && op != 'V') || size >= sizeof(selected) ||
+        (op == 'V') != (size == 0) || limit > 256U * 1024U * 1024U) {
+      errno = EINVAL; fail("request");
+    }
+    receive(selected, size, 0);
+    selected[size] = '\0';
+    if (size && (memchr(selected, '\0', size) || !safe_path(selected))) {
+      reply('E', 0, 0);
+      continue;
+    }
+    /* F and D resolve only against the pin. V checks the name at operation boundaries. */
+    if (op == 'V') {
+      int current = open_root(slash, path);
+      struct stat identity;
+      if (current < 0 || fstat(current, &identity) || identity.st_dev != pinned.st_dev ||
+          identity.st_ino != pinned.st_ino) { errno = ESTALE; fail("project root changed"); }
+      close(current);
+      reply('V', 0, 0);
+      continue;
+    }
+
+    int file = open_beneath(root, selected, O_PATH | O_CLOEXEC,
+      RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV);
+    if (file < 0) {
+      reply(errno == ENOENT ? 'M' : 'E', 0, 0);
+      continue;
+    }
+    struct stat entry;
+    if (fstat(file, &entry)) {
+      close(file);
+      reply('E', 0, 0);
+    } else if (op == 'D') {
+      if (S_ISDIR(entry.st_mode)) reply('D', (uint32_t)(entry.st_mode & 07777), 0);
+      else reply('E', 0, 0);
+      close(file);
+    } else if (!S_ISREG(entry.st_mode) || entry.st_nlink != 1 || entry.st_size < 0) {
+      close(file);
+      reply('E', 0, 0);
+    } else {
+      if (descriptors < 0) descriptors = open_descriptors();
+      serve_file(file, &entry, descriptors, limit);
+    }
+  }
   return 0;
 }

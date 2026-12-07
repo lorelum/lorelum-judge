@@ -16,6 +16,8 @@ type State = {
   sessionId: string;
   sequence: number;
   model: { mode: string; recipient: string; selectionId?: string } | null;
+  planningRunning: boolean;
+  workspace: { identity: string } | null;
   plan: { identity: string; revision: number; status: string; eligible: boolean } | null;
   disclosure: {
     identity: string;
@@ -118,8 +120,123 @@ describe("local workspace session router", () => {
     const confirmed = await call(session, "planning.confirm", { identity, revision });
     expect(confirmed.state.plan?.eligible).toBe(true);
     expect(confirmed.state.execution.status).toBe("idle");
-    const rejected = await call(session, "planning.reject", {});
+    expect((await call(session, "planning.reject", { identity, revision: revision + 1 })).ok).toBe(
+      false,
+    );
+    const rejected = await call(session, "planning.reject", { identity, revision });
     expect(rejected.state.plan?.status).toBe("revoked");
+  });
+
+  test("a dismissed or invalid proposal can be retried; resolving one displayed conflict carries the other", async () => {
+    let calls = 0;
+    const sent: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const body = await request.json();
+        const content = body.messages[1].content;
+        sent.push(content);
+        const input = JSON.parse(content);
+        const conflicts = ["choice", "scope"].map((id) => ({
+          id,
+          description: id,
+          sourceIds: ["request"],
+        }));
+        const item = { id: "note", description: "Update the note", acceptanceIds: ["note"] };
+        const proposal = {
+          schema: "workflow-plan/v1",
+          id: input.id,
+          revision: input.revision,
+          sources: input.sources,
+          task: {
+            ...task,
+            acceptance: [
+              { id: "note", text: task.text, source: { origin: "user", ref: "request" } },
+            ],
+          },
+          goal: task.text,
+          scope: ["note.txt"],
+          steps: [item],
+          checks: [{ ...item, id: "verify" }],
+          nonGoals: [],
+          missing: [],
+          conflicts: input.revision === 1 ? conflicts : [],
+        };
+        return Response.json({
+          choices: [{ message: { content: ++calls === 1 ? "invalid" : JSON.stringify(proposal) } }],
+        });
+      },
+    });
+    const session = new SessionRouter();
+    const generate = async (preview: Response) => {
+      expect(preview.ok).toBe(true);
+      const payload = { identity: preview.state.disclosure!.identity };
+      expect((await call(session, "planning.authorize", payload)).ok).toBe(true);
+      return call(session, "planning.generate", payload);
+    };
+    try {
+      await call(session, "model.configure", {
+        endpoint: `${server.url}v1`,
+        model: "planner",
+        apiKey: "",
+      });
+      await call(session, "planning.create", { id: "plan", inputs: { task, sources } });
+      const first = await call(session, "planning.preview", {});
+      const stop = session.subscribe((event) => {
+        const state = session.snapshot() as State;
+        if (validateWorkflowSessionEvent(event).ok && state.planningRunning)
+          void call(session, "planning.stop", {});
+      });
+      expect((await generate(first)).ok).toBe(false);
+      stop();
+      expect(calls).toBe(0);
+      const invalid = await generate(await call(session, "planning.preview", {}));
+      expect(invalid.ok).toBe(false);
+      expect(invalid.state).toMatchObject({ planningRunning: false, disclosure: null });
+      const draft = await generate(await call(session, "planning.preview", {}));
+      expect(draft.ok).toBe(true);
+      const plan = draft.state.plan!;
+      expect(
+        (
+          await call(session, "planning.confirm", {
+            identity: plan.identity,
+            revision: plan.revision,
+          })
+        ).ok,
+      ).toBe(false);
+      const resolution = {
+        planId: "plan",
+        revision: plan.revision,
+        planIdentity: plan.identity,
+        conflictIds: ["choice"],
+      };
+      expect(
+        (
+          await call(session, "planning.preview", {
+            instructions: "Use choice A",
+            resolution: { ...resolution, revision: 99 },
+          })
+        ).ok,
+      ).toBe(false);
+      const revised = await generate(
+        await call(session, "planning.preview", { instructions: "Use choice A", resolution }),
+      );
+      expect(revised.ok).toBe(true);
+      expect(revised.state.plan).toMatchObject({
+        plan: { conflicts: [{ id: "scope" }] },
+        eligible: false,
+        resolvedBy: { action: "resolve", conflictIds: ["choice"], planIdentity: plan.identity },
+      });
+      expect(JSON.parse(sent.at(-1)!)).toMatchObject({
+        resolution: { planIdentity: plan.identity, conflictIds: ["choice"] },
+      });
+      expect(sent.at(-1)).not.toContain("hostDecisionRef");
+      expect(calls).toBe(3);
+    } finally {
+      await session.close();
+      server.stop(true);
+    }
   });
 
   test("a changed model invalidates a pending disclosure and an approved plan", async () => {
@@ -144,7 +261,7 @@ describe("local workspace session router", () => {
       throw new Error("observer must not interrupt");
     });
     const unsubscribe = session.subscribe((event) => events.push(event));
-    await createPlan(session);
+    const state = await createPlan(session);
     unsubscribe();
     expect(events.length).toBeGreaterThan(0);
     expect(events.every((event) => validateWorkflowSessionEvent(event).ok)).toBe(true);
@@ -152,7 +269,10 @@ describe("local workspace session router", () => {
     expect(JSON.stringify(events)).not.toContain("new text");
     expect(JSON.stringify(events)).not.toContain("Keep it focused");
     const count = events.length;
-    await call(session, "planning.reject", {});
+    await call(session, "planning.reject", {
+      identity: state.plan!.identity,
+      revision: state.plan!.revision,
+    });
     expect(events).toHaveLength(count);
   });
 
@@ -295,11 +415,10 @@ describe("local workspace session router", () => {
       id: "plan",
       inputs: { task, sources: [{ ...sources[0], [secret]: "hidden in a property name" }] },
     });
-    expect(created.ok).toBe(true);
-    const preview = await call(session, "planning.preview", {});
-    expect(preview.ok).toBe(false);
-    expect(preview.error?.message).toBe("Credential disclosure refused");
-    expect(JSON.stringify([created, preview])).not.toContain(secret);
+    expect(created.ok).toBe(false);
+    expect(created.state.plan).toBeNull();
+    expect(created.state.disclosure).toBeNull();
+    expect(JSON.stringify(created)).not.toContain(secret);
   });
 
   test("checks each URL decoding stage without rejecting valid percent escapes", async () => {
@@ -376,6 +495,16 @@ describe("local workspace session router", () => {
       expect(changed.state.plan?.eligible).toBe(false);
       expect(changed.state.disclosure).toBeNull();
       expect(changed.state.chat.messages).toEqual([]);
+      expect(changed.state).toMatchObject({
+        chatTurns: [
+          {
+            userText: "hello",
+            reply: "response with [redacted]",
+            status: "completed",
+            progress: { modelRequests: 1, operations: [{ kind: "model", status: "completed" }] },
+          },
+        ],
+      });
       expect(JSON.stringify(changed)).not.toContain(oldKey);
       expect(JSON.stringify(changed)).not.toContain(newKey);
       expect(
@@ -1149,6 +1278,16 @@ describe("local workspace session router", () => {
     expect(cancelled?.state.suggestions.status).toBe("cancelled");
     expect(cancelled?.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
     expect(cancelled?.state.executionDisclosure).toBeNull();
+    expect(cancelled?.state).toMatchObject({
+      reviewTurns: [
+        {
+          userText: "const x = 1;",
+          evaluation: { status: "cancelled" },
+          suggestions: { status: "cancelled" },
+          progress: { operations: [] },
+        },
+      ],
+    });
     expect((await call(session, "evaluation.cancel", {})).ok).toBe(false);
     unsubscribe();
   });
@@ -1190,6 +1329,15 @@ describe("local workspace session router", () => {
       expect(result.suggestions.issues).toMatchObject([{ code: "evaluation_unusable" }]);
       expect(JSON.stringify(result)).toContain("HTTP 503");
       expect(JSON.stringify(result)).not.toContain("private provider review failure");
+      expect(result).toMatchObject({
+        reviewTurns: [
+          {
+            kind: "evaluation",
+            evaluation: { text: result.evaluation.text },
+            progress: { operations: [{ kind: "model", status: "failed", httpStatus: 503 }] },
+          },
+        ],
+      });
       const planning = await call(session, "planning.fromEvaluation", {
         id: "plan",
         text: "Fix the issues",
@@ -1492,6 +1640,7 @@ linux("real workspace authorization", () => {
             (await call(session, "execution.disclosure.allow", { identity: seen[0] })).ok,
           ).toBe(false);
         } finally {
+          await session.close();
           await rm(root, { recursive: true, force: true });
         }
       }
@@ -1575,6 +1724,12 @@ linux("real workspace authorization", () => {
           ],
         },
       };
+      const invalidProposal = await call(session, "execution.propose", {
+        ...proposalInput,
+        permission: { ...proposalInput.permission, planRevision: plan.plan!.revision + 1 },
+      });
+      expect(invalidProposal.ok).toBe(false);
+      expect(invalidProposal.state.execution.proposal).toBeNull();
       const proposal = await call(session, "execution.propose", proposalInput);
       expect(proposal.ok).toBe(true);
       const proposed = proposal.state.execution.proposal as { identity: string };
@@ -1597,6 +1752,13 @@ linux("real workspace authorization", () => {
       expect(reconfigured.state.execution.proposal).toBeNull();
       expect(reconfigured.state.plan?.eligible).toBe(false);
       expect((await call(session, "execution.run", {})).ok).toBe(false);
+      expect(reconfigured.state.workspace).toBeNull();
+      const rediscovered = await call(session, "workspace.discover", {
+        root,
+        exclusions: [{ path: "secret.txt", reason: "private" }],
+      });
+      expect(rediscovered.ok).toBe(true);
+      proposalInput.permission.workspaceIdentity = rediscovered.state.workspace!.identity;
       const restored = await createPlan(session);
       await call(session, "planning.confirm", {
         identity: restored.plan!.identity,
@@ -1658,8 +1820,9 @@ linux("real workspace authorization", () => {
       expect(terminalSnapshot?.sequence).toBe(final.sequence);
       expect(terminalSnapshot?.execution.result.report.checks).toBe("complete");
       expect(terminalSnapshot?.execution.status).toBe("completed");
-      if (final.execution.result.workspaceRoot)
-        await rm(final.execution.result.workspaceRoot, { recursive: true, force: true });
+      expect(final.execution.result.evidence).toMatchObject({
+        checks: [{ spec: { id: "check" }, result: { status: "passed", exitCode: 0 } }],
+      });
       const refreshed = await call(session, "workspace.discover", {
         root,
         exclusions: [{ path: "secret.txt", reason: "private" }],
@@ -1707,12 +1870,16 @@ linux("real workspace authorization", () => {
       unsubscribe();
       expect(stopped.execution.status).toBe("cancelled");
       expect(stopped.execution.result.report.checks).toBe("complete");
-      if (stopped.execution.result.workspaceRoot)
-        await rm(stopped.execution.result.workspaceRoot, { recursive: true, force: true });
+      await session.close();
+      for (const candidate of [
+        final.execution.result.workspaceRoot,
+        stopped.execution.result.workspaceRoot,
+      ])
+        if (candidate) expect(await Bun.file(join(candidate, "note.txt")).exists()).toBe(false);
       expect(await readFile(join(root, "note.txt"), "utf8")).toBe("dirty");
       expect(await readFile(join(root, "secret.txt"), "utf8")).toBe("private");
     } finally {
-      await call(session, "workspace.discover", { root: "relative", exclusions: [] });
+      await session.close();
       await rm(root, { recursive: true, force: true });
     }
   }, 240000);

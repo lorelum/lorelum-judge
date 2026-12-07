@@ -37,7 +37,6 @@ async function fixture(): Promise<SandboxRunRequest> {
   await writeFile(path.join(root, "readonly", "file"), "original");
   return {
     root,
-    readPaths: ["."],
     writablePaths: ["allowed"],
     cwd: ".",
     executable: "/usr/bin/bash",
@@ -50,6 +49,42 @@ async function fixture(): Promise<SandboxRunRequest> {
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("bubblewrap isolation", () => {
+  test("reports the exit code of a command that ran and failed", async () => {
+    const request = await fixture();
+    const result = await createBubblewrapSandbox().run({ ...request, args: ["-c", "exit 1"] });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(1);
+  }, 60000);
+
+  test("decoded output stays within the shared byte budget on invalid UTF-8", async () => {
+    const request = await fixture();
+    const result = await createBubblewrapSandbox().run({
+      ...request,
+      args: ["-c", String.raw`printf ok; printf '\377' >&2`],
+      maxOutputBytes: 3,
+    });
+    expect(result.status).toBe("truncated");
+    expect(result.stdout).toBe("ok");
+    expect(result.stderr).toBe("");
+  }, 60000);
+
+  test("reports a signalled command using the monitor's shell exit code", async () => {
+    const request = await fixture();
+    const result = await createBubblewrapSandbox().run({
+      ...request,
+      args: ["-c", "kill -TERM $$"],
+    });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(143);
+  }, 60000);
+
+  test("rejects when bubblewrap cannot exec the requested program", async () => {
+    const request = await fixture();
+    await expect(
+      createBubblewrapSandbox().run({ ...request, executable: "/work/missing-program" }),
+    ).rejects.toThrow("did not confirm execution");
+  }, 60000);
+
   test("creates each required namespace and drops capabilities and host environment", async () => {
     const request = await fixture();
     const names = ["user", "mnt", "pid", "net", "ipc", "uts"];
@@ -61,7 +96,7 @@ linux("bubblewrap isolation", () => {
         "for n in user mnt pid net ipc uts; do /usr/bin/readlink /proc/self/ns/$n; done; /usr/bin/cat /proc/self/status; /usr/bin/env",
       ],
     });
-    expect(result.status).toBe("completed");
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     const lines = result.stdout.split("\n");
     for (let index = 0; index < names.length; index++) {
       expect(lines[index]).toMatch(new RegExp(`^${names[index]}:\\[\\d+\\]$`));
@@ -118,7 +153,7 @@ linux("bubblewrap isolation", () => {
         ...hidden,
       ],
     });
-    expect(result.status).toBe("completed");
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
   }, 60000);
 
   test("allows only approved writes and hides host files from children", async () => {
@@ -133,7 +168,7 @@ linux("bubblewrap isolation", () => {
         `echo ok > /work/allowed/file; (echo bad > /work/readonly/file) 2>/dev/null && exit 21; /usr/bin/ln -s '${secret}/secret' /work/allowed/link; /usr/bin/test ! -e /work/allowed/link || exit 22; /usr/bin/cat /work/allowed/file`,
       ],
     });
-    expect(result.status).toBe("completed");
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     expect(result.stdout.trim()).toBe("ok");
     expect(await readFile(path.join(request.root, "readonly", "file"), "utf8")).toBe("original");
   }, 60000);
@@ -153,19 +188,31 @@ linux("bubblewrap isolation", () => {
           `/usr/bin/test -x /usr/bin/unshare || exit 30; (/usr/bin/bash -c 'echo hello > /dev/tcp/127.0.0.1/${address.port}') 2>/dev/null && exit 31; /usr/bin/unshare -Ur /usr/bin/true 2>/dev/null && exit 32; exit 0`,
         ],
       });
-      expect(result.status).toBe("completed");
+      expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     } finally {
       server.close();
     }
   }, 60000);
 
+  test("rejects legacy read restrictions before running a command", async () => {
+    const request = { ...(await fixture()), readPaths: ["readonly"] };
+    await expect(createBubblewrapSandbox().run(request)).rejects.toThrow("Unsupported readPaths");
+  });
+
+  test("rejects mixed-case Git metadata in the copy and requested directories", async () => {
+    const request = await fixture();
+    await mkdir(path.join(request.root, "allowed", ".GiT"));
+    const sandbox = createBubblewrapSandbox();
+    await expect(sandbox.run({ ...request, cwd: "allowed/.GiT" })).rejects.toThrow(
+      "Invalid sandbox relative directory",
+    );
+    await expect(sandbox.run(request)).rejects.toThrow("Git metadata");
+  });
+
   test("rejects links, traversal and bwrap option injection", async () => {
     const request = await fixture();
     const sandbox = createBubblewrapSandbox();
     await expect(sandbox.run({ ...request, cwd: "../" })).rejects.toThrow();
-    await expect(sandbox.run({ ...request, readPaths: ["readonly"] })).rejects.toThrow(
-      "entire private copy",
-    );
     await expect(sandbox.run({ ...request, writablePaths: ["../etc"] })).rejects.toThrow();
     await expect(sandbox.run({ ...request, executable: "--bind" })).rejects.toThrow();
     await symlink("/etc", path.join(request.root, "allowed", "escape"));
@@ -229,7 +276,7 @@ linux("bubblewrap isolation", () => {
     directories.push(source, target);
     await mkdir(path.join(source, "copy"), { mode: 0o700 });
     const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/index.ts")).href;
-    const code = `import {createBubblewrapSandbox} from ${JSON.stringify(moduleUrl)}; try { await createBubblewrapSandbox().run({root:process.env.ROOT,readPaths:["."],writablePaths:["allowed"],cwd:".",executable:"/usr/bin/true",args:[],timeoutMs:10000,maxOutputBytes:1000,signal:new AbortController().signal}); process.exit(1); } catch (error) { if (!String(error).includes(process.env.TARGET)) { console.error(error); process.exit(2); } }`;
+    const code = `import {createBubblewrapSandbox} from ${JSON.stringify(moduleUrl)}; try { await createBubblewrapSandbox().run({root:process.env.ROOT,writablePaths:["allowed"],cwd:".",executable:"/usr/bin/true",args:[],timeoutMs:10000,maxOutputBytes:1000,signal:new AbortController().signal}); process.exit(1); } catch (error) { if (!String(error).includes(process.env.TARGET)) { console.error(error); process.exit(2); } }`;
     const cases: ReadonlyArray<readonly [string, string]> = [
       [target, target],
       [path.join(request.root, "allowed"), request.root],
@@ -295,6 +342,7 @@ linux("bubblewrap isolation", () => {
       ],
     });
     expect(result.status).toBe("timed_out");
+    expect(result.exitCode).toBeNull();
     expect(await Bun.file(path.join(request.root, "allowed", "started")).exists()).toBe(true);
     await writeFile(path.join(request.root, "allowed", "gate"), "release");
     // Real time is essential to exercise cleanup of a separate Linux process.
@@ -324,6 +372,7 @@ linux("bubblewrap isolation", () => {
     await watcher.return?.();
     const cancelled = await pending;
     expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.exitCode).toBeNull();
     expect(await Bun.file(path.join(request.root, "allowed", "started")).exists()).toBe(true);
     await writeFile(path.join(request.root, "allowed", "gate"), "release");
     // Real time is essential to exercise cleanup of a separate Linux process.
@@ -335,6 +384,7 @@ linux("bubblewrap isolation", () => {
       args: ["-c", "while :; do echo 1234567890; done"],
     });
     expect(truncated.status).toBe("truncated");
+    expect(truncated.exitCode).toBeNull();
     expect(
       Buffer.byteLength(truncated.stdout) + Buffer.byteLength(truncated.stderr),
     ).toBeLessThanOrEqual(64);

@@ -4,7 +4,7 @@
   "title": "WorkflowWorkspace",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "sourceIdentity", "gitIdentity", "rootIdentity", "files"],
+  "required": ["schema", "sourceIdentity", "gitIdentity", "rootIdentity", "directories", "files"],
   "properties": {
     "schema": { "const": "workflow-workspace/v1" },
     "sourceIdentity": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
@@ -16,6 +16,18 @@
       "properties": {
         "dev": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
         "ino": { "type": "string", "pattern": "^(0|[1-9][0-9]*)$" }
+      }
+    },
+    "directories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "mode"],
+        "properties": {
+          "path": { "$ref": "#/definitions/entryPath" },
+          "mode": { "type": "integer", "minimum": 0, "maximum": 4095 }
+        }
       }
     },
     "files": {
@@ -32,8 +44,31 @@
           "contentIdentity",
           "mode"
         ],
+        "if": { "properties": { "excluded": { "const": true } } },
+        "then": {
+          "properties": {
+            "exclusionReason": { "type": "string" },
+            "status": { "const": "unknown" },
+            "contentIdentity": { "type": "null" },
+            "mode": { "type": "null" }
+          }
+        },
+        "else": {
+          "properties": {
+            "exclusionReason": { "type": "null" },
+            "source": { "not": { "const": "unknown" } },
+            "status": { "not": { "const": "unknown" } }
+          },
+          "if": { "properties": { "status": { "const": "present" } } },
+          "then": {
+            "properties": { "contentIdentity": { "type": "string" }, "mode": { "type": "integer" } }
+          },
+          "else": {
+            "properties": { "contentIdentity": { "type": "null" }, "mode": { "type": "null" } }
+          }
+        },
         "properties": {
-          "path": { "type": "string", "minLength": 1 },
+          "path": { "$ref": "#/definitions/entryPath" },
           "source": { "enum": ["committed", "modified", "untracked", "unknown"] },
           "excluded": { "type": "boolean" },
           "exclusionReason": { "type": ["string", "null"], "minLength": 1 },
@@ -42,6 +77,20 @@
           "mode": { "type": ["integer", "null"], "minimum": 0, "maximum": 511 }
         }
       }
+    }
+  },
+  "definitions": {
+    "entryPath": {
+      "description": "Normalized relative POSIX path with no empty, dot or parent components.",
+      "type": "string",
+      "minLength": 1,
+      "not": { "pattern": "(^|/)\\.{0,2}(/|$)|[\\\\\\u0000]" }
+    },
+    "relativePath": { "anyOf": [{ "const": "." }, { "$ref": "#/definitions/entryPath" }] },
+    "paths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/definitions/relativePath" }
     }
   }
 }
