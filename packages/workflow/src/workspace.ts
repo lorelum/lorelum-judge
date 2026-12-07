@@ -4,7 +4,13 @@ import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
-import { readSafeSource, type SafeSourceRoot, safeSourceRoot } from "./safe-source.js";
+import { applyDirectoryModes } from "./frozen-candidate.js";
+import {
+  readSafeDirectoryMode,
+  readSafeSource,
+  type SafeSourceRoot,
+  safeSourceRoot,
+} from "./safe-source.js";
 
 /** A review item, not an authorization to disclose or execute anything. */
 export interface WorkspaceCandidate {
@@ -17,12 +23,18 @@ export interface WorkspaceCandidate {
   readonly size: number | null;
 }
 
+export interface CandidateDirectory {
+  readonly path: string;
+  readonly mode: number;
+}
+
 export interface WorkspaceCandidateReview {
   readonly root: string;
   readonly rootIdentity: { readonly dev: string; readonly ino: string };
   readonly gitIdentity: string;
   readonly identity: string;
   readonly candidates: readonly WorkspaceCandidate[];
+  readonly directories: readonly CandidateDirectory[];
 }
 const sourceRoots = new WeakMap<WorkspaceCandidateReview, SafeSourceRoot>();
 
@@ -266,6 +278,18 @@ export async function discoverWorkspace(
     }
     for (const path of excluded.keys())
       if (!paths.includes(path)) throw new Error(`Excluded path is not a candidate: ${path}`);
+    // Stay within the reviewed Git paths. A deleted tracked file may leave an empty parent.
+    const parents = new Set<string>();
+    for (const item of candidates) {
+      if (item.status === "excluded") continue;
+      for (let end = item.path.indexOf("/"); end >= 0; end = item.path.indexOf("/", end + 1))
+        parents.add(item.path.slice(0, end));
+    }
+    const directories: CandidateDirectory[] = [];
+    for (const path of [...parents].sort()) {
+      const mode = await readSafeDirectoryMode(absolute, path, rootHandle, signal);
+      if (mode !== null) directories.push({ path, mode });
+    }
     const finalRoot = await safeSourceRoot(absolute, signal);
     try {
       if (finalRoot.dev !== rootIdentity.dev || finalRoot.ino !== rootIdentity.ino)
@@ -281,6 +305,7 @@ export async function discoverWorkspace(
       rootIdentity,
       gitIdentity,
       candidates,
+      directories,
     });
     if (!identity.ok) throw new Error("Unable to identify workspace candidates");
     const review = {
@@ -289,6 +314,7 @@ export async function discoverWorkspace(
       gitIdentity,
       identity: identity.identity,
       candidates,
+      directories,
     };
     sourceRoots.set(review, rootHandle);
     return review;
@@ -324,6 +350,10 @@ export async function createWorkspaceSnapshot(
   try {
     if (destination === captured.root || destination.startsWith(`${captured.root}${sep}`))
       throw new Error("Private snapshot must be outside the original project");
+    for (const directory of current.directories) {
+      guard();
+      await mkdir(join(destination, directory.path), { mode: 0o700 });
+    }
     for (const item of current.candidates) {
       guard();
       if (item.status !== "present") continue;
@@ -337,7 +367,6 @@ export async function createWorkspaceSnapshot(
       )
         throw new Error(`Workspace changed after review: ${item.path}`);
       const target = join(destination, item.path);
-      await mkdir(resolve(target, ".."), { recursive: true, mode: 0o700 });
       guard();
       await writeFile(target, file.data, {
         flag: "wx",
@@ -357,6 +386,7 @@ export async function createWorkspaceSnapshot(
     } finally {
       await closeWorkspaceReview(finalReview);
     }
+    await applyDirectoryModes(destination, current.directories, guard);
     return destination;
   } catch (error) {
     await rm(destination, { recursive: true, force: true });

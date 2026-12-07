@@ -15,4 +15,6 @@
 - [x] 对真实项目验证修改、独立检查和权限、版本、冲突拒绝。
 - [x] 实测文件、网络、子进程越权及超时/撤销清理。
 - [x] 运行 frozen install、OpenSpec strict、完整 validate 及适用 runtime conformance。
-- [x] 固定最终 commit 独立审查，记录发现和处理结果。
+- [x] 历史提交 `56c0794` 已完成独立复核，发现和处理记录见 PR 正文。
+
+当前提交的独立审查以 [PR #67 正文](https://github.com/lorelum/lorelum-judge/pull/67) 中的固定 SHA 与实际复核结果为准。

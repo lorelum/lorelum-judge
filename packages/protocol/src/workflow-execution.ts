@@ -1,3 +1,4 @@
+import type { ValidateFunction } from "ajv";
 import type { WorkflowAuthorization } from "./generated/workflow-authorization.js";
 import type { WorkflowEvidence } from "./generated/workflow-evidence.js";
 import type { WorkflowExecution } from "./generated/workflow-execution.js";
@@ -31,7 +32,21 @@ export type {
   WorkflowWorkspace,
 };
 
+/** Proposed authorization record before the host makes its decision. */
+export type WorkflowPermission = Omit<WorkflowAuthorization, "decision" | "decisionRef">;
+
 const checkAuthorization = compileSchema<WorkflowAuthorization>(authorizationSchema);
+const {
+  decision: _decision,
+  decisionRef: _decisionRef,
+  ...permissionProperties
+} = authorizationSchema.properties;
+const checkPermission = compileSchema<WorkflowPermission>({
+  ...authorizationSchema,
+  $id: "urn:lorelum:judge:workflow-permission:v1",
+  required: authorizationSchema.required.filter((key) => Object.hasOwn(permissionProperties, key)),
+  properties: permissionProperties,
+});
 const checkEvidence = compileSchema<WorkflowEvidence>(evidenceSchema);
 const checkExecution = compileSchema<WorkflowExecution>(executionSchema);
 const checkReport = compileSchema<WorkflowReport>(reportSchema);
@@ -60,12 +75,22 @@ export function validateWorkflowWorkspace(input: unknown): ValidationResult<Work
     const value = snapshot(input);
     if (!checkWorkspace(value)) return { ok: false, issues: schemaIssues(checkWorkspace.errors) };
     const issues: ValidationIssue[] = [];
+    const directories = new Set<string>();
+    value.directories.forEach((directory, i) => {
+      if (!relativePath(directory.path) || directory.path === ".")
+        issue(issues, `$.directories[${i}].path`, "expected a normalized relative directory path");
+      if (directories.has(directory.path))
+        issue(issues, `$.directories[${i}].path`, "duplicate directory path");
+      directories.add(directory.path);
+    });
     const paths = new Set<string>();
     value.files.forEach((file, i) => {
       if (!relativePath(file.path) || file.path === ".")
         issue(issues, `$.files[${i}].path`, "expected a normalized relative file path");
       if (paths.has(file.path)) issue(issues, `$.files[${i}].path`, "duplicate path");
       paths.add(file.path);
+      if (file.status === "present" && directories.has(file.path))
+        issue(issues, `$.files[${i}].path`, "a present file and directory cannot share a path");
       if (file.excluded) {
         if (
           file.exclusionReason === null ||
@@ -100,10 +125,20 @@ export function validateWorkflowWorkspace(input: unknown): ValidationResult<Work
 export function validateWorkflowAuthorization(
   input: unknown,
 ): ValidationResult<WorkflowAuthorization> {
-  return guarded<ValidationResult<WorkflowAuthorization>>(() => {
+  return validatePermissionRecord(input, checkAuthorization);
+}
+
+export function validateWorkflowPermission(input: unknown): ValidationResult<WorkflowPermission> {
+  return validatePermissionRecord(input, checkPermission);
+}
+
+function validatePermissionRecord<T extends WorkflowPermission>(
+  input: unknown,
+  check: ValidateFunction<T>,
+): ValidationResult<T> {
+  return guarded<ValidationResult<T>>(() => {
     const value = snapshot(input);
-    if (!checkAuthorization(value))
-      return { ok: false, issues: schemaIssues(checkAuthorization.errors) };
+    if (!check(value)) return { ok: false, issues: schemaIssues(check.errors) };
     const issues: ValidationIssue[] = [];
     for (const key of ["readPaths", "writePaths", "writablePaths", "commandReadPaths"] as const)
       value[key].forEach((path, i) => {
@@ -217,8 +252,8 @@ export function validateWorkflowEvidence(input: unknown): ValidationResult<Workf
         issue(issues, `$.checks[${i}].cwd`, "expected a normalized relative path");
       if (check.status === "passed" && check.exitCode !== 0)
         issue(issues, `$.checks[${i}].exitCode`, "passed check requires exit code zero");
-      if (check.status === "failed" && check.exitCode === 0)
-        issue(issues, `$.checks[${i}].exitCode`, "failed check cannot have exit code zero");
+      if (check.status === "failed" && (check.exitCode === null || check.exitCode === 0))
+        issue(issues, `$.checks[${i}].exitCode`, "failed check requires a nonzero exit code");
       if (
         check.status === "not_started" &&
         (check.exitCode !== null || check.stdout !== "" || check.stderr !== "")
@@ -361,6 +396,36 @@ export function validateWorkflowRecordChain(input: {
       "$.report.candidateIdentity",
       report.value.candidateIdentity === evidence.value.candidateIdentity,
     );
+    if (authorization.value.decision === "denied") {
+      if (execution.value.status === "completed")
+        issue(issues, "$.execution.status", "denied execution cannot be completed");
+      const usage = execution.value.usage;
+      if (
+        usage.actions ||
+        usage.modelCalls ||
+        usage.commands ||
+        usage.commandTimeMs ||
+        usage.outputBytes
+      )
+        issue(issues, "$.execution.usage", "denied execution cannot record work or output");
+      if (evidence.value.candidateIdentity !== null)
+        issue(
+          issues,
+          "$.evidence.candidateIdentity",
+          "denied execution cannot produce a candidate",
+        );
+      if (evidence.value.checks.some((check) => check.status !== "not_started"))
+        issue(issues, "$.evidence.checks", "denied execution cannot start verification checks");
+      if (
+        report.value.reviewIdentity !== null ||
+        report.value.gateIdentity !== null ||
+        report.value.diff !== "" ||
+        report.value.quality !== "unknown" ||
+        report.value.checks !== "incomplete" ||
+        report.value.enforcement === "eligible"
+      )
+        issue(issues, "$.report", "denied execution cannot report review or candidate results");
+    }
     const checkIds = new Set(plan.value.checks.map((check) => check.id));
     const configuredChecks = new Map(
       (authorization.value.verification?.checks ?? []).map((check) => [check.id, check]),

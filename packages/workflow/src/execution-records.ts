@@ -1,6 +1,14 @@
-import type { WorkflowPlan } from "@lorelum/judge-protocol";
+import type {
+  Identity,
+  WorkflowAuthorization,
+  WorkflowEvidence,
+  WorkflowPermission,
+  WorkflowPlan,
+  WorkflowWorkspace,
+} from "@lorelum/judge-protocol";
 import {
   identityOf,
+  validateWorkflowPermission,
   validateWorkflowRecordChain,
   workflowAuthorizationIdentity,
   workflowEvidenceIdentity,
@@ -31,35 +39,24 @@ export function captureVerificationRecord(
   if (!result.ok) throw new Error("Cannot identify review configuration");
   return {
     schema: "workflow-verification/v1",
-    checks: structuredClone(input.checks),
+    checks: input.checks,
     reviewConfigurationIdentity: result.identity,
   };
 }
 
-/** Produce protocol records only from actual host decisions and collected evidence. */
-export function createExecutionRecords(input: {
-  readonly plan: WorkflowPlan;
-  readonly workspace: WorkspaceCandidateReview;
-  readonly permission: ExecutionPermission;
-  readonly decisionRef: string;
-  readonly verification?: VerificationConfiguration;
-  readonly verificationRecord?: ApprovedVerificationRecord;
-  readonly evidence?: EvidenceReviewResult;
-  readonly status: "completed" | "failed" | "cancelled" | "timed_out";
-  readonly stopReason: string;
-  readonly usage: ExecutionUsage;
-  readonly diff: string;
-  readonly reviewIdentity: string | null;
-  readonly gateIdentity: string | null;
-  readonly quality: "pass" | "fail" | "unknown";
-  readonly unknowns: readonly string[];
-}) {
-  const workspace = {
+export interface CapturedWorkspace {
+  readonly workspace: WorkflowWorkspace;
+  readonly identity: Identity;
+}
+
+export function captureWorkspaceRecord(review: WorkspaceCandidateReview): CapturedWorkspace {
+  const workspace: WorkflowWorkspace = {
     schema: "workflow-workspace/v1",
-    sourceIdentity: input.workspace.identity,
-    gitIdentity: input.workspace.gitIdentity,
-    rootIdentity: input.workspace.rootIdentity,
-    files: input.workspace.candidates.map((item) => ({
+    sourceIdentity: review.identity,
+    gitIdentity: review.gitIdentity,
+    rootIdentity: review.rootIdentity,
+    directories: review.directories.map(({ path, mode }) => ({ path, mode })),
+    files: review.candidates.map((item) => ({
       path: item.path,
       source: item.origin,
       excluded: item.status === "excluded",
@@ -72,38 +69,54 @@ export function createExecutionRecords(input: {
   const workspaceId = workflowWorkspaceIdentity(workspace);
   if (!workspaceId.ok)
     throw new Error(`Invalid workspace record: ${JSON.stringify(workspaceId.issues)}`);
-  const verification = input.verificationRecord ?? null;
+  return { workspace, identity: workspaceId.identity };
+}
+
+export function capturePermissionRecord(
+  permission: ExecutionPermission,
+  workspaceIdentity: Identity,
+  verification: ApprovedVerificationRecord | null,
+): WorkflowPermission {
   const verificationId = verification ? identityOf("workflow-verification/v1", verification) : null;
   if (verificationId && !verificationId.ok)
     throw new Error("Cannot identify verification configuration");
-  const authorization = {
+  const result = validateWorkflowPermission({
+    ...permission,
     schema: "workflow-authorization/v1",
-    planIdentity: input.permission.planIdentity,
-    planRevision: input.permission.planRevision,
-    workspaceIdentity: workspaceId.identity,
-    readPaths: input.permission.readPaths,
-    writePaths: input.permission.writePaths,
-    writablePaths: input.permission.writablePaths,
-    commandReadPaths: input.permission.commandReadPaths,
-    commands: input.permission.commands,
-    disclosures: input.permission.disclosures,
-    modelRecipient: input.permission.modelRecipient,
-    expiresAt: new Date(input.permission.expiresAt).toISOString(),
+    workspaceIdentity,
+    expiresAt: new Date(permission.expiresAt).toISOString(),
     verification,
     verificationIdentity: verificationId?.ok ? verificationId.identity : null,
-    isolation: input.permission.isolation,
-    limits: input.permission.limits,
-    decision: "approved",
-    decisionRef: input.decisionRef,
-  };
+  });
+  if (!result.ok) throw new TypeError(`Invalid permission: ${JSON.stringify(result.issues)}`);
+  return result.value;
+}
+
+/** Produce protocol records only from actual host decisions and collected evidence. */
+export function createExecutionRecords(input: {
+  readonly plan: WorkflowPlan;
+  readonly workspaceRecord: CapturedWorkspace;
+  readonly authorization: WorkflowAuthorization;
+  readonly evidence?: EvidenceReviewResult;
+  readonly status: "completed" | "failed" | "cancelled" | "timed_out";
+  readonly stopReason: string;
+  readonly usage: ExecutionUsage;
+  readonly diff: string;
+  readonly reviewIdentity: string | null;
+  readonly gateIdentity: string | null;
+  readonly quality: "pass" | "fail" | "unknown";
+  readonly unknowns: readonly string[];
+}) {
+  const { workspace, identity: workspaceIdentity } = input.workspaceRecord;
+  const { authorization } = input;
   const authorizationId = workflowAuthorizationIdentity(authorization);
   if (!authorizationId.ok)
     throw new Error(`Invalid authorization record: ${JSON.stringify(authorizationId.issues)}`);
   const execution = {
     schema: "workflow-execution/v1",
-    planIdentity: input.permission.planIdentity,
-    planRevision: input.permission.planRevision,
-    workspaceIdentity: workspaceId.identity,
+    planIdentity: authorization.planIdentity,
+    planRevision: authorization.planRevision,
+    workspaceIdentity,
     authorizationIdentity: authorizationId.identity,
     status: input.status,
     stopReason: input.stopReason,
@@ -112,7 +125,7 @@ export function createExecutionRecords(input: {
   const executionId = workflowExecutionIdentity(execution);
   if (!executionId.ok)
     throw new Error(`Invalid execution record: ${JSON.stringify(executionId.issues)}`);
-  const evidence = {
+  const evidence: WorkflowEvidence = {
     schema: "workflow-evidence/v1",
     executionIdentity: executionId.identity,
     candidateIdentity: input.evidence?.candidateIdentity ?? null,
@@ -120,9 +133,9 @@ export function createExecutionRecords(input: {
       ? input.evidence.checks.map((check) => ({
           id: check.id,
           executable: check.executable,
-          args: check.args,
+          args: [...check.args],
           cwd: check.cwd,
-          readPaths: check.readPaths,
+          readPaths: [...check.readPaths],
           timeoutMs: check.timeoutMs,
           maxOutputBytes: check.maxOutputBytes,
           version: check.version,
@@ -132,9 +145,9 @@ export function createExecutionRecords(input: {
           stdout: check.stdout,
           stderr: check.stderr,
         }))
-      : (input.verification?.checks ?? []).map((check) => ({
+      : (authorization.verification?.checks ?? []).map((check) => ({
           ...check,
-          status: "not_started",
+          status: "not_started" as const,
           exitCode: null,
           stdout: "",
           stderr: "",
@@ -147,7 +160,7 @@ export function createExecutionRecords(input: {
     schema: "workflow-report/v1",
     executionIdentity: executionId.identity,
     evidenceIdentity: evidenceId.identity,
-    planIdentity: input.permission.planIdentity,
+    planIdentity: authorization.planIdentity,
     candidateIdentity: input.evidence?.candidateIdentity ?? null,
     reviewIdentity: input.reviewIdentity,
     gateIdentity: input.gateIdentity,

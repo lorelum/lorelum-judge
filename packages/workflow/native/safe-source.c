@@ -72,7 +72,7 @@ static int unchanged(const struct stat *a, const struct stat *b) {
 
 int main(int argc, char **argv) {
   if ((argc != 3 && argc != 6) || argv[2][0] != '/' ||
-      (strcmp(argv[1], "root") && strcmp(argv[1], "read")) ||
+      (strcmp(argv[1], "root") && strcmp(argv[1], "read") && strcmp(argv[1], "directory")) ||
       (argc == 3) != (strcmp(argv[1], "root") == 0)) {
     errno = EINVAL; fail("arguments");
   }
@@ -120,6 +120,14 @@ int main(int argc, char **argv) {
   }
   struct stat path_stat, before, after;
   if (fstat(file, &path_stat)) fail("stat source");
+  if (!strcmp(argv[1], "directory")) {
+    if (!S_ISDIR(path_stat.st_mode)) { errno = ENOTDIR; fail("expected directory"); }
+    char header[32];
+    int n = snprintf(header, sizeof(header), "D %u\n", (unsigned)(path_stat.st_mode & 07777));
+    if (n < 0 || (size_t)n >= sizeof(header)) { errno = EOVERFLOW; fail("directory header"); }
+    emit(header, (size_t)n);
+    return 0;
+  }
   if (!S_ISREG(path_stat.st_mode) || path_stat.st_nlink != 1 || path_stat.st_size < 0) {
     errno = EINVAL; fail("source is not a singly linked regular file");
   }

@@ -9,7 +9,7 @@ import {
   type ReviewPorts,
 } from "@lorelum/judge";
 import { identityOf, type ValidationResult } from "@lorelum/judge-protocol";
-import type { SandboxPort } from "@lorelum/judge-runtime";
+import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 
 export interface ApprovedEvidenceCheck {
   readonly id: string;
@@ -62,7 +62,11 @@ export interface EvidenceReviewInput {
     readonly input: Omit<ExecuteReviewInput, "evidence" | "signal">;
     /** Model/checker ports must themselves enforce per-call authorization, disclosure and budgets. */
     readonly ports: ReviewPorts;
-    readonly gate?: Omit<EvaluateReviewGateInput, "execution" | "definition" | "instrument">;
+    /** Gate freshness is evaluated against host time after the review returns. */
+    readonly gate?: Omit<
+      EvaluateReviewGateInput,
+      "execution" | "definition" | "instrument" | "now"
+    >;
   };
 }
 export interface EvidenceReviewResult {
@@ -89,6 +93,14 @@ function pending(check: ApprovedEvidenceCheck): EvidenceCheckResult {
     stderr: "",
     outputBytes: 0,
   };
+}
+
+function evidenceStatus(outcome: SandboxRunResult): EvidenceCheckStatus {
+  const { status, exitCode } = outcome;
+  if (status !== "completed" && status !== "failed") return status;
+  if (status === "completed" && exitCode === 0) return "passed";
+  if (exitCode !== null && Number.isSafeInteger(exitCode) && exitCode > 0) return "failed";
+  return "unavailable";
 }
 
 /** Runs checks against a read-only sandbox mount. The caller owns and authenticates the snapshot. */
@@ -171,22 +183,11 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
         maxOutputBytes: check.maxOutputBytes,
         signal: input.signal,
       });
-      const status: EvidenceCheckStatus =
-        outcome.status === "completed"
-          ? outcome.exitCode === 0
-            ? "passed"
-            : outcome.exitCode === null
-              ? "unavailable"
-              : "failed"
-          : outcome.status === "failed"
-            ? outcome.exitCode === null || outcome.exitCode === 0
-              ? "unavailable"
-              : "failed"
-            : outcome.status;
+      const status = evidenceStatus(outcome);
       results.push({
         ...check,
         status,
-        exitCode: outcome.exitCode,
+        exitCode: status === "unavailable" ? null : outcome.exitCode,
         stdout: outcome.stdout,
         stderr: outcome.stderr,
         outputBytes:
@@ -252,6 +253,7 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
       if (review.ok && input.review.gate !== undefined) {
         gate = evaluateReviewGate({
           ...input.review.gate,
+          now: new Date().toISOString(),
           execution: review.value.execution,
           definition: review.value.definition,
           instrument: review.value.instrument,

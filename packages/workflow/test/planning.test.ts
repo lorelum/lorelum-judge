@@ -82,7 +82,7 @@ function generateWithDisclosure(
 ) {
   return session.generate({
     ...options,
-    disclosureIdentity: session.grantModelDisclosure(options.model),
+    disclosureIdentity: session.grantModelDisclosure(options.model, options.config?.model),
   });
 }
 function generate(session: PlanningSession, model = modelFor(), instructions?: string) {
@@ -893,6 +893,87 @@ describe("planning session", () => {
     finish.resolve();
     expect(await pending).toMatchObject({ ok: false, error: { kind: "state" } });
     expect(session.review()).toBeNull();
+  });
+
+  test("a grant selects one named model on a shared port", async () => {
+    const session = new PlanningSession("plan1", inputs);
+    const recipients: (string | undefined)[] = [];
+    const model = modelFor((plan, request) => {
+      recipients.push(request.config?.model);
+      return plan;
+    });
+    const a = {
+      model,
+      runId: "run",
+      signal,
+      disclosureIdentity: session.grantModelDisclosure(model, "A"),
+    };
+    expect(await session.generate({ ...a, config: { model: "B" } })).toMatchObject({
+      ok: false,
+      error: { kind: "state" },
+    });
+    expect(await session.generate(a)).toMatchObject({ ok: false, error: { kind: "state" } });
+    expect(recipients).toEqual([]);
+    expect((await session.generate({ ...a, config: { model: "A" } })).ok).toBe(true);
+
+    const b = session.grantModelDisclosure(model, "B");
+    expect(await session.generate({ ...a, config: { model: "B" } })).toMatchObject({
+      ok: false,
+      error: { kind: "state" },
+    });
+    const allowed = await session.generate({ ...a, disclosureIdentity: b, config: { model: "B" } });
+    expect(allowed.ok).toBe(true);
+    expect(recipients).toEqual(["A", "B"]);
+  });
+
+  test("the port default grant only dispatches requests with config omitted", async () => {
+    const session = new PlanningSession("plan1", inputs);
+    const requests: ModelRequest[] = [];
+    const model = modelFor((plan, request) => {
+      requests.push(request);
+      return plan;
+    });
+    const options = {
+      model,
+      runId: "run",
+      signal,
+      disclosureIdentity: session.grantModelDisclosure(model),
+    };
+    expect(await session.generate({ ...options, config: { model: "A" } })).toMatchObject({
+      ok: false,
+      error: { kind: "state" },
+    });
+    expect((await session.generate(options)).ok).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(required(requests[0])).not.toHaveProperty("config");
+  });
+
+  test("a pending port call keeps the authorized configuration", async () => {
+    const session = new PlanningSession("plan1", inputs);
+    const release = Promise.withResolvers<void>();
+    const recipients: (string | undefined)[] = [];
+    const delegate = modelFor((plan, request) => {
+      recipients.push(request.config?.model);
+      return plan;
+    });
+    const model: ModelPort = {
+      async generate(request) {
+        await release.promise;
+        return delegate.generate(request);
+      },
+    };
+    const config = { model: "A" };
+    const pending = session.generate({
+      model,
+      config,
+      runId: "run",
+      signal,
+      disclosureIdentity: session.grantModelDisclosure(model, config.model),
+    });
+    config.model = "B";
+    release.resolve();
+    expect((await pending).ok).toBe(true);
+    expect(recipients).toEqual(["A"]);
   });
 
   test("planning disclosure is explicitly granted to the current model and premises", async () => {

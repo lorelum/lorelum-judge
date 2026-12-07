@@ -203,33 +203,33 @@ export async function runWorkflowExecution() {
       checkerCalled = true;
       const candidate = evidence.find((item) => item.id === "candidate-1");
       const check = evidence.find((item) => item.id === "check-1");
-      let met = false;
+      let verdict = "insufficient";
       if (candidate?.status === "present" && check?.status === "present") {
         const code = JSON.parse(candidate.text);
         const observed = JSON.parse(check.text);
-        met =
-          code.path === "app.txt" &&
-          code.content === final &&
-          observed.id === "verify" &&
-          observed.status === "passed" &&
-          observed.exitCode === 0 &&
-          observed.stdout === final &&
-          observed.candidateIdentity;
+        if (code.path === "app.txt" && observed.id === "verify" && observed.candidateIdentity) {
+          if (observed.status === "failed" && observed.exitCode > 0) verdict = "unmet";
+          if (observed.status === "passed" && observed.exitCode === 0) {
+            verdict = code.content === final && observed.stdout === final ? "met" : "unmet";
+          }
+        }
       }
       return {
         verdicts: [
           {
             schema: "lorelum.judge.verdict/v1",
             criterionId: "content",
-            verdict: met ? "met" : "unmet",
-            evidenceIds: ["candidate-1", "check-1"],
+            verdict,
+            evidenceIds: [candidate, check]
+              .filter((item) => item?.status === "present")
+              .map((item) => item.id),
           },
         ],
       };
     };
     const reviewInput = {
       definition,
-      method: { kind: "program", checker: { id: "content-checker", version: "1" } },
+      method: { kind: "program", checker: { id: "content-checker", version: "2" } },
     };
     // Preparation derives the public definition/instrument identities without executing a review.
     const prepared = prepareReview(
@@ -286,7 +286,6 @@ export async function runWorkflowExecution() {
           taskClass: "code",
           evidenceShape: "code",
           policy,
-          now: new Date().toISOString(),
         },
       },
     };
@@ -571,8 +570,37 @@ export async function runWorkflowExecution() {
       "real nonzero check must remain a failure",
     );
     assert(
-      failed.evidence.enforcement === "ineligible",
-      "failed check must not be eligible for enforcement",
+      failed.evidence.gate?.ok &&
+        failed.evidence.gate.value.decision.qualityOutcome === "fail" &&
+        failed.evidence.enforcement === "ineligible",
+      "real nonzero exit must produce an observed quality failure",
+    );
+    const unavailableCommand = { ...command, executable: "/workspace/missing-check" };
+    const unavailableVerification = {
+      ...verification,
+      checks: [{ ...verification.checks[0], ...unavailableCommand }],
+    };
+    const unavailable = await executeCase(
+      unavailableVerification,
+      {
+        ...permission,
+        commands: [unavailableCommand],
+        verificationIdentity: verificationIdentity(unavailableVerification),
+      },
+      "consumer:authorize-unavailable-check",
+    );
+    assert(
+      unavailable.evidence?.review?.ok &&
+        unavailable.evidence.review.value.execution.attempts[0]?.run?.verdicts[0]?.verdict ===
+          "insufficient",
+      "the checker must report insufficient evidence when its command could not start",
+    );
+    assert(
+      unavailable.evidence?.checks[0]?.status === "unavailable" &&
+        unavailable.evidence.gate?.ok &&
+        unavailable.evidence.gate.value.decision.qualityOutcome === "indeterminate" &&
+        unavailable.evidence.enforcement === "ineligible",
+      "a check that did not start must leave quality indeterminate",
     );
     const cancelled = await executeCase(
       verification,

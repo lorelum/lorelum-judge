@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { type Identity, identityOf } from "@lorelum/judge-protocol";
 import type { ModelPort } from "@lorelum/judge-runtime";
@@ -14,12 +15,18 @@ import {
 import { acceptProposal, buildRequest } from "./proposal.js";
 import { type DraftState, decide, reviewOf, statusOf } from "./session-state.js";
 
+interface DisclosureGrant {
+  readonly model: ModelPort;
+  readonly modelName: string | undefined;
+  readonly identity: Identity;
+}
+
 export class PlanningSession {
   readonly #id: string;
   #inputs: PlanningInputs;
   #state: DraftState | null = null;
   #generation = 0;
-  #disclosure: { readonly model: ModelPort; readonly identity: Identity } | undefined;
+  #disclosure: DisclosureGrant | undefined;
   readonly #invalidationListeners = new Set<() => void>();
 
   constructor(id: string, inputs: PlanningInputs) {
@@ -30,13 +37,21 @@ export class PlanningSession {
     this.#inputs = checked.value;
   }
 
-  /** Trusted host call after obtaining the user's disclosure decision for these inputs and model. */
-  grantModelDisclosure(model: ModelPort): Identity {
+  /** The host grants disclosure to this port's default or to the exact named model. */
+  grantModelDisclosure(model: ModelPort, modelName?: string): Identity {
+    if (modelName !== undefined && (typeof modelName !== "string" || !modelName.trim())) {
+      throw new Error("A named planning disclosure requires a nonempty model name");
+    }
     const previous = this.#disclosure;
-    if (previous && previous.model === model) return previous.identity;
-    const result = identityOf("workflow-planning-disclosure/v1", this.#inputs);
+    if (previous && previous.model === model && previous.modelName === modelName)
+      return previous.identity;
+    const result = identityOf("workflow-planning-disclosure/v2", {
+      inputs: this.#inputs,
+      modelName: modelName ?? null,
+      grantId: randomUUID(),
+    });
     if (!result.ok) throw new Error("Cannot identify planning disclosure");
-    this.#disclosure = { model, identity: result.identity };
+    this.#disclosure = { model, modelName, identity: result.identity };
     if (previous) this.#invalidateReview();
     return result.identity;
   }
@@ -98,11 +113,19 @@ export class PlanningSession {
       instructions = "",
       signal,
       runId,
-      config,
+      config: requestedConfig,
     } = options;
     const grant = this.#disclosure;
     if (!grant || grant.model !== model || grant.identity !== disclosureIdentity)
       return stateError("Current planning source disclosure is not authorized");
+    // Validate the same detached config that the port will receive.
+    const config = requestedConfig === undefined ? undefined : { ...requestedConfig };
+    if (
+      config?.model !== grant.modelName ||
+      (config !== undefined && grant.modelName === undefined)
+    ) {
+      return stateError("The requested model does not match the planning disclosure grant");
+    }
     const inputs = this.#inputs;
     const draft = this.#state?.draft ?? null;
     if (signal.aborted) return stateError("Planning request was aborted");

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 import type { SandboxPort, SandboxRunRequest, SandboxRunResult } from "@lorelum/judge-runtime";
 import { rejectMountedSubtrees, validateToolchain } from "./host-validation.js";
 
@@ -114,6 +115,44 @@ async function validate(request: SandboxRunRequest, checkpoint: () => void): Pro
   }
 }
 
+// Bubblewrap's monitor reports exit-code only after a successful exec. Its
+// child-pid record alone only confirms that namespace setup has begun.
+async function readCommandExit(stream: unknown): Promise<number | null> {
+  if (!(stream instanceof Readable)) return null;
+  try {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    for await (const chunk of stream) {
+      bytes += chunk.length;
+      if (bytes > 16 * 1024) return null;
+      chunks.push(chunk);
+    }
+    const text = Buffer.concat(chunks, bytes).toString("utf8");
+    if (!text.endsWith("\n")) return null;
+    let started = false;
+    let exitCode: number | null = null;
+    for (const line of text.slice(0, -1).split("\n")) {
+      const record = JSON.parse(line);
+      if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+      if (Object.hasOwn(record, "child-pid")) {
+        const pid = record["child-pid"];
+        if (started || !Number.isSafeInteger(pid) || pid <= 0) return null;
+        started = true;
+      }
+      if (Object.hasOwn(record, "exit-code")) {
+        const code = record["exit-code"];
+        if (!started || exitCode !== null || !Number.isInteger(code) || code < 0 || code > 255)
+          return null;
+        exitCode = code;
+      }
+    }
+    return exitCode;
+  } catch {
+    // A broken stream or incomplete JSON cannot establish a command outcome.
+    return null;
+  }
+}
+
 async function runChecked(
   request: SandboxRunRequest,
   deadline: number,
@@ -123,7 +162,10 @@ async function runChecked(
   checkpoint();
 
   // All bubblewrap options are constructed here, never from the command argv.
+  // FD 3 belongs to the bwrap monitor and is closed inside the sandbox.
   const options = [
+    "--json-status-fd",
+    "3",
     "--unshare-user",
     "--unshare-pid",
     "--unshare-net",
@@ -208,8 +250,10 @@ async function runChecked(
     const child = spawn("/usr/bin/bwrap", options, {
       detached: true,
       env: {},
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
     });
+    const commandExit = readCommandExit(child.stdio?.[3]);
+    let launchError: Error | undefined;
     let stop: "cancelled" | "timed_out" | "truncated" | undefined;
     let used = 0;
     const stdout: Buffer[] = [];
@@ -235,8 +279,8 @@ async function runChecked(
         used += Math.min(chunk.length, Math.max(remaining, 0));
         if (chunk.length > remaining) terminate("truncated");
       };
-    child.stdout.on("data", capture(stdout));
-    child.stderr.on("data", capture(stderr));
+    child.stdout?.on("data", capture(stdout));
+    child.stderr?.on("data", capture(stderr));
     const abort = (): void => terminate("cancelled");
     request.signal.addEventListener("abort", abort, { once: true });
     let timer: NodeJS.Timeout | undefined;
@@ -251,19 +295,25 @@ async function runChecked(
     armDeadline();
     if (request.signal.aborted) abort();
     child.once("error", (error) => {
-      clearTimeout(timer);
-      request.signal.removeEventListener("abort", abort);
-      reject(error);
+      launchError = error;
     });
-    child.once("close", (exitCode) => {
+    child.once("close", (monitorExit, signal) => {
       clearTimeout(timer);
       request.signal.removeEventListener("abort", abort);
-      resolve({
-        status: stop ?? (exitCode === 0 ? "completed" : "failed"),
-        exitCode,
-        stdout: Buffer.concat(stdout).toString("utf8"),
-        stderr: Buffer.concat(stderr).toString("utf8"),
-      });
+      resolve(
+        commandExit.then((exitCode) => {
+          if (launchError) throw launchError;
+          if (!stop && (signal || exitCode === null || monitorExit !== exitCode)) {
+            throw new Error("Bubblewrap did not confirm execution and exit of the sandbox command");
+          }
+          return {
+            status: stop ?? (exitCode === 0 ? "completed" : "failed"),
+            exitCode: stop ? null : exitCode,
+            stdout: Buffer.concat(stdout).toString("utf8"),
+            stderr: Buffer.concat(stderr).toString("utf8"),
+          };
+        }),
+      );
     });
   });
 }

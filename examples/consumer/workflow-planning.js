@@ -65,14 +65,15 @@ export async function runWorkflowPlanning() {
     },
   };
   const signal = new AbortController().signal;
-  const disclosureIdentity = session.grantModelDisclosure(model);
-  const first = await session.generate({ model, runId: "initial", signal, disclosureIdentity });
+  const config = { model: "offline-planner" };
+  const disclosureIdentity = session.grantModelDisclosure(model, config.model);
+  const recipient = { model, config, disclosureIdentity };
+  const first = await session.generate({ ...recipient, runId: "initial", signal });
   assert(first.ok && !first.value.eligible, "initial plan must await confirmation");
   const revision = await session.generate({
-    model,
+    ...recipient,
     runId: "revision",
     signal,
-    disclosureIdentity,
     instructions: "补充输出验证步骤",
   });
   assert(revision.ok, "revised plan must be generated");
@@ -97,10 +98,9 @@ export async function runWorkflowPlanning() {
     conflict.id,
   ]);
   const resolved = await session.generate({
-    model,
+    ...recipient,
     runId: "resolve-format",
     signal,
-    disclosureIdentity,
     instructions: "采用用户要求的 JSON 格式",
     resolution: {
       schema: "workflow-decision/v1",

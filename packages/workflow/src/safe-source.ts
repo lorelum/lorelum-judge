@@ -186,3 +186,26 @@ export async function readSafeSource(
     throw new Error("Invalid secure source mode");
   return { data: result.subarray(newline + 1), mode };
 }
+
+/** Inspect one selected directory without opening or enumerating its contents. */
+export async function readSafeDirectoryMode(
+  root: string,
+  path: string,
+  expectedRoot: SafeSourceRoot,
+  signal?: AbortSignal,
+): Promise<number | null> {
+  validateRoot(root);
+  const handle = handles.get(expectedRoot);
+  if (!handle || path.includes("\0")) throw new Error("Invalid or closed secure source root");
+  const result = await invoke(
+    ["directory", root, expectedRoot.dev, expectedRoot.ino, path],
+    handle,
+    signal,
+    16,
+  );
+  const response = result.toString("ascii");
+  if (response === "M\n") return null;
+  const match = /^D (\d+)\n$/.exec(response);
+  if (!match || Number(match[1]) > 0o7777) throw new Error("Invalid secure directory response");
+  return Number(match[1]);
+}

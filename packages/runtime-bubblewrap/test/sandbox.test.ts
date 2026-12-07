@@ -50,6 +50,30 @@ async function fixture(): Promise<SandboxRunRequest> {
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("bubblewrap isolation", () => {
+  test("reports the exit code of a command that ran and failed", async () => {
+    const request = await fixture();
+    const result = await createBubblewrapSandbox().run({ ...request, args: ["-c", "exit 1"] });
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(1);
+  }, 60000);
+
+  test("reports a signalled command using the monitor's shell exit code", async () => {
+    const request = await fixture();
+    const result = await createBubblewrapSandbox().run({
+      ...request,
+      args: ["-c", "kill -TERM $$"],
+    });
+    expect(result.status).toBe("failed");
+    expect(result.exitCode).toBe(143);
+  }, 60000);
+
+  test("rejects when bubblewrap cannot exec the requested program", async () => {
+    const request = await fixture();
+    await expect(
+      createBubblewrapSandbox().run({ ...request, executable: "/work/missing-program" }),
+    ).rejects.toThrow("did not confirm execution");
+  }, 60000);
+
   test("creates each required namespace and drops capabilities and host environment", async () => {
     const request = await fixture();
     const names = ["user", "mnt", "pid", "net", "ipc", "uts"];
@@ -295,6 +319,7 @@ linux("bubblewrap isolation", () => {
       ],
     });
     expect(result.status).toBe("timed_out");
+    expect(result.exitCode).toBeNull();
     expect(await Bun.file(path.join(request.root, "allowed", "started")).exists()).toBe(true);
     await writeFile(path.join(request.root, "allowed", "gate"), "release");
     // Real time is essential to exercise cleanup of a separate Linux process.
@@ -324,6 +349,7 @@ linux("bubblewrap isolation", () => {
     await watcher.return?.();
     const cancelled = await pending;
     expect(cancelled.status).toBe("cancelled");
+    expect(cancelled.exitCode).toBeNull();
     expect(await Bun.file(path.join(request.root, "allowed", "started")).exists()).toBe(true);
     await writeFile(path.join(request.root, "allowed", "gate"), "release");
     // Real time is essential to exercise cleanup of a separate Linux process.
@@ -335,6 +361,7 @@ linux("bubblewrap isolation", () => {
       args: ["-c", "while :; do echo 1234567890; done"],
     });
     expect(truncated.status).toBe("truncated");
+    expect(truncated.exitCode).toBeNull();
     expect(
       Buffer.byteLength(truncated.stdout) + Buffer.byteLength(truncated.stderr),
     ).toBeLessThanOrEqual(64);

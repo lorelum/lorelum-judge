@@ -1,26 +1,27 @@
 import { describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  type BaselineEntry,
   collectFailureDiff,
+  compareCandidate,
   freezeCandidate,
-  renderCandidateDiff,
+  type IndependentCandidate,
 } from "../src/frozen-candidate.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("candidate diff", () => {
   test("reports mode-only changes in frozen and stopped candidates", async () => {
     const root = await mkdtemp(join(tmpdir(), "workflow-mode-"));
-    let runner: string | undefined;
+    let runner: IndependentCandidate | undefined;
     try {
       const path = join(root, "script.sh");
       await writeFile(path, "echo ok\n");
       await chmod(path, 0o755);
       const baseline = new Map([["script.sh", { data: Buffer.from("echo ok\n"), mode: 0o644 }]]);
-      const frozen = await freezeCandidate(root, () => {});
-      runner = frozen.root;
-      const frozenDiff = await renderCandidateDiff(baseline, frozen);
+      runner = await freezeCandidate(root, () => {});
+      const { diff: frozenDiff } = await compareCandidate(baseline, runner);
       expect(frozenDiff).toContain("old mode 644");
       expect(frozenDiff).toContain("new mode 755");
       expect(await collectFailureDiff(root, baseline)).toBe(frozenDiff);
@@ -30,7 +31,70 @@ linux("candidate diff", () => {
       );
       await expect(collectFailureDiff(root, baseline, { timeMs: 0 })).rejects.toThrow("time limit");
     } finally {
-      if (runner) await rm(runner, { recursive: true, force: true });
+      await runner?.remove();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("identifies directory-only changes and preserves the exact tree in the check copy", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workflow-directories-"));
+    const copies: IndependentCandidate[] = [];
+    const freeze = async (source: string) => {
+      const copy = await freezeCandidate(source, () => {});
+      copies.push(copy);
+      return copy;
+    };
+    try {
+      await mkdir(join(root, "old"));
+      await mkdir(join(root, "kept"));
+      await chmod(join(root, "old"), 0o750);
+      await chmod(join(root, "kept"), 0o700);
+      const original = await freeze(root);
+      const baseline = new Map<string, BaselineEntry>(
+        original.directories.map(({ path, mode }) => [path, { mode }]),
+      );
+      expect((await compareCandidate(baseline, original)).diff).toBe("");
+
+      await chmod(join(root, "kept"), 0o1755);
+      const modeOnly = await freeze(root);
+      expect(modeOnly.identity).not.toBe(original.identity);
+      expect((await compareCandidate(baseline, modeOnly)).changes).toEqual(["kept"]);
+
+      await rm(join(root, "old"), { recursive: true });
+      const removed = await freeze(root);
+      expect(removed.identity).not.toBe(modeOnly.identity);
+      await mkdir(join(root, "added/nested"), { recursive: true });
+      await chmod(join(root, "added/nested"), 0o710);
+      await chmod(join(root, "added"), 0o550);
+      const candidate = await freeze(root);
+      expect(candidate.identity).not.toBe(removed.identity);
+      expect(candidate.files).toHaveLength(0);
+      expect(candidate.directories).toEqual([
+        { path: "added", mode: 0o550 },
+        { path: "added/nested", mode: 0o710 },
+        { path: "kept", mode: 0o1755 },
+      ]);
+      expect((await readdir(candidate.root)).sort()).toEqual(["added", "kept"]);
+      expect(await readdir(join(candidate.root, "added/nested"))).toEqual([]);
+      expect((await lstat(join(candidate.root, "added"))).mode & 0o7777).toBe(0o550);
+      expect((await lstat(join(candidate.root, "kept"))).mode & 0o7777).toBe(0o1755);
+      expect((await freeze(candidate.root)).identity).toBe(candidate.identity);
+      const result = await compareCandidate(baseline, candidate);
+      expect(result.changes).toEqual(["added", "added/nested", "kept"]);
+      expect(result.deleted).toEqual(["old"]);
+      expect(result.diff).toContain(
+        '+++ "added/nested"\nold type absent\nnew type directory\nold mode absent\nnew mode 710',
+      );
+      expect(result.diff).toContain(
+        '+++ "old"\nold type directory\nnew type absent\nold mode 750\nnew mode absent',
+      );
+      expect(result.diff).toContain("old mode 700\nnew mode 1755");
+      expect(await collectFailureDiff(root, baseline)).toBe(result.diff);
+    } finally {
+      await Promise.all(copies.map((copy) => copy.remove()));
+      await chmod(join(root, "added"), 0o700).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
       await rm(root, { recursive: true, force: true });
     }
   });

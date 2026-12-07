@@ -9,6 +9,10 @@ rootIdentity: {
 dev: string
 ino: string
 }
+directories: {
+path: string
+mode: number
+}[]
 files: {
 path: string
 source: ("committed" | "modified" | "untracked" | "unknown")

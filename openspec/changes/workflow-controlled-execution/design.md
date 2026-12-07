@@ -2,7 +2,7 @@
 
 ## 范围及前置
 
-#65 是计划、授权、隔离执行、独立证据、公开 judge 和报告的单次闭环；复用 #64 的 PlanningSession，含 d9a9541 的失效修复。#64 未合并，本 change 的草稿 PR 暂以该分支为基底，前置合并后转向 main；不覆盖 #64 的实现或把本 change 混入其 PR。
+#65 是计划、授权、隔离执行、独立证据、公开 judge 和报告的单次闭环。它建立在 #64 已合入 `main` 的 PlanningSession 上。
 
 ## 信任和权限
 
@@ -12,7 +12,7 @@
 
 展示选中的已提交、未提交和未跟踪文件、排除原因及敏感材料策略，确认后复制字节、模式、删除事实形成独立起点；不运行 hooks/filters，不信任链接或特殊文件，不支持的现场明确拒绝。保留原始工作区和系统变更的区别。
 
-首批 Linux 非特权 bubblewrap，控制进程在 Linux 内运行；Windows 原生不宣称支持。强制 user、mount、PID、network、IPC、UTS 隔离、禁止后代新 user namespace、无 capabilities、独立 session、父进程死亡清理、最小环境与 FD。仅将工具链只读和批准的工作副本子树映射进 sandbox；不暴露宿主项目、凭据、socket、Git 元数据或宿主网络。禁止不受支持的细粒度写权限及网络能力时必须拒绝，不静默扩大范围。共享内核和只读工具链属于信任基础。必须真实验证文件/网络/子进程/namespace 绕过及超时清理；隔离能力无法满足时执行前拒绝。
+首批支持非特权 Linux bubblewrap。隔离要求 user、mount、PID、network、IPC、UTS namespace，禁止后代新建 user namespace，移除 capabilities，使用独立 session、父进程死亡清理和最小环境。仅映射只读工具链与批准的工作副本子树，排除原项目、home 和 Git 元数据。宿主 session keyring 与 Bun 的无关文件描述符继承尚待针对性验证。共享内核和只读工具链属于信任基础。不支持的细粒度写权限、网络授权及挂载布局须在接纳命令前拒绝。
 
 ## 受控修改、证据和评审
 

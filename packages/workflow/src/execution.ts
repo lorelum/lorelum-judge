@@ -1,9 +1,23 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath, rm } from "node:fs/promises";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { ProgramChecker } from "@lorelum/judge";
-import { type Identity, identityOf } from "@lorelum/judge-protocol";
-import type { ModelPort, SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
+import {
+  type Identity,
+  identityOf,
+  snapshot,
+  validateWorkflowAuthorization,
+  type WorkflowAuthorization,
+  type WorkflowPermission,
+  type WorkflowPlan,
+} from "@lorelum/judge-protocol";
+import type {
+  ModelPort,
+  ModelRequest,
+  ModelResponse,
+  SandboxPort,
+  SandboxRunResult,
+} from "@lorelum/judge-runtime";
 import { writeAuthorizedFile } from "./controlled-write.js";
 import {
   composeEvidenceReport,
@@ -12,15 +26,17 @@ import {
   runEvidenceReview,
 } from "./evidence-review.js";
 import {
-  type ApprovedVerificationRecord,
+  type CapturedWorkspace,
+  capturePermissionRecord,
   captureVerificationRecord,
+  captureWorkspaceRecord,
   createExecutionRecords,
 } from "./execution-records.js";
 import {
-  type BaselineFile,
+  type BaselineEntry,
   collectFailureDiff,
+  compareCandidate,
   freezeCandidate,
-  renderCandidateDiff,
 } from "./frozen-candidate.js";
 import type { PlanningSession } from "./index.js";
 import {
@@ -92,30 +108,37 @@ export interface VerificationConfiguration {
 
 /** Identity of the exact check and judge configuration presented for host approval. */
 export function verificationIdentity(configuration: VerificationConfiguration): Identity {
+  const gate = configuration.review.gate;
   return id({
     checks: configuration.checks,
     input: configuration.review.input,
-    ...(configuration.review.gate === undefined ? {} : { gate: configuration.review.gate }),
+    ...(gate === undefined
+      ? {}
+      : {
+          gate: {
+            ...gateData(gate),
+            ...(gate.calibration === undefined ? {} : { calibration: gate.calibration }),
+          },
+        }),
   });
+}
+function gateData(gate: NonNullable<VerificationConfiguration["review"]["gate"]>) {
+  return {
+    id: gate.id,
+    taskClass: gate.taskClass,
+    evidenceShape: gate.evidenceShape,
+    policy: gate.policy,
+    ...(gate.locale === undefined ? {} : { locale: gate.locale }),
+  };
 }
 function copyVerification(value: VerificationConfiguration): VerificationConfiguration {
   const gate = value.review.gate;
-  const gateData =
-    gate === undefined
-      ? undefined
-      : {
-          id: gate.id,
-          taskClass: gate.taskClass,
-          evidenceShape: gate.evidenceShape,
-          policy: gate.policy,
-          now: gate.now,
-          ...(gate.locale === undefined ? {} : { locale: gate.locale }),
-        };
-  const copied = structuredClone({
+  const data = {
     checks: value.checks,
     input: value.review.input,
-    ...(gateData === undefined ? {} : { gate: gateData }),
-  });
+    ...(gate === undefined ? {} : { gate: gateData(gate) }),
+  };
+  const copied = snapshot(data) as typeof data;
   return {
     checks: copied.checks,
     review: {
@@ -187,7 +210,7 @@ function validate(permission: ExecutionPermission): void {
   if (
     !Number.isSafeInteger(permission.planRevision) ||
     permission.planRevision < 1 ||
-    !Number.isFinite(permission.expiresAt) ||
+    !Number.isSafeInteger(permission.expiresAt) ||
     permission.expiresAt <= Date.now() ||
     permission.isolation !== "bubblewrap-no-network" ||
     !permission.modelRecipient.trim()
@@ -239,6 +262,26 @@ function validate(permission: ExecutionPermission): void {
   )
     throw new Error("Unsupported disclosure");
 }
+// A port may settle long after its authority ends. Observe both outcomes, but
+// release the caller immediately on cancellation and never process a late response.
+async function generateUntilAbort(model: ModelPort, request: ModelRequest): Promise<ModelResponse> {
+  const { signal } = request;
+  signal.throwIfAborted();
+  const { promise, resolve, reject } = Promise.withResolvers<ModelResponse>();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    try {
+      model.generate(request).then(resolve, reject);
+    } catch (error) {
+      reject(error);
+    }
+    return await promise;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 async function checkedPath(root: string, path: string, allowMissing: boolean): Promise<string> {
   if (!safePath(path)) throw new Error("Invalid action path");
   const parts = path.split("/");
@@ -270,18 +313,20 @@ async function checkedPath(root: string, path: string, allowMissing: boolean): P
 export class ControlledExecutionSession {
   readonly #plan: PlanningSession;
   readonly #review: WorkspaceCandidateReview;
-  #proposal: ExecutionProposal | undefined;
+  readonly #workspaceRecord: CapturedWorkspace;
+  #proposal:
+    | (ExecutionProposal & { readonly plan: WorkflowPlan; readonly record: WorkflowPermission })
+    | undefined;
   #verification: VerificationConfiguration | undefined;
-  #verificationRecord: ApprovedVerificationRecord | undefined;
-  #approved = false;
+  #authorization: WorkflowAuthorization | undefined;
   #recipient: ModelPort | undefined;
   #checker: ProgramChecker | undefined;
-  #decisionRef: string | undefined;
   #used = false;
   #controller = new AbortController();
   constructor(plan: PlanningSession, workspace: WorkspaceCandidateReview) {
     this.#plan = plan;
     this.#review = cloneWorkspaceReview(workspace);
+    this.#workspaceRecord = captureWorkspaceRecord(this.#review);
   }
   propose(
     permission: ExecutionPermission,
@@ -290,7 +335,9 @@ export class ControlledExecutionSession {
     this.revoke();
     if (this.#used) throw new Error("Execution session is single-use");
     validateCommandShape(permission);
-    const copy = structuredClone(permission);
+    const copy = snapshot(permission) as ExecutionPermission;
+    if (Object.hasOwn(copy, "schema") || Object.hasOwn(copy, "verification"))
+      throw new TypeError("Permission contains unknown fields");
     validate(copy);
     const copiedVerification = verification ? copyVerification(verification) : undefined;
     if (
@@ -298,18 +345,30 @@ export class ControlledExecutionSession {
       copy.verificationIdentity
     )
       throw new Error("Verification configuration does not match permission");
-    this.#verification = copiedVerification;
-    this.#verificationRecord = copiedVerification
-      ? captureVerificationRecord(copiedVerification)
-      : undefined;
+    const plan = this.#plan.review();
     if (
       copy.workspaceIdentity !== this.#review.identity ||
-      !this.#plan.isEligible(copy.planIdentity, copy.planRevision)
+      !plan?.eligible ||
+      plan.identity !== copy.planIdentity ||
+      plan.revision !== copy.planRevision
     )
       throw new Error("Plan or workspace is not current");
+    if (
+      copiedVerification?.checks.some(
+        (check) => !plan.plan.checks.some(({ id }) => id === check.id),
+      )
+    )
+      throw new TypeError("Verification configuration references an unknown plan check");
+    const record = capturePermissionRecord(
+      copy,
+      this.#workspaceRecord.identity,
+      copiedVerification ? captureVerificationRecord(copiedVerification) : null,
+    );
+    this.#verification = copiedVerification;
     this.#controller = new AbortController();
-    this.#proposal = { permission: copy, identity: id(copy) };
-    return structuredClone(this.#proposal);
+    const proposal = { permission: copy, identity: id(copy) };
+    this.#proposal = { ...proposal, plan: plan.plan, record };
+    return structuredClone(proposal);
   }
   /** Only a trusted host may call this after an independent explicit user decision. */
   authorize(
@@ -321,11 +380,17 @@ export class ControlledExecutionSession {
     if (!this.#proposal || this.#proposal.identity !== identity || this.#used)
       throw new Error("Permission identity mismatch");
     if (!decisionRef.trim()) throw new Error("A real user decision reference is required");
-    this.#approved = false;
+    this.#authorization = undefined;
     this.#recipient = undefined;
     this.#checker = undefined;
-    this.#decisionRef = undefined;
     validate(this.#proposal.permission);
+    const checked = validateWorkflowAuthorization({
+      ...this.#proposal.record,
+      decision: "approved",
+      decisionRef,
+    });
+    if (!checked.ok)
+      throw new TypeError(`Invalid authorization: ${JSON.stringify(checked.issues)}`);
     if (
       !this.#plan.isEligible(
         this.#proposal.permission.planIdentity,
@@ -340,19 +405,16 @@ export class ControlledExecutionSession {
     } else if (checker !== undefined || review?.ports.checker !== undefined) {
       throw new Error("Checker is not authorized for this review method");
     }
-    this.#approved = true;
+    this.#authorization = checked.value;
     this.#recipient = recipient;
     this.#checker = checker;
-    this.#decisionRef = decisionRef;
   }
   revoke(): void {
-    this.#approved = false;
+    this.#authorization = undefined;
     this.#recipient = undefined;
     this.#checker = undefined;
-    this.#decisionRef = undefined;
     this.#proposal = undefined;
     this.#verification = undefined;
-    this.#verificationRecord = undefined;
     this.#controller.abort();
   }
   async implement(options: {
@@ -361,12 +423,11 @@ export class ControlledExecutionSession {
     readonly runId: string;
     readonly signal: AbortSignal;
   }): Promise<ImplementationResult> {
-    if (this.#used || !this.#proposal || !this.#approved || options.model !== this.#recipient)
+    if (this.#used || !this.#proposal || !this.#authorization || options.model !== this.#recipient)
       throw new Error("Independent permission and matching disclosure recipient required");
     this.#used = true;
-    const permission = this.#proposal.permission;
-    const decisionRef = this.#decisionRef;
-    const planSnapshot = this.#plan.review();
+    const { permission, plan } = this.#proposal;
+    const authorization = this.#authorization;
     const usage: ExecutionUsage = {
       totalTimeMs: 0,
       commandTimeMs: 0,
@@ -378,39 +439,41 @@ export class ControlledExecutionSession {
     const startedAt = performance.now();
     const observations: unknown[] = [];
     let root: string | null = null;
-    const baseline = new Map<string, BaselineFile>();
+    const baseline = new Map<string, BaselineEntry>();
     let baselineComplete = false;
-    let runnerRoot: string | undefined;
+    let removeRunner: (() => Promise<void>) | undefined;
     const verification = this.#verification;
     const authorizedChecker = this.#checker;
-    const verificationRecord = this.#verificationRecord;
     let collectedEvidence: EvidenceReviewResult | undefined;
-    let timedOut = false;
-    const abort = () => this.#controller.abort();
+    const abort = () =>
+      this.#controller.abort(
+        new DOMException("Permission revoked, expired, cancelled or plan changed", "AbortError"),
+      );
+    const timeout = (message: string) =>
+      this.#controller.abort(new DOMException(message, "TimeoutError"));
     const unsubscribe = this.#plan.subscribeInvalidation(abort);
     options.signal.addEventListener("abort", abort, { once: true });
     const untilExpiry = Math.max(0, permission.expiresAt - Date.now());
     const timer = setTimeout(
       () => {
-        timedOut = untilExpiry >= permission.limits.totalTimeMs;
-        abort();
+        if (untilExpiry >= permission.limits.totalTimeMs) timeout("Execution time limit exceeded");
+        else abort();
       },
       Math.min(permission.limits.totalTimeMs, untilExpiry),
     );
     const guard = () => {
       if (performance.now() - startedAt >= permission.limits.totalTimeMs) {
-        timedOut = true;
-        abort();
+        timeout("Execution time limit exceeded");
       }
       if (
         options.signal.aborted ||
         this.#controller.signal.aborted ||
-        !this.#approved ||
+        !this.#authorization ||
         Date.now() >= permission.expiresAt ||
         !this.#plan.isEligible(permission.planIdentity, permission.planRevision)
       ) {
         abort();
-        throw new Error("Permission revoked, expired, cancelled or plan changed");
+        this.#controller.signal.throwIfAborted();
       }
       if (verification && permission.verificationIdentity !== verificationIdentity(verification)) {
         abort();
@@ -451,15 +514,13 @@ export class ControlledExecutionSession {
               verification.review.ports.model !== undefined))
       )
         throw new Error("Review configuration or disclosure not authorized");
-      const plan = planSnapshot;
-      if (!plan || !decisionRef) throw new Error("Missing plan or user decision");
       if (
         verification &&
-        (verification.checks.length !== plan.plan.checks.length ||
+        (verification.checks.length !== plan.checks.length ||
           new Set(verification.checks.map((check) => check.id)).size !==
             verification.checks.length ||
           verification.checks.some(
-            (check) => !plan.plan.checks.some((planned) => planned.id === check.id),
+            (check) => !plan.checks.some((planned) => planned.id === check.id),
           ))
       ) {
         throw new Error("Verification checks do not match the confirmed plan");
@@ -480,17 +541,24 @@ export class ControlledExecutionSession {
         guard();
         baseline.set(file.path, { data, mode: file.mode });
       }
+      for (const dir of this.#review.directories) {
+        guard();
+        const entry = await lstat(join(root, dir.path));
+        if (!entry.isDirectory() || (entry.mode & 0o777) !== dir.mode)
+          throw new Error("Private snapshot differs from reviewed workspace");
+        baseline.set(dir.path, { mode: dir.mode });
+      }
       baselineComplete = true;
       for (;;) {
         const prompt = JSON.stringify({
-          plan: plan.plan,
+          plan,
           observations,
           instruction:
             "Return JSON action: {type:'read',path}, {type:'write',path,expectedIdentity,content}, {type:'command',index}, or {type:'done'}. Writes require the sha256 identity of the old bytes, or null for a new file. Commands are selected only by index from the host-approved list.",
           commands: permission.commands,
         });
         reserve("modelCalls", 1);
-        const response = await options.model.generate({
+        const response = await generateUntilAbort(options.model, {
           runId: options.runId,
           stepIndex: usage.modelCalls - 1,
           signal: this.#controller.signal,
@@ -513,7 +581,7 @@ export class ControlledExecutionSession {
         if (item.type === "done") {
           if (!verification) throw new Error("Independent verification was not authorized");
           const frozen = await freezeCandidate(root, guard);
-          runnerRoot = frozen.root;
+          removeRunner = frozen.remove;
           const candidateEvidence: { id: string; status: "present"; text: string }[] = [];
           if (permission.disclosures.includes("file-content")) {
             for (const file of frozen.files) {
@@ -537,7 +605,7 @@ export class ControlledExecutionSession {
             generate: async (request) => {
               guard();
               reserve("modelCalls", 1);
-              const response = await options.model.generate({
+              const response = await generateUntilAbort(options.model, {
                 runId: request.runId,
                 stepIndex: request.stepIndex,
                 messages: request.messages,
@@ -581,6 +649,7 @@ export class ControlledExecutionSession {
                 } finally {
                   usage.commandTimeMs += Math.ceil(performance.now() - started);
                 }
+                if (result.status === "timed_out") timeout("Independent check timed out");
                 const outputSize = bytes(result.stdout) + bytes(result.stderr);
                 if (usage.outputBytes + outputSize > permission.limits.outputBytes)
                   throw new Error("outputBytes budget exceeded");
@@ -620,24 +689,7 @@ export class ControlledExecutionSession {
           });
           collectedEvidence = evidence;
           guard();
-          const changes = frozen.files
-            .filter(
-              (file) =>
-                !this.#review.candidates.some(
-                  (old) =>
-                    old.path === file.path &&
-                    old.contentIdentity === file.identity &&
-                    old.mode === file.mode,
-                ),
-            )
-            .map((file) => file.path);
-          const deleted = this.#review.candidates
-            .filter(
-              (old) =>
-                old.status === "present" && !frozen.files.some((file) => file.path === old.path),
-            )
-            .map((old) => old.path);
-          const diff = await renderCandidateDiff(baseline, frozen, guard);
+          const { changes, deleted, diff } = await compareCandidate(baseline, frozen, guard);
           const report = composeEvidenceReport(
             {
               planIdentity: permission.planIdentity,
@@ -651,14 +703,10 @@ export class ControlledExecutionSession {
             evidence,
           );
           usage.totalTimeMs = Math.ceil(performance.now() - startedAt);
-          if (!decisionRef) throw new Error("Missing host decision reference");
           const records = createExecutionRecords({
-            plan: plan.plan,
-            workspace: this.#review,
-            permission,
-            decisionRef,
-            verification,
-            ...(verificationRecord ? { verificationRecord } : {}),
+            plan,
+            workspaceRecord: this.#workspaceRecord,
+            authorization,
             evidence,
             usage,
             diff,
@@ -749,6 +797,7 @@ export class ControlledExecutionSession {
           } finally {
             usage.commandTimeMs += Math.ceil(performance.now() - started);
           }
+          if (result.status === "timed_out") timeout("Command timed out");
           const outputSize = bytes(result.stdout) + bytes(result.stderr);
           if (usage.outputBytes + outputSize > permission.limits.outputBytes)
             throw new Error("outputBytes budget exceeded");
@@ -761,11 +810,12 @@ export class ControlledExecutionSession {
       }
     } catch (error) {
       usage.totalTimeMs = Math.ceil(performance.now() - startedAt);
-      const status = timedOut
-        ? "timed_out"
-        : this.#controller.signal.aborted || options.signal.aborted
-          ? "cancelled"
-          : "failed";
+      const status =
+        this.#controller.signal.reason?.name === "TimeoutError"
+          ? "timed_out"
+          : this.#controller.signal.aborted || options.signal.aborted
+            ? "cancelled"
+            : "failed";
       const reason =
         error instanceof Error ? error.message || "Unknown failure" : "Unknown failure";
       const failureEvidence: EvidenceReviewResult | undefined = collectedEvidence
@@ -792,40 +842,34 @@ export class ControlledExecutionSession {
       let records: unknown;
       let failureReport: unknown;
       let recordFailure: string | undefined;
-      if (planSnapshot && decisionRef) {
-        try {
-          const chain = createExecutionRecords({
-            plan: planSnapshot.plan,
-            workspace: this.#review,
-            permission,
-            decisionRef,
-            ...(verification ? { verification } : {}),
-            ...(verificationRecord ? { verificationRecord } : {}),
-            ...(failureEvidence ? { evidence: failureEvidence } : {}),
-            status,
-            stopReason: reason,
-            usage,
-            diff: failureDiff ?? "",
-            reviewIdentity: null,
-            gateIdentity: null,
-            quality: "unknown",
-            unknowns: [
-              ...(failureDiff === undefined
-                ? [`diff unavailable${diffFailure ? `: ${diffFailure}` : ""}`]
-                : []),
-              ...(failureEvidence
-                ? []
-                : ["candidate snapshot unavailable", "independent checks not completed"]),
-              "review unavailable",
-              reason,
-            ],
-          });
-          records = chain;
-          failureReport = chain.report;
-        } catch (recordError) {
-          recordFailure =
-            recordError instanceof Error ? recordError.message : "Unknown record error";
-        }
+      try {
+        const chain = createExecutionRecords({
+          plan,
+          workspaceRecord: this.#workspaceRecord,
+          authorization,
+          ...(failureEvidence ? { evidence: failureEvidence } : {}),
+          status,
+          stopReason: reason,
+          usage,
+          diff: failureDiff ?? "",
+          reviewIdentity: null,
+          gateIdentity: null,
+          quality: "unknown",
+          unknowns: [
+            ...(failureDiff === undefined
+              ? [`diff unavailable${diffFailure ? `: ${diffFailure}` : ""}`]
+              : []),
+            ...(failureEvidence
+              ? []
+              : ["candidate snapshot unavailable", "independent checks not completed"]),
+            "review unavailable",
+            reason,
+          ],
+        });
+        records = chain;
+        failureReport = chain.report;
+      } catch (recordError) {
+        recordFailure = recordError instanceof Error ? recordError.message : "Unknown record error";
       }
       return {
         status,
@@ -846,10 +890,10 @@ export class ControlledExecutionSession {
       unsubscribe();
       options.signal.removeEventListener("abort", abort);
       try {
-        if (runnerRoot) await rm(runnerRoot, { recursive: true, force: true });
+        await removeRunner?.();
       } finally {
         await closeWorkspaceReview(this.#review);
-        this.#approved = false;
+        this.#authorization = undefined;
       }
     }
   }

@@ -3,6 +3,7 @@ import {
   identityOf,
   validateWorkflowAuthorization,
   validateWorkflowEvidence,
+  validateWorkflowPermission,
   validateWorkflowRecordChain,
   validateWorkflowReport,
   validateWorkflowWorkspace,
@@ -55,12 +56,13 @@ function id(outcome: { ok: true; identity: string } | { ok: false }): string {
   if (!outcome.ok) throw new Error("invalid test record");
   return outcome.identity;
 }
-function records() {
+function records(decision: "approved" | "denied" = "approved") {
   const workspace = {
     schema: "workflow-workspace/v1",
     sourceIdentity: hash,
     gitIdentity: hash,
     rootIdentity: { dev: "1", ino: "2" },
+    directories: [{ path: "src", mode: 0o750 }],
     files: [
       {
         path: "src/a",
@@ -106,7 +108,7 @@ function records() {
     verificationIdentity: id(identityOf(verification.schema, verification)),
     isolation: "linux-bwrap",
     limits,
-    decision: "approved",
+    decision,
     decisionRef: "host:1",
   };
   const execution = {
@@ -226,6 +228,90 @@ describe("workflow execution records", () => {
         .ok,
     ).toBe(false);
   });
+  test("preflight applies the same permission constraints as the decision record", () => {
+    const { decision, decisionRef, ...permission } = records().authorization;
+    expect(validateWorkflowPermission(permission).ok).toBe(true);
+    for (const change of [
+      { readPaths: ["src", "src"] },
+      { verificationIdentity: null },
+      { commands: [] },
+      { limits: { ...limits, commandTimeMs: 1 } },
+    ]) {
+      const proposed = { ...permission, ...change };
+      const preflight = validateWorkflowPermission(proposed);
+      if (preflight.ok) throw new Error("Expected permission preflight to reject the proposal");
+      expect(validateWorkflowAuthorization({ ...proposed, decision, decisionRef })).toEqual(
+        preflight,
+      );
+    }
+    expect(validateWorkflowPermission({ ...permission, decision, decisionRef }).ok).toBe(false);
+  });
+  test("validates directory paths and binds their modes in the workspace identity", () => {
+    const { workspace } = records();
+    const directory = { path: "src", mode: 0o750 };
+    for (const directories of [
+      [directory, directory],
+      [{ ...directory, path: "../src" }],
+      [{ ...directory, path: "." }],
+      [{ ...directory, path: "src/a" }],
+      [{ ...directory, mode: 0o10000 }],
+    ])
+      expect(validateWorkflowWorkspace({ ...workspace, directories }).ok).toBe(false);
+    const changed = workflowWorkspaceIdentity({
+      ...workspace,
+      directories: [{ ...directory, mode: 0o700 }],
+    });
+    expect(changed.ok).toBe(true);
+    expect(changed).not.toEqual(workflowWorkspaceIdentity(workspace));
+  });
+  test("rejects work under a denied decision even when every identity matches", () => {
+    const denied = validateWorkflowRecordChain(records("denied"));
+    expect(denied.ok).toBe(false);
+    if (!denied.ok)
+      expect(denied.issues.map((item) => item.path)).toEqual([
+        "$.execution.status",
+        "$.execution.usage",
+        "$.evidence.candidateIdentity",
+        "$.evidence.checks",
+        "$.report",
+      ]);
+  });
+  test("retains denied stops with elapsed time and checks that never started", () => {
+    const r = records("denied");
+    const execution = {
+      ...r.execution,
+      status: "cancelled",
+      stopReason: "host denied execution",
+      usage: {
+        totalTimeMs: 1,
+        commandTimeMs: 0,
+        modelCalls: 0,
+        actions: 0,
+        commands: 0,
+        outputBytes: 0,
+      },
+    };
+    const executionIdentity = id(workflowExecutionIdentity(execution));
+    const evidence = {
+      ...r.evidence,
+      executionIdentity,
+      candidateIdentity: null,
+      checks: [{ ...r.evidence.checks[0], status: "not_started", exitCode: null }],
+    };
+    const report = {
+      ...r.report,
+      executionIdentity,
+      evidenceIdentity: id(workflowEvidenceIdentity(evidence)),
+      candidateIdentity: null,
+      reviewIdentity: null,
+      gateIdentity: null,
+      quality: "unknown",
+      checks: "incomplete",
+      enforcement: "ineligible",
+      unknowns: ["execution denied"],
+    };
+    expect(validateWorkflowRecordChain({ ...r, execution, evidence, report }).ok).toBe(true);
+  });
   test("rejects traversal, duplicate files, inconsistent deletion and malformed identities", () => {
     const r = records();
     expect(
@@ -270,6 +356,24 @@ describe("workflow execution records", () => {
   });
   test("keeps failures and unavailable evidence distinct from completion", () => {
     const r = records();
+    for (const [exitCode, valid] of [
+      [null, false],
+      [0, false],
+      [1, true],
+    ] as const) {
+      const failed = {
+        ...r.evidence,
+        checks: [{ ...r.evidence.checks[0], status: "failed", exitCode }],
+      };
+      expect(validateWorkflowEvidence(failed).ok).toBe(valid);
+      const report = {
+        ...r.report,
+        evidenceIdentity: id(identityOf(failed.schema, failed)),
+        quality: "failed",
+        enforcement: "ineligible",
+      };
+      expect(validateWorkflowRecordChain({ ...r, evidence: failed, report }).ok).toBe(valid);
+    }
     expect(
       validateWorkflowEvidence({
         ...r.evidence,

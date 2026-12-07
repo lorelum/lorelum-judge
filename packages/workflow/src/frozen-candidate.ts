@@ -1,34 +1,32 @@
 import { createHash } from "node:crypto";
-import {
-  chmod,
-  lstat,
-  mkdir,
-  mkdtemp,
-  opendir,
-  readdir,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, opendir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
-import { readSafeSource, type SafeSourceRoot, safeSourceRoot } from "./safe-source.js";
+import {
+  readSafeDirectoryMode,
+  readSafeSource,
+  type SafeSourceRoot,
+  safeSourceRoot,
+} from "./safe-source.js";
+import type { CandidateDirectory } from "./workspace.js";
 
 export interface FrozenCandidate {
   readonly root: string;
   readonly identity: string;
+  readonly directories: readonly CandidateDirectory[];
   readonly files: readonly {
     readonly path: string;
     readonly identity: string;
     readonly mode: number;
   }[];
 }
-export interface BaselineFile {
-  readonly data: Uint8Array;
-  readonly mode: number;
+export interface IndependentCandidate extends FrozenCandidate {
+  remove(): Promise<void>;
 }
+export type BaselineEntry =
+  | { readonly data: Uint8Array; readonly mode: number }
+  | { readonly mode: number };
 
 export interface DiagnosticBudget {
   readonly signal: AbortSignal;
@@ -63,29 +61,38 @@ async function boundedSourceRead(
   return result;
 }
 
-/** Render the actual byte changes; binary files are reported without fabricating text. */
-export async function renderCandidateDiff(
-  baseline: ReadonlyMap<string, BaselineFile>,
+/** Compare file bytes and entry modes in one pass for both the diff and path counts. */
+export async function compareCandidate(
+  baseline: ReadonlyMap<string, BaselineEntry>,
   candidate: FrozenCandidate,
   guard?: () => void,
   diagnostic?: DiagnosticBudget,
-): Promise<string> {
+): Promise<{ diff: string; changes: string[]; deleted: string[] }> {
   guard?.();
   const pinned = await safeSourceRoot(candidate.root, diagnostic?.signal);
   try {
     if (diagnostic) {
-      const count = baseline.size + candidate.files.length;
+      const count = baseline.size + candidate.files.length + candidate.directories.length;
       if (count > diagnostic.remainingEntries) throw new Error("Diagnostic entry limit exceeded");
       diagnostic.remainingEntries -= count;
     }
-    const current = new Map(candidate.files.map((file) => [file.path, file]));
-    const paths = [...new Set([...baseline.keys(), ...current.keys()])].sort();
+    const files = new Map(candidate.files.map((file) => [file.path, file]));
+    const directories = new Map(candidate.directories.map((dir) => [dir.path, dir]));
+    const paths = [...new Set([...baseline.keys(), ...files.keys(), ...directories.keys()])].sort();
+    const changes: string[] = [];
+    const deleted: string[] = [];
     const sections: string[] = [];
     for (const path of paths) {
       diagnostic?.signal.throwIfAborted();
       guard?.();
       const before = baseline.get(path);
-      const file = current.get(path);
+      const file = files.get(path);
+      const directory = directories.get(path);
+      if (directory) {
+        consumeDiagnosticBytes(diagnostic, 16);
+        const mode = await readSafeDirectoryMode(candidate.root, path, pinned, diagnostic?.signal);
+        if (mode !== directory.mode) throw new Error(`Frozen candidate changed: ${path}`);
+      }
       const content = file
         ? await boundedSourceRead(candidate.root, path, pinned, diagnostic)
         : null;
@@ -98,13 +105,18 @@ export async function renderCandidateDiff(
           `sha256:${createHash("sha256").update(content.data).digest("hex")}` !== file.identity)
       )
         throw new Error(`Frozen candidate changed: ${path}`);
-      if (before) consumeDiagnosticBytes(diagnostic, before.data.byteLength);
+      const oldData = before && "data" in before ? before.data : undefined;
+      if (oldData) consumeDiagnosticBytes(diagnostic, oldData.byteLength);
       const sameBytes =
-        before !== undefined && after !== undefined && Buffer.compare(before.data, after) === 0;
-      const sameMode = before?.mode === file?.mode;
-      if (sameBytes && sameMode) continue;
-      const title = `--- ${JSON.stringify(path)}\n+++ ${JSON.stringify(path)}\nold mode ${before ? before.mode.toString(8).padStart(3, "0") : "absent"}\nnew mode ${file ? file.mode.toString(8).padStart(3, "0") : "absent"}`;
-      if (sameBytes) {
+        oldData !== undefined && after !== undefined && Buffer.compare(oldData, after) === 0;
+      const sameDirectory = !!before && !oldData && !!directory;
+      const current = file ?? directory;
+      if ((sameBytes || sameDirectory) && before?.mode === current?.mode) continue;
+      (current ? changes : deleted).push(path);
+      const oldType = !before ? "absent" : oldData ? "file" : "directory";
+      const newType = !current ? "absent" : file ? "file" : "directory";
+      const title = `--- ${JSON.stringify(path)}\n+++ ${JSON.stringify(path)}\nold type ${oldType}\nnew type ${newType}\nold mode ${before ? before.mode.toString(8).padStart(3, "0") : "absent"}\nnew mode ${current ? current.mode.toString(8).padStart(3, "0") : "absent"}`;
+      if (sameBytes || (!oldData && !after)) {
         consumeDiagnosticBytes(diagnostic, Buffer.byteLength(title, "utf8") + 1);
         sections.push(title);
         continue;
@@ -112,7 +124,7 @@ export async function renderCandidateDiff(
       let section: string;
       try {
         const decoder = new TextDecoder("utf-8", { fatal: true });
-        const oldText = before ? decoder.decode(before.data) : "";
+        const oldText = oldData ? decoder.decode(oldData) : "";
         const newText = after ? decoder.decode(after) : "";
         if (oldText.includes("\0") || newText.includes("\0")) throw new Error("binary");
         section = `${title}\n${oldText.replace(/^/gm, "-")}\n${newText.replace(/^/gm, "+")}`;
@@ -122,18 +134,20 @@ export async function renderCandidateDiff(
       consumeDiagnosticBytes(diagnostic, Buffer.byteLength(section, "utf8") + 1);
       sections.push(section);
     }
-    return sections.join("\n");
+    return { diff: sections.join("\n"), changes, deleted };
   } finally {
     await pinned.close();
   }
 }
 
-/** Inspect only a stopped, host-private candidate; failures never imply an empty diff. */
-async function inspectStoppedCandidate(
+/** Inspect a stopped private tree, optionally copying it into an independent private runner. */
+async function inspectCandidate(
   root: string,
-  diagnostic: DiagnosticBudget,
+  guard: () => void,
+  diagnostic?: DiagnosticBudget,
+  destination?: string,
 ): Promise<FrozenCandidate> {
-  diagnostic?.signal.throwIfAborted();
+  guard();
   if ((await realpath(root)) !== root) throw new Error("Candidate root is not canonical");
   const rootStat = await lstat(root);
   if (
@@ -147,11 +161,12 @@ async function inspectStoppedCandidate(
   const pinned = await safeSourceRoot(root, diagnostic?.signal);
   try {
     const files: { path: string; identity: string; mode: number }[] = [];
+    const directories: CandidateDirectory[] = [];
     const visit = async (directory: string, prefix: string): Promise<void> => {
       const entries: string[] = [];
       const dir = await opendir(directory);
       for await (const entry of dir) {
-        diagnostic?.signal.throwIfAborted();
+        guard();
         if (diagnostic && --diagnostic.remainingEntries < 0)
           throw new Error("Diagnostic entry limit exceeded");
         consumeDiagnosticBytes(diagnostic, Buffer.byteLength(entry.name, "utf8"));
@@ -159,7 +174,7 @@ async function inspectStoppedCandidate(
       }
       entries.sort();
       for (const name of entries) {
-        diagnostic?.signal.throwIfAborted();
+        guard();
         if (name.toLowerCase() === ".git" || name.includes("\\"))
           throw new Error("Unsupported candidate path");
         const path = prefix ? `${prefix}/${name}` : name;
@@ -170,7 +185,22 @@ async function inspectStoppedCandidate(
         if (entry.isSymbolicLink() || entry.dev !== rootStat.dev)
           throw new Error(`Unsupported candidate entry: ${path}`);
         if (entry.isDirectory()) {
+          const mode = entry.mode & 0o7777;
+          consumeDiagnosticBytes(diagnostic, 16);
+          if ((await readSafeDirectoryMode(root, path, pinned, diagnostic?.signal)) !== mode)
+            throw new Error(`Candidate directory changed: ${path}`);
+          directories.push({ path, mode });
+          if (destination) await mkdir(join(destination, path), { mode: 0o700 });
           await visit(source, path);
+          const after = await lstat(source);
+          if (
+            after.dev !== entry.dev ||
+            after.ino !== entry.ino ||
+            after.mode !== entry.mode ||
+            after.mtimeMs !== entry.mtimeMs ||
+            after.ctimeMs !== entry.ctimeMs
+          )
+            throw new Error(`Candidate directory changed: ${path}`);
         } else if (entry.isFile() && entry.nlink === 1) {
           const content = await boundedSourceRead(root, path, pinned, diagnostic);
           if (!content || content.mode !== (entry.mode & 0o777))
@@ -188,6 +218,12 @@ async function inspectStoppedCandidate(
             after.ctimeMs !== entry.ctimeMs
           )
             throw new Error(`Candidate changed while reporting: ${path}`);
+          guard();
+          if (destination) {
+            const target = join(destination, path);
+            await writeFile(target, data, { flag: "wx", mode: 0o600 });
+            await chmod(target, content.mode);
+          }
           files.push({
             path,
             identity: `sha256:${createHash("sha256").update(data).digest("hex")}`,
@@ -197,9 +233,10 @@ async function inspectStoppedCandidate(
       }
     };
     await visit(root, "");
-    const identity = identityOf("workflow-frozen-candidate/v1", files);
+    guard();
+    const identity = identityOf("workflow-frozen-candidate/v2", { directories, files });
     if (!identity.ok) throw new Error("Cannot identify stopped candidate");
-    return { root, identity: identity.identity, files };
+    return { root: destination ?? root, identity: identity.identity, directories, files };
   } finally {
     await pinned.close();
   }
@@ -208,7 +245,7 @@ async function inspectStoppedCandidate(
 /** Bounded, local-only reporting after the task has stopped. */
 export async function collectFailureDiff(
   root: string,
-  baseline: ReadonlyMap<string, BaselineFile>,
+  baseline: ReadonlyMap<string, BaselineEntry>,
   limits: { readonly timeMs?: number; readonly bytes?: number; readonly entries?: number } = {},
 ): Promise<string> {
   const timeMs = limits.timeMs ?? 2000;
@@ -240,8 +277,12 @@ export async function collectFailureDiff(
   }, timeMs);
   try {
     const work = (async () => {
-      const candidate = await inspectStoppedCandidate(root, budget);
-      return renderCandidateDiff(baseline, candidate, undefined, budget);
+      const candidate = await inspectCandidate(
+        root,
+        () => controller.signal.throwIfAborted(),
+        budget,
+      );
+      return (await compareCandidate(baseline, candidate, undefined, budget)).diff;
     })();
     return await Promise.race([work, deadline]);
   } finally {
@@ -249,59 +290,54 @@ export async function collectFailureDiff(
     controller.abort();
   }
 }
-/** Copy and identify a stopped implementer's private tree, rejecting unsupported entries. */
-export async function freezeCandidate(root: string, guard: () => void): Promise<FrozenCandidate> {
-  guard();
-  if ((await realpath(root)) !== root) throw new Error("Candidate root is not canonical");
-  const rootStat = await lstat(root);
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink())
-    throw new Error("Invalid candidate root");
-  const destination = await mkdtemp(join(await realpath(tmpdir()), "lorelum-runner-"));
-  const files: { path: string; identity: string; mode: number }[] = [];
+/** Finalize modes only after populating the host-private tree, children before parents. */
+export async function applyDirectoryModes(
+  root: string,
+  directories: readonly CandidateDirectory[],
+  guard: () => void,
+): Promise<void> {
+  let index = directories.length;
   try {
-    const visit = async (directory: string, prefix: string): Promise<void> => {
-      const entries = await readdir(directory);
-      entries.sort();
-      for (const name of entries) {
-        guard();
-        if (name.toLowerCase() === ".git" || name === "." || name === ".." || name.includes("\\"))
-          throw new Error("Unsupported candidate path");
-        const path = prefix ? `${prefix}/${name}` : name;
-        const source = join(directory, name);
-        const entry = await lstat(source);
-        if (entry.isSymbolicLink() || entry.dev !== rootStat.dev)
-          throw new Error(`Unsupported candidate entry: ${path}`);
-        if (entry.isDirectory()) {
-          await mkdir(join(destination, path), { mode: 0o700 });
-          await visit(source, path);
-        } else if (entry.isFile() && entry.nlink === 1) {
-          const data = await readFile(source);
-          guard();
-          const after = await lstat(source);
-          if (
-            after.ino !== entry.ino ||
-            after.size !== entry.size ||
-            after.mtimeMs !== entry.mtimeMs ||
-            !after.isFile() ||
-            after.nlink !== 1
-          )
-            throw new Error(`Candidate changed: ${path}`);
-          const mode = entry.mode & 0o777;
-          await writeFile(join(destination, path), data, { flag: "wx", mode });
-          await chmod(join(destination, path), mode);
-          files.push({
-            path,
-            identity: `sha256:${createHash("sha256").update(data).digest("hex")}`,
-            mode,
-          });
-        } else throw new Error(`Unsupported candidate entry: ${path}`);
-      }
-    };
-    await visit(root, "");
+    while (index > 0) {
+      const directory = directories[--index];
+      if (!directory) throw new Error("Missing candidate directory");
+      guard();
+      const target = join(root, directory.path);
+      await chmod(target, directory.mode);
+      if (((await lstat(target)).mode & 0o7777) !== directory.mode)
+        throw new Error(`Cannot preserve directory mode: ${directory.path}`);
+    }
     guard();
-    const identity = identityOf("workflow-frozen-candidate/v1", files);
-    if (!identity.ok) throw new Error("Cannot identify candidate");
-    return { root: destination, identity: identity.identity, files };
+  } catch (error) {
+    await restoreDirectoryAccess(root, directories.slice(index));
+    throw error;
+  }
+}
+
+/** The copy is private and stopped. Restore owner access so its contents can be removed. */
+async function restoreDirectoryAccess(root: string, directories: readonly CandidateDirectory[]) {
+  for (const directory of directories) {
+    if ((directory.mode & 0o700) !== 0o700) await chmod(join(root, directory.path), 0o700);
+  }
+}
+
+/** Copy and identify a stopped implementer's private tree, rejecting unsupported entries. */
+export async function freezeCandidate(
+  root: string,
+  guard: () => void,
+): Promise<IndependentCandidate> {
+  guard();
+  const destination = await mkdtemp(join(await realpath(tmpdir()), "lorelum-runner-"));
+  try {
+    const frozen = await inspectCandidate(root, guard, undefined, destination);
+    await applyDirectoryModes(destination, frozen.directories, guard);
+    return {
+      ...frozen,
+      async remove() {
+        await restoreDirectoryAccess(destination, frozen.directories);
+        await rm(destination, { recursive: true, force: true });
+      },
+    };
   } catch (error) {
     await rm(destination, { recursive: true, force: true });
     throw error;

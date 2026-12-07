@@ -13,8 +13,11 @@ including ignored files. Supply explicit per-file exclusions with reasons; the
 host must review all included material for sensitive content. Discovery and
 the resulting hashes are not permission to disclose those files to a model.
 Discovery and snapshotting require the Linux `openat2` source helper; if the
-helper or kernel support is unavailable they fail closed. Source root device and
-inode and the reviewed file contents are bound into the host candidate identity.
+helper or kernel support is unavailable they fail closed. The review identity
+binds the source root, file contents and modes, and the paths and permission bits
+of existing parent directories of included Git paths. This includes a directory
+left empty by deleting a tracked file. Unrelated empty source directories and
+directories containing only excluded paths stay outside the snapshot.
 The returned review retains a live root descriptor and cannot be reconstructed
 from JSON. Pass that original review to the session; call
 `closeWorkspaceReview(review)` if abandoning it. A session closes its root
@@ -47,6 +50,9 @@ approved verification configuration is supplied, the session copies the stopped
 candidate into an independent runner, runs authorized checks and invokes the
 public judge review. Success and early failures attempt to construct a validated
 protocol record chain, with missing evidence marked unknown or not started.
+The frozen candidate identity and diff cover every child directory in the private
+tree, including empty directories. The independent copy preserves their modes,
+including sticky and set-group-ID bits. The snapshot root stays private to the host.
 The task's total time limit stops model and sandbox work. After stopping, local
 failure-report collection has a separate maximum of two seconds, 4 MiB of
 diagnostic data and 4096 inspected/accounted entries; it never calls the model
@@ -79,9 +85,11 @@ want the same validation issues before creating a session. On revision, the mode
 receives the full previous plan only when the task and source manifest still match.
 
 Before planning, the trusted host obtains a user disclosure decision for the
-current task and sources to the intended model, calls `grantModelDisclosure(model)`,
-and passes the returned identity as `disclosureIdentity` to `generate`.
-Changed inputs or `revokeModelDisclosure()` invalidate the grant.
+current task and sources to the intended model, calls `grantModelDisclosure(port, modelName)`,
+and passes the returned identity as `disclosureIdentity` to `generate`. The request's
+`config.model` must match that name. To use the port's default, omit the model
+name in both places. Changing recipients requires a new grant. Changed inputs
+or `revokeModelDisclosure()` invalidate the grant.
 `generate({ model, runId, signal, disclosureIdentity, instructions?, config? })`
 requests a tool-free proposal, accepts a JSON message or structured response, validates
 the complete protocol plan and provenance, and rejects changes to the supplied task

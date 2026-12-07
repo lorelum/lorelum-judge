@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { closeWorkspaceReview, discoverWorkspace } from "../src/workspace.js";
+import {
+  closeWorkspaceReview,
+  createWorkspaceSnapshot,
+  discoverWorkspace,
+} from "../src/workspace.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 
@@ -76,6 +80,53 @@ linux("workspace Git index flags", () => {
         await closeWorkspaceReview(review);
       }
     } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("copies only reviewed Git parent directories, preserving their modes and empty parents", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-directories-"));
+    let snapshot: string | undefined;
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+      git("init");
+      git("config", "user.email", "test@example.invalid");
+      git("config", "user.name", "Test");
+      for (const name of ["included", "former", "excluded", "outside-review"]) {
+        await mkdir(join(root, name));
+      }
+      await writeFile(join(root, "included/keep"), "keep");
+      await writeFile(join(root, "former/deleted"), "removed");
+      await writeFile(join(root, "excluded/skip"), "skip");
+      git("add", "included/keep", "former/deleted");
+      git("commit", "-m", "initial");
+      await rm(join(root, "former/deleted"));
+      await chmod(join(root, "former"), 0o750);
+      await chmod(join(root, "included"), 0o1755);
+      const review = await discoverWorkspace(root, [
+        { path: "excluded/skip", reason: "local only" },
+      ]);
+      try {
+        expect(review.directories).toEqual([
+          { path: "former", mode: 0o750 },
+          { path: "included", mode: 0o1755 },
+        ]);
+        snapshot = await createWorkspaceSnapshot(review, () => {});
+        expect((await readdir(snapshot)).sort()).toEqual(["former", "included"]);
+        expect(await readdir(join(snapshot, "former"))).toEqual([]);
+        expect(await readFile(join(snapshot, "included/keep"), "utf8")).toBe("keep");
+        for (const directory of review.directories) {
+          expect((await lstat(join(snapshot, directory.path))).mode & 0o7777).toBe(directory.mode);
+        }
+        await chmod(join(root, "former"), 0o700);
+        await expect(createWorkspaceSnapshot(review, () => {})).rejects.toThrow(
+          "Workspace changed",
+        );
+      } finally {
+        await closeWorkspaceReview(review);
+      }
+    } finally {
+      if (snapshot) await rm(snapshot, { recursive: true, force: true });
       await rm(root, { recursive: true, force: true });
     }
   });

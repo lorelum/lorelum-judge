@@ -1,5 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import type { ProgramCheckerInput } from "@lorelum/judge";
+import { describe, expect, setSystemTime, test } from "bun:test";
+import {
+  buildCalibration,
+  loadVerifiedCalibration,
+  type ProgramCheckerInput,
+} from "@lorelum/judge";
 import { instrumentIdentityV2, measurementDefinitionIdentityV2 } from "@lorelum/judge-protocol";
 import type { SandboxPort } from "@lorelum/judge-runtime";
 import {
@@ -62,6 +66,35 @@ function input(sandbox: SandboxPort): EvidenceReviewInput {
         }),
       },
     },
+  };
+}
+
+function gatePolicy(
+  review: { definition: unknown; instrument: unknown },
+  criterionIds: string[] = ["c1"],
+) {
+  const definitionId = measurementDefinitionIdentityV2(review.definition);
+  const instrumentId = instrumentIdentityV2(review.instrument);
+  if (!definitionId.ok || !instrumentId.ok) throw new Error("identity fixture invalid");
+  return {
+    schema: "lorelum.judge.gate-policy/v2",
+    id: "policy",
+    definitionIdentity: definitionId.identity,
+    instrumentIdentity: instrumentId.identity,
+    scopes: [{ taskClass: "code", evidenceShape: "code", criterionIds }],
+    criteria: criterionIds.map((criterionId) => ({
+      criterionId,
+      acceptedVerdicts: ["met"],
+      requiredCaseKinds: ["decisive", "equivalent", "anti"],
+    })),
+    minimumAgreement: 1,
+    minimumGroupsPerCaseKind: 1,
+    confidenceLevel: 0.95,
+    maximumFalseAcceptRate: 0.05,
+    maximumFalseRejectRate: 0.1,
+    maximumAbstentionRate: 0.2,
+    maximumDisagreementRate: 0.2,
+    onUncalibrated: "diagnostic",
   };
 }
 
@@ -198,31 +231,7 @@ describe("independent evidence review", () => {
     const options = input(sandbox);
     const first = await runEvidenceReview(options);
     if (!first.review?.ok) throw new Error("review fixture invalid");
-    const definitionId = measurementDefinitionIdentityV2(first.review.value.definition);
-    const instrumentId = instrumentIdentityV2(first.review.value.instrument);
-    if (!definitionId.ok || !instrumentId.ok) throw new Error("identity fixture invalid");
-    const policy = {
-      schema: "lorelum.judge.gate-policy/v2",
-      id: "policy",
-      definitionIdentity: definitionId.identity,
-      instrumentIdentity: instrumentId.identity,
-      scopes: [{ taskClass: "code", evidenceShape: "code", criterionIds: ["c1"] }],
-      criteria: [
-        {
-          criterionId: "c1",
-          acceptedVerdicts: ["met"],
-          requiredCaseKinds: ["decisive", "equivalent", "anti"],
-        },
-      ],
-      minimumAgreement: 1,
-      minimumGroupsPerCaseKind: 1,
-      confidenceLevel: 0.95,
-      maximumFalseAcceptRate: 0.05,
-      maximumFalseRejectRate: 0.1,
-      maximumAbstentionRate: 0.2,
-      maximumDisagreementRate: 0.2,
-      onUncalibrated: "diagnostic",
-    };
+    const policy = gatePolicy(first.review.value);
     const result = await runEvidenceReview({
       ...options,
       review: {
@@ -232,7 +241,6 @@ describe("independent evidence review", () => {
           taskClass: "code",
           evidenceShape: "code",
           policy,
-          now: "2026-10-18T00:00:00.000Z",
         },
       },
     });
@@ -243,6 +251,141 @@ describe("independent evidence review", () => {
     expect(result.gate.value.enforcementEligibility).toBe(false);
     expect(result.gate.value.reasons).toContain("calibration_unavailable");
     expect(result.enforcement).toBe("ineligible");
+  });
+  test("calibration expiring during review cannot enforce at its expiry boundary", async () => {
+    const options = input({
+      async run() {
+        return { status: "completed", exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    const first = await runEvidenceReview(options);
+    if (!first.review?.ok) throw new Error("invalid review");
+    const reviewed = first.review.value;
+    const attempt = reviewed.execution.attempts[0];
+    if (!attempt?.run || !attempt.evidenceBundle) throw new Error("missing observation");
+    const { run, evidenceBundle } = attempt;
+    const policy = {
+      ...gatePolicy(reviewed),
+      maximumFalseAcceptRate: 1,
+      maximumFalseRejectRate: 1,
+      maximumAbstentionRate: 1,
+      maximumDisagreementRate: 1,
+    };
+    const calibrationInput = {
+      definition: reviewed.definition,
+      instrument: reviewed.instrument,
+      policy,
+      validFrom: "2026-01-01T00:00:00.000Z",
+      validUntil: "2026-02-01T00:00:00.000Z",
+      dataset: {
+        schema: "lorelum.judge.calibration-dataset/v1",
+        id: "clock-fixture",
+        definitionIdentity: run.definitionIdentity,
+        instrumentIdentity: run.instrumentIdentity,
+        taskGroups: ["decisive", "equivalent", "anti"].map((caseKind, index) => {
+          const verdict = caseKind === "anti" ? "unmet" : "met";
+          return {
+            id: caseKind,
+            taskIdentity: `sha256:${String(index).repeat(64)}`,
+            split: "holdout",
+            taskClass: "code",
+            evidenceShape: "code",
+            cases: [
+              {
+                id: caseKind,
+                criterionId: "c1",
+                expectedVerdict: verdict,
+                caseKind,
+                provenance: { origin: "user", ref: "clock-fixture" },
+                evidenceIds: ["check-1"],
+                observations: [
+                  {
+                    id: caseKind,
+                    status: "completed",
+                    run: {
+                      ...run,
+                      id: caseKind,
+                      verdicts: run.verdicts.map((item) => ({ ...item, verdict })),
+                    },
+                    evidenceBundle,
+                  },
+                ],
+              },
+            ],
+          };
+        }),
+      },
+    };
+    const built = buildCalibration(calibrationInput);
+    if (!built.ok) throw new Error(JSON.stringify(built.issues));
+    const calibration = loadVerifiedCalibration({
+      ...calibrationInput,
+      report: built.value.report,
+      artifact: { ...built.value.artifacts[0], status: "enforced" },
+    });
+    if (!calibration.ok) throw new Error(JSON.stringify(calibration.issues));
+    const gate = {
+      id: "gate",
+      taskClass: "code",
+      evidenceShape: "code",
+      policy,
+      calibration: calibration.value,
+      // Legacy callers can still supply a proposal timestamp at runtime.
+      now: calibrationInput.validFrom,
+    };
+    const review = { ...options.review, gate };
+    try {
+      setSystemTime(new Date(calibrationInput.validFrom));
+      const current = await runEvidenceReview({ ...options, review });
+      expect(current.gate?.ok && current.gate.value.enforcementEligibility).toBe(true);
+      const expired = await runEvidenceReview({
+        ...options,
+        review,
+        authorize(stage) {
+          if (stage === "after_review") setSystemTime(new Date(calibrationInput.validUntil));
+        },
+      });
+      expect(expired.gate?.ok && expired.gate.value.decision.executionMode).toBe("diagnostic");
+      expect(expired.gate?.ok && expired.gate.value.enforcementEligibility).toBe(false);
+      expect(expired.enforcement).toBe("ineligible");
+    } finally {
+      setSystemTime();
+    }
+  });
+  test("a failed sandbox without a command exit never produces negative check evidence", async () => {
+    for (const exitCode of [null, 0, -1]) {
+      const options = input({
+        async run() {
+          return { status: "failed", exitCode, stdout: "", stderr: "check unavailable" };
+        },
+      });
+      let received: ProgramCheckerInput["evidence"] = [];
+      const result = await runEvidenceReview({
+        ...options,
+        review: {
+          ...options.review,
+          ports: {
+            checker: ({ evidence }) => {
+              received = evidence;
+              return {
+                verdicts: [
+                  {
+                    schema: "lorelum.judge.verdict/v1",
+                    criterionId: "c1",
+                    verdict: "insufficient",
+                    evidenceIds: [],
+                  },
+                ],
+              };
+            },
+          },
+        },
+      });
+      expect(result.checks[0]?.status).toBe("unavailable");
+      expect(result.checks[0]?.exitCode).toBeNull();
+      expect(received).toEqual([{ id: "check-1", status: "unavailable" }]);
+      expect(result.enforcement).toBe("ineligible");
+    }
   });
   test("records failure and truncation without treating either as success", async () => {
     let n = 0;
@@ -282,7 +425,7 @@ describe("independent evidence review", () => {
       async run() {
         const position = calls++ % 4;
         if (position === 0)
-          return { status: "completed", exitCode: 1, stdout: "", stderr: "real failure" };
+          return { status: "failed", exitCode: 1, stdout: "", stderr: "real failure" };
         if (position === 1)
           return { status: "truncated", exitCode: null, stdout: "partial output", stderr: "" };
         if (position === 2)
@@ -320,29 +463,7 @@ describe("independent evidence review", () => {
     ];
     const first = await runEvidenceReview({ ...options, checks, review });
     if (!first.review?.ok) throw new Error("review fixture invalid");
-    const definitionId = measurementDefinitionIdentityV2(first.review.value.definition);
-    const instrumentId = instrumentIdentityV2(first.review.value.instrument);
-    if (!definitionId.ok || !instrumentId.ok) throw new Error("identity fixture invalid");
-    const policy = {
-      schema: "lorelum.judge.gate-policy/v2",
-      id: "policy",
-      definitionIdentity: definitionId.identity,
-      instrumentIdentity: instrumentId.identity,
-      scopes: [{ taskClass: "code", evidenceShape: "code", criterionIds: ["c1", "c2"] }],
-      criteria: ["c1", "c2"].map((criterionId) => ({
-        criterionId,
-        acceptedVerdicts: ["met"],
-        requiredCaseKinds: ["decisive", "equivalent", "anti"],
-      })),
-      minimumAgreement: 1,
-      minimumGroupsPerCaseKind: 1,
-      confidenceLevel: 0.95,
-      maximumFalseAcceptRate: 0.05,
-      maximumFalseRejectRate: 0.1,
-      maximumAbstentionRate: 0.2,
-      maximumDisagreementRate: 0.2,
-      onUncalibrated: "diagnostic",
-    };
+    const policy = gatePolicy(first.review.value, ["c1", "c2"]);
     const result = await runEvidenceReview({
       ...options,
       checks,
@@ -353,7 +474,6 @@ describe("independent evidence review", () => {
           taskClass: "code",
           evidenceShape: "code",
           policy,
-          now: "2026-10-18T00:00:00.000Z",
         },
       },
     });
