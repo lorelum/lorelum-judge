@@ -105,15 +105,31 @@ function appendProblems(
   for (const group of groups.values()) {
     const first = group[0];
     if (!first) continue;
-    const bodies = new Map<string, Set<string>>();
+    const locationIds = new Set(first.locations.map((loc) => loc.itemId));
+    const bodies = new Map<string, Map<string, Set<string>>>();
     for (const problem of group) {
       const body = `${plain(problem.condition)}\n${plain(problem.impact)}\n\n${plain(problem.rationale)}`;
-      const titles = bodies.get(body);
+      const support = evidenceSummary(
+        problem.evidenceIds.filter((id) => !locationIds.has(id)),
+        sources,
+      );
+      let bySupport = bodies.get(body);
+      if (!bySupport) {
+        bySupport = new Map();
+        bodies.set(body, bySupport);
+      }
+      const titles = bySupport.get(support);
       if (titles) titles.add(plain(problem.title));
-      else bodies.set(body, new Set([plain(problem.title)]));
+      else bySupport.set(support, new Set([plain(problem.title)]));
     }
-    for (const [body, titles] of bodies) {
-      lines.push("", `### ${[...titles].join(" / ")}`, "", body);
+    for (const [body, bySupport] of bodies) {
+      const titles = [...bySupport.values()].flatMap((names) => [...names]);
+      lines.push("", `### ${titles.join(" / ")}`, "", body);
+      for (const [support, names] of bySupport) {
+        if (!support) continue;
+        const owner = bySupport.size === 1 ? "" : `（${[...names].join(" / ")}）`;
+        lines.push(`补充依据${owner}：${support}`);
+      }
     }
     lines.push(
       "",

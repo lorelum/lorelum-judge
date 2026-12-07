@@ -1939,6 +1939,14 @@ export class SessionRouter {
           this.#emit("disclosure", "proposed", "proposed");
           break;
         }
+        case "planning.dismissPreview": {
+          const pending = this.#disclosure;
+          if (!pending || pending.identity !== data.identity)
+            throw new Error("Disclosure preview does not match");
+          this.#disclosure = undefined;
+          this.#emit("disclosure", "authorization", "denied");
+          break;
+        }
         case "planning.authorize": {
           const pending = this.#disclosure;
           const model = this.#requireModel();

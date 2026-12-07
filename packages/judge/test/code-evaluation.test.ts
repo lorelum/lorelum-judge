@@ -203,11 +203,13 @@ test("findings at one location share metadata and only share identical explanati
   );
   if (!evaluation.ok) throw new Error(JSON.stringify(evaluation.issues));
   const result = evaluation.value.result;
-  const original = result?.problems[0];
-  if (!result || !original) throw new Error("expected the recorded list finding");
+  const found = result?.problems[0];
+  const support = evaluation.value.source.items.find((item) => item.role === "requirement");
+  if (!result || !found || !support) throw new Error("expected the list finding and requirement");
+  const original: typeof found = { ...found, evidenceIds: [...found.evidenceIds, support.id] };
   const duplicate = { ...original, id: "same", title: "未应用条数上限", criterionId: "behavior" };
   const separate = {
-    ...original,
+    ...found,
     id: "distinct",
     title: "返回数组仍可被调用方修改",
     condition: "调用方修改返回值",
@@ -230,11 +232,17 @@ test("findings at one location share metadata and only share identical explanati
     separate.rationale,
     "代码片段第 1 行",
     "引用资料：代码片段",
+    "补充依据：用户明确要求",
     "尚不能确定是否由本次变更引入",
     "此项另有依据。",
   ])
     expect(text.split(field)).toHaveLength(2);
   for (const p of [original, duplicate, separate]) expect(text).toContain(p.title);
+  const findings = text.split("## 标准与要求对照")[0];
+  expect(findings).not.toContain(support.id);
+  expect(findings).not.toContain("补充依据：代码片段");
+  expect(findings).not.toContain("用户明确要求第");
+  expect(findings?.split(`### ${separate.title}`)[1]).not.toContain("补充依据");
   expect(text).toContain(separate.condition);
   expect(text).toContain(separate.impact);
 });

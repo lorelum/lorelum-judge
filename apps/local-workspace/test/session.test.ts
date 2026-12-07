@@ -127,6 +127,32 @@ describe("local workspace session router", () => {
     expect(rejected.state.plan?.status).toBe("revoked");
   });
 
+  test("dismissing an unsent preview preserves the confirmed plan and checks the displayed identity", async () => {
+    const session = new SessionRouter();
+    const { plan } = await createPlan(session);
+    const confirmed = await call(session, "planning.confirm", {
+      identity: plan!.identity,
+      revision: plan!.revision,
+    });
+    expect(confirmed.state.plan?.eligible).toBe(true);
+    const first = await call(session, "planning.preview", { instructions: "First revision" });
+    const second = await call(session, "planning.preview", { instructions: "Second revision" });
+    const identity = second.state.disclosure!.identity;
+    const stale = await call(session, "planning.dismissPreview", {
+      identity: first.state.disclosure!.identity,
+    });
+    expect(stale.ok).toBe(false);
+    expect(stale.state.disclosure).toEqual(second.state.disclosure);
+    expect((await call(session, "planning.authorize", { identity })).ok).toBe(true);
+
+    const dismissed = await call(session, "planning.dismissPreview", { identity });
+    expect(dismissed.ok).toBe(true);
+    expect(dismissed.state.disclosure).toBeNull();
+    expect(dismissed.state.plan).toEqual(confirmed.state.plan);
+    expect((await call(session, "planning.authorize", { identity })).ok).toBe(false);
+    expect((await call(session, "planning.generate", { identity })).ok).toBe(false);
+  });
+
   test("a dismissed or invalid proposal can be retried; resolving one displayed conflict carries the other", async () => {
     let calls = 0;
     const sent: string[] = [];

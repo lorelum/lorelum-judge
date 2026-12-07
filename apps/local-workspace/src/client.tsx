@@ -302,6 +302,17 @@ function readReviewInput(text: string) {
   };
 }
 
+// Quote one recorded finding, not each criterion or location it affects.
+function briefFinding(title: string, impact: string): string {
+  const excerpt = (value: string, limit: number) => {
+    const text = value.trim().replace(/\s+/g, " ");
+    return text.length > limit ? `${text.slice(0, limit).trimEnd()}…` : text;
+  };
+  const heading = excerpt(title, 72);
+  const effect = excerpt(impact, 160);
+  return heading === effect ? heading : `${heading}：${effect}`;
+}
+
 function analysisMessage(
   kind: AnalysisKind,
   result: AnalysisResult,
@@ -366,7 +377,7 @@ function analysisMessage(
       if (relevant.length) {
         const high = relevant.filter((item) => item.severity === "high").length;
         summary.push(
-          `${comparison ? "本次改动新增或加重" : "已检查范围内发现"} ${relevant.length} 项问题${high ? `，其中 ${high} 项影响较大` : ""}。`,
+          `${comparison ? "本次改动新增或加重的问题记录" : "已检查范围内的问题记录"}共 ${relevant.length} 项${high ? `，其中 ${high} 项影响较大` : ""}。`,
         );
       } else if (comparison) {
         summary.push("已检查的改动中，暂未确认新增或加重的问题。");
@@ -375,6 +386,12 @@ function analysisMessage(
       }
       if (problems.length > relevant.length)
         summary.push(`另有 ${problems.length - relevant.length} 项既有或归因待核实的观察。`);
+      const candidates = relevant.length ? relevant : problems;
+      const first =
+        candidates.find((item) => item.severity === "high") ??
+        candidates.find((item) => item.severity === "medium") ??
+        candidates[0];
+      if (first) summary.push(briefFinding(first.title, first.impact));
       const unmet = findings.verdicts.filter(
         (item) => item.verdict === "weak" || item.verdict === "unmet",
       ).length;
@@ -408,7 +425,9 @@ function analysisMessage(
     const suggestions = report?.result?.suggestions ?? [];
     if (report?.result) {
       const required = suggestions.filter((item) => item.category === "required").length;
-      return `${analysisStatuses[result.status]}。共 ${suggestions.length} 条建议${required ? `，其中 ${required} 条需要处理` : ""}。`;
+      const first = suggestions.find((item) => item.category === "required") ?? suggestions[0];
+      const outcome = `${analysisStatuses[result.status]}。共 ${suggestions.length} 条建议${required ? `，其中 ${required} 条需要处理` : ""}。`;
+      return first ? `${outcome}\n${briefFinding(first.direction, first.impact)}` : outcome;
     }
     const firstGap = report?.gaps[0];
     if (firstGap) issues.push(firstGap.message);
@@ -678,15 +697,27 @@ function App() {
   const messagesRef = useRef<HTMLDivElement>(null);
   const modelDialog = useRef<HTMLDialogElement>(null);
   const projectDialog = useRef<HTMLDialogElement>(null);
-  const conversationScopeStart = useRef(0);
+  const beforeConversationScope = useRef(new WeakSet<ConversationMessage>());
   const activePullRequest = useRef<string | null>(null);
   const [submittedReview, setSubmittedReview] = useState<(Submission & { id: string }) | null>(
     null,
   );
-  const submittedPlan = useRef<Submission | null>(null);
-  const [resolution, setResolution] = useState<{ identity: string; ids: string[] } | null>(null);
+  const [submittedPlan, setSubmittedPlan] = useState<{
+    submission: Submission;
+    previewId: string;
+    sequence: number;
+  } | null>(null);
+  const [resolution, setResolution] = useState<{
+    identity: string;
+    revision: number;
+    ids: string[];
+  } | null>(null);
   const selectedConflicts =
-    resolution?.identity === state?.plan?.identity ? (resolution?.ids ?? []) : [];
+    resolution &&
+    resolution.identity === state?.plan?.identity &&
+    resolution.revision === state?.plan?.revision
+      ? resolution.ids
+      : [];
   const [trackingPlan, setTrackingPlan] = useState(false);
   const seenPlan = useRef("");
   const [analysisBusy, setAnalysisBusy] = useState<AnalysisKind | null>(null);
@@ -735,6 +766,13 @@ function App() {
   const restoreDraft = useCallback((sent: Submission) => {
     setDraft((current) => (current === sent.cleared ? sent.original : current));
   }, []);
+  useEffect(() => {
+    if (!submittedPlan || !state || state.sequence < submittedPlan.sequence) return;
+    if (state.disclosure?.identity !== submittedPlan.previewId) {
+      restoreDraft(submittedPlan.submission);
+      setSubmittedPlan(null);
+    }
+  }, [submittedPlan, state, restoreDraft]);
   const chatCancelRequested = useRef(false);
   const planningStopRequested = useRef(false);
   const stopInFlight = useRef(false);
@@ -748,14 +786,16 @@ function App() {
   }, [state?.chatTurns, state?.reviewTurns]);
 
   useEffect(() => {
-    if (!turns.size) return;
     setConversation((messages) => {
-      const known = new Set(messages.map((message) => message.turnId));
+      const retained = messages.some((message) => message.turnId && !turns.has(message.turnId))
+        ? messages.filter((message) => !message.turnId || turns.has(message.turnId))
+        : messages;
+      const known = new Set(retained.map((message) => message.turnId));
       const additions: ConversationMessage[] = [];
       for (const turn of turns.values())
         if (!known.has(turn.id))
           additions.push({ role: "user", content: turn.userText, turnId: turn.id });
-      return additions.length ? [...messages, ...additions] : messages;
+      return additions.length ? [...retained, ...additions] : retained;
     });
   }, [turns]);
 
@@ -968,20 +1008,22 @@ function App() {
       setError("请先选择模型或离线演示。");
       return;
     }
-    const targets = selectedConflicts.length && !newPlan ? [] : readReviewInput(text).pullRequests;
+    const targets = readReviewInput(text).pullRequests;
     if (targets.length > 1) {
       setError("请指出这次计划以哪个 PR 为准。");
       return;
     }
     const submission = submit();
-    submittedPlan.current = submission;
     setExecutionReview(false);
     planningStopRequested.current = false;
     const target = targets[0];
     const url =
       target && (newPlan || !state.plan || target !== activePullRequest.current) ? target : null;
     if (state.plan && !url && !newPlan) {
-      if (state.disclosure && !(await action("planning.revokeDisclosure", {}))) {
+      if (
+        state.disclosure &&
+        !(await action("planning.dismissPreview", { identity: state.disclosure.identity }))
+      ) {
         restoreDraft(submission);
         setConversation((messages) => [
           ...messages,
@@ -1003,7 +1045,13 @@ function App() {
             }
           : {}),
       });
-      if (!preview) {
+      if (preview?.disclosure) {
+        setSubmittedPlan({
+          submission,
+          previewId: preview.disclosure.identity,
+          sequence: preview.sequence,
+        });
+      } else {
         restoreDraft(submission);
         setConversation((messages) => [
           ...messages,
@@ -1015,7 +1063,7 @@ function App() {
       }
       return;
     }
-    if (url || newPlan) conversationScopeStart.current = conversation.length;
+    if (url || newPlan) beforeConversationScope.current = new WeakSet(conversation);
     if (url) {
       setConversation((messages) => [
         ...messages,
@@ -1035,8 +1083,7 @@ function App() {
       !!evaluation.sourceIdentity &&
       ["completed", "partial"].includes(state.evaluation.status);
     const history = conversation
-      .slice(conversationScopeStart.current)
-      .filter((message) => message.role === "user")
+      .filter((message) => message.role === "user" && !beforeConversationScope.current.has(message))
       .flatMap(({ role, content, turnId }): ChatMessage[] => {
         const turn = turnId && turns.get(turnId);
         const reply = turn && "reply" in turn && turn.status === "completed" && turn.reply;
@@ -1101,7 +1148,13 @@ function App() {
       setNewPlan(false);
       setTrackingPlan(true);
       const preview = await action("planning.preview", { instructions: "" });
-      if (!preview) {
+      if (preview?.disclosure) {
+        setSubmittedPlan({
+          submission,
+          previewId: preview.disclosure.identity,
+          sequence: preview.sequence,
+        });
+      } else {
         restoreDraft(submission);
         setConversation((messages) => [
           ...messages,
@@ -1127,12 +1180,15 @@ function App() {
     const pending = state?.disclosure;
     if (!pending) return;
     const request = JSON.stringify(pending.request);
+    const submission =
+      submittedPlan?.previewId === pending.identity ? submittedPlan.submission : null;
+    setSubmittedPlan(null);
     planningStopRequested.current = false;
     setPlanningBusy(true);
     try {
       const authorized = await action("planning.authorize", { identity: pending.identity });
       if (!authorized) {
-        if (submittedPlan.current) restoreDraft(submittedPlan.current);
+        if (submission) restoreDraft(submission);
         return;
       }
       if (
@@ -1141,7 +1197,7 @@ function App() {
         JSON.stringify(authorized.disclosure.request) !== request
       ) {
         setError("披露已变化，请重新预览并授权。");
-        if (submittedPlan.current) restoreDraft(submittedPlan.current);
+        if (submission) restoreDraft(submission);
         return;
       }
       const generated = await action(
@@ -1150,9 +1206,7 @@ function App() {
         true,
         planningStopRequested,
       );
-      if ((!generated || planningStopRequested.current) && submittedPlan.current)
-        restoreDraft(submittedPlan.current);
-      submittedPlan.current = null;
+      if ((!generated || planningStopRequested.current) && submission) restoreDraft(submission);
     } finally {
       setPlanningBusy(false);
     }
@@ -1296,10 +1350,8 @@ function App() {
     const text = shortcut ? "生成修改建议" : conversationInput.trim();
     if (!canStart || !text || !state) return;
     const submit = (turnId?: string) => {
-      setConversation((messages) => [
-        ...messages,
-        { role: "user", content: text, ...(turnId === undefined ? {} : { turnId }) },
-      ]);
+      // The host supplies accepted chat/review prompts, replies and their retention boundary.
+      if (!turnId) setConversation((messages) => [...messages, { role: "user", content: text }]);
       const cleared = { text: "" };
       setDraft(cleared);
       return { original: draft, cleared };
@@ -1391,7 +1443,7 @@ function App() {
       );
       if (started) {
         if (kind === "evaluation") {
-          conversationScopeStart.current = conversation.length;
+          beforeConversationScope.current = new WeakSet(conversation);
           activePullRequest.current = null;
         }
         setSubmittedReview({ ...submission, id: turnId });
@@ -1832,9 +1884,10 @@ function App() {
               )}
               {conversation.map((message, index) => {
                 const turn = message.turnId && turns.get(message.turnId);
+                if (message.turnId && !turn) return null;
                 return (
-                  // biome-ignore lint/suspicious/noArrayIndexKey: Messages are append-only.
-                  <div key={index}>
+                  // biome-ignore lint/suspicious/noArrayIndexKey: Local notices have no turn state.
+                  <div key={message.turnId ?? index}>
                     <Message
                       from={
                         message.role === "assistant" && !message.label ? "system" : message.role
@@ -1894,12 +1947,11 @@ function App() {
                     <Button
                       variant="flat"
                       disabled={busy || planningBusy}
-                      onClick={async () => {
-                        if (await action("planning.revokeDisclosure", {})) {
-                          if (submittedPlan.current) restoreDraft(submittedPlan.current);
-                          submittedPlan.current = null;
-                        }
-                      }}
+                      onClick={() =>
+                        void action("planning.dismissPreview", {
+                          identity: state.disclosure?.identity,
+                        })
+                      }
                     >
                       取消本次预览
                     </Button>
@@ -1934,6 +1986,7 @@ function App() {
                               onChange={(event) =>
                                 setResolution({
                                   identity: state.plan!.identity,
+                                  revision: state.plan!.revision,
                                   ids: event.target.checked
                                     ? [...selectedConflicts, item.id]
                                     : selectedConflicts.filter((id) => id !== item.id),
