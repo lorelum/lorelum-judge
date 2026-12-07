@@ -324,7 +324,15 @@ describe("planning session", () => {
         resolution: { ...options.resolution, conflictIds: [format.id] },
       }),
     ).toMatchObject({ ok: false, error: { kind: "state" } });
-    const next = await session.generate(options);
+    const next = await session.generate({
+      ...options,
+      model: modelFor((plan, request) => {
+        const prompt = JSON.parse(required(request.messages[1]).content);
+        expect(prompt.previousPlan).toBeUndefined();
+        expect(prompt.selectedConflicts).toEqual([shape]);
+        return plan;
+      }),
+    });
     if (!next.ok) throw new Error("unrelated source change must not stale the selection");
     expect(next.value.plan.conflicts).toEqual([format]);
     expect(next.value.decision).toEqual(options.resolution);

@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Identity, WorkflowDecision } from "@lorelum/judge-protocol";
-import type { ModelPort, ModelRequest, ModelResponse } from "@lorelum/judge-runtime";
 import { planRevision } from "./conflicts.js";
 import { type PlanningInputs, validatePlanningInputs } from "./inputs.js";
+import { callModel } from "./model.js";
 import {
   type Draft,
   type GeneratePlanOptions,
@@ -12,17 +12,6 @@ import {
 } from "./planning-types.js";
 import { acceptProposal, buildRequest } from "./proposal.js";
 import { type DraftState, decide, reviewOf, statusOf } from "./session-state.js";
-
-async function callModel(
-  model: ModelPort,
-  request: ModelRequest,
-): Promise<PlanningResult<ModelResponse>> {
-  try {
-    return { ok: true, value: await model.generate(request) };
-  } catch (error) {
-    return { ok: false, error: { kind: "model", error } };
-  }
-}
 
 export class PlanningSession {
   readonly #id: string;
@@ -56,19 +45,31 @@ export class PlanningSession {
     return { ok: true, value: null };
   }
 
-  async generate(options: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
+  async generate({
+    model,
+    resolution,
+    instructions = "",
+    ...requestOptions
+  }: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
     const token = this.#invalidatePremises();
     const inputs = this.#inputs;
     const draft = this.#state?.draft ?? null;
-    if (options.signal.aborted) return stateError("Planning request was aborted");
-    const revision = planRevision(draft, inputs, options.resolution, options.instructions ?? "");
+    if (requestOptions.signal.aborted) return stateError("Planning request was aborted");
+    const revision = planRevision(draft, inputs, resolution, instructions);
     if (!revision.ok) return revision;
-    const request = buildRequest(this.#id, revision.value, inputs, draft, options);
-    const response = await callModel(options.model, request);
+    const request = buildRequest(
+      this.#id,
+      revision.value,
+      inputs,
+      draft,
+      requestOptions,
+      instructions,
+    );
+    const response = await callModel(model, request);
     if (!response.ok) return response;
     const proposal = acceptProposal(response.value, this.#id, revision.value, inputs);
     if (!proposal.ok) return proposal;
-    return this.#commit(token, options.signal, proposal.value, revision.value.decision);
+    return this.#commit(token, request.signal, proposal.value, revision.value.decision);
   }
 
   #commit(

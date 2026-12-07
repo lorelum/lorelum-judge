@@ -1,6 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  snapshot,
   validateWorkflowPlan,
   type WorkflowPlan,
   type WorkflowSource,
@@ -9,6 +8,7 @@ import {
 import type { ModelRequest, ModelResponse } from "@lorelum/judge-runtime";
 import type { RevisionPlan } from "./conflicts.js";
 import type { PlanningInputs } from "./inputs.js";
+import { readProposal } from "./model.js";
 import {
   type Draft,
   type GeneratePlanOptions,
@@ -46,9 +46,10 @@ export function buildRequest(
   revision: RevisionPlan,
   inputs: PlanningInputs,
   draft: Draft | null,
-  options: GeneratePlanOptions,
+  options: Pick<GeneratePlanOptions, "runId" | "signal" | "config">,
+  instructions: string,
 ): ModelRequest {
-  const { runId, signal, config, instructions = "" } = options;
+  const { runId, signal, config } = options;
   const { decision } = revision;
   // Old steps and criteria may quote withdrawn sources, even if the manifest itself is redacted.
   const previousPlan =
@@ -74,6 +75,10 @@ export function buildRequest(
           sources: inputs.sources,
           previousPlan,
           knownConflicts: revision.carried,
+          selectedConflicts:
+            !previousPlan && decision
+              ? draft?.plan.conflicts.filter((c) => decision.conflictIds?.includes(c.id))
+              : undefined,
           resolution:
             decision?.action === "resolve"
               ? { planIdentity: decision.planIdentity, conflictIds: decision.conflictIds }
@@ -83,30 +88,6 @@ export function buildRequest(
       },
     ],
   };
-}
-
-function readProposal(response: ModelResponse): PlanningResult<unknown> {
-  try {
-    const envelope = snapshot(response);
-    if (typeof envelope !== "object" || envelope === null || !("kind" in envelope)) {
-      return responseError("Model returned an invalid response envelope");
-    }
-    switch (envelope.kind) {
-      case "structured":
-        if ("value" in envelope) return { ok: true, value: envelope.value };
-        break;
-      case "message":
-        if ("content" in envelope && typeof envelope.content === "string") {
-          return { ok: true, value: JSON.parse(envelope.content) as unknown };
-        }
-        break;
-      case "tool_calls":
-        return responseError("Model requested tools in a tool-free planning request");
-    }
-    return responseError("Model returned an invalid response envelope");
-  } catch {
-    return responseError("Model response could not be read as a JSON plan");
-  }
 }
 
 function matchesTask(plan: WorkflowPlan, task: PlanningInputs["task"]): boolean {
