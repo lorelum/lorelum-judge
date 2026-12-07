@@ -90,7 +90,12 @@ linux("controlled execution", () => {
         disclosureIdentity: plan.grantModelDisclosure(planningModel),
       });
       if (!proposal.ok) throw new Error("planning failed");
-      plan.confirm(proposal.value.identity, proposal.value.revision);
+      const confirmed = plan.confirm(
+        proposal.value.identity,
+        proposal.value.revision,
+        "test:confirm-file-edit-plan",
+      );
+      expect(confirmed.ok && confirmed.value.operationAuthorized === false).toBe(true);
       const session = new ControlledExecutionSession(plan, workspace);
       const permission = session.propose({
         planIdentity: proposal.value.identity,
@@ -358,6 +363,33 @@ linux("controlled execution", () => {
       expect(
         workspace.candidates.find((item) => item.path === "secret.txt")?.contentIdentity,
       ).toBeNull();
+
+      const staleWorkspace = await discoverWorkspace(root, [
+        { path: "secret.txt", reason: "sensitive" },
+      ]);
+      const staleSession = new ControlledExecutionSession(plan, staleWorkspace);
+      const stalePermission = staleSession.propose(permission.permission);
+      staleSession.authorize(
+        stalePermission.identity,
+        implementer,
+        "test:approve-before-revocation",
+      );
+      plan.revokeModelDisclosure();
+      expect(plan.review()).toMatchObject({
+        status: "invalidated",
+        eligible: false,
+        decision: { action: "confirm", hostDecisionRef: "test:confirm-file-edit-plan" },
+      });
+      const stale = await staleSession.implement({
+        model: implementer,
+        sandbox,
+        runId: "stale-confirmation",
+        signal: new AbortController().signal,
+      });
+      expect(stale.status).toBe("cancelled");
+      expect(stale.workspaceRoot).toBeNull();
+      expect(stale.usage.modelCalls).toBe(0);
+      expect(sandboxRuns).toBe(0);
     } finally {
       if (limitedCopy) await rm(limitedCopy, { recursive: true, force: true });
       if (modeCopy) await rm(modeCopy, { recursive: true, force: true });

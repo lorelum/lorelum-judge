@@ -140,10 +140,17 @@ export async function runWorkflowExecution() {
       revision.ok && !plan.isEligible(first.value.identity, first.value.revision),
       "adjustment must invalidate the previous plan",
     );
-    const confirmed = plan.confirm(revision.value.identity, revision.value.revision);
+    const confirmed = plan.confirm(
+      revision.value.identity,
+      revision.value.revision,
+      "consumer:confirm-adjusted-execution-plan",
+    );
     assert(
-      confirmed.ok && plan.isEligible(revision.value.identity, revision.value.revision),
-      "revised plan must be explicitly confirmed",
+      confirmed.ok &&
+        confirmed.value.decision?.action === "confirm" &&
+        confirmed.value.operationAuthorized === false &&
+        plan.isEligible(revision.value.identity, revision.value.revision),
+      "confirmation must make the revised plan eligible while leaving execution unauthorized",
     );
 
     const implementer = {
@@ -353,7 +360,7 @@ export async function runWorkflowExecution() {
             session.authorize(
               proposal.identity,
               implementer,
-              "consumer-negative-user-decision",
+              "consumer:authorize-execution-without-file-reads",
               checker,
             );
         }
@@ -417,7 +424,11 @@ export async function runWorkflowExecution() {
       async generate(request) {
         const response = await planner.generate(request);
         response.value.conflicts = [
-          { description: "The user must resolve conflicting requirements", sourceIds: ["request"] },
+          {
+            id: "candidate-content",
+            description: "The user must resolve conflicting requirements",
+            sourceIds: ["request"],
+          },
         ];
         return response;
       },
@@ -430,13 +441,15 @@ export async function runWorkflowExecution() {
       disclosureIdentity: conflictDisclosure,
     });
     assert(
-      conflict.ok && conflict.value.plan.conflicts.length === 1,
+      conflict.ok && conflict.value.plan.conflicts[0]?.id === "candidate-content",
       "unresolved conflict must remain visible",
     );
-    assert(
-      !conflicting.confirm(conflict.value.identity, conflict.value.revision).ok,
-      "conflicted plan cannot be confirmed",
+    const refused = conflicting.confirm(
+      conflict.value.identity,
+      conflict.value.revision,
+      "consumer:attempt-confirm-conflicting-plan",
     );
+    assert(!refused.ok && refused.error.kind === "state", "conflicted plan cannot be confirmed");
     await blockedCase(
       conflicting,
       {
@@ -448,11 +461,16 @@ export async function runWorkflowExecution() {
       false,
     );
     await blockedCase(plan, { ...permission, readPaths: [] }, false, true);
-    async function executeCase(configuration, approvedPermission, cancelAfterCheck = false) {
+    async function executeCase(
+      configuration,
+      approvedPermission,
+      decisionRef,
+      cancelAfterCheck = false,
+    ) {
       const caseWorkspace = await discoverWorkspace(root, [], signal);
       const session = new ControlledExecutionSession(plan, caseWorkspace);
       const proposal = session.propose(approvedPermission, configuration);
-      session.authorize(proposal.identity, implementer, "consumer-explicit-user-decision", checker);
+      session.authorize(proposal.identity, implementer, decisionRef, checker);
       const controller = new AbortController();
       const actualSandbox = createBubblewrapSandbox();
       let runnerRoot;
@@ -490,7 +508,7 @@ export async function runWorkflowExecution() {
       );
       return outcome;
     }
-    const result = await executeCase(verification, permission);
+    const result = await executeCase(verification, permission, "consumer:authorize-content-check");
     assert(result.status === "completed", `controlled execution failed: ${result.reason}`);
     assert(
       result.evidence?.checks.length === 1 && result.evidence.checks[0].status === "passed",
@@ -543,7 +561,11 @@ export async function runWorkflowExecution() {
       commands: [failingCommand],
       verificationIdentity: verificationIdentity(failingVerification),
     };
-    const failed = await executeCase(failingVerification, failingPermission);
+    const failed = await executeCase(
+      failingVerification,
+      failingPermission,
+      "consumer:authorize-missing-file-check",
+    );
     assert(
       failed.evidence?.checks[0]?.status === "failed",
       "real nonzero check must remain a failure",
@@ -552,7 +574,12 @@ export async function runWorkflowExecution() {
       failed.evidence.enforcement === "ineligible",
       "failed check must not be eligible for enforcement",
     );
-    const cancelled = await executeCase(verification, permission, true);
+    const cancelled = await executeCase(
+      verification,
+      permission,
+      "consumer:authorize-cancelled-check",
+      true,
+    );
     assert(
       cancelled.status === "cancelled",
       "cancellation after the real sandbox check must be recorded",
