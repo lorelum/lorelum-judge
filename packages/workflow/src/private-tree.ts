@@ -3,7 +3,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  readdir,
+  opendir,
   realpath,
   rmdir,
   unlink,
@@ -46,8 +46,12 @@ async function removePrivateTree(
     if (!stat.isDirectory() || stat.dev !== rootStat.dev)
       throw new Error("Private cleanup directory changed");
     if ((stat.mode & 0o700n) !== 0o700n) await chmod(directory, 0o700);
-    const names = await readdir(directory, { encoding: "buffer" });
-    for (const name of names) {
+    // @ts-expect-error Node and Bun support raw names here; the Node declaration omits "buffer".
+    const entries = await opendir(directory, { encoding: "buffer" });
+    for await (const entry of entries) {
+      // Node returns a Dirent with a raw name; Bun 1.4 returns the raw name directly.
+      const name = Buffer.isBuffer(entry) ? entry : entry.name;
+      if (!Buffer.isBuffer(name)) throw new Error("Private cleanup requires raw filenames");
       const path = Buffer.concat([directory, separator, name]);
       const child = await lstat(path, { bigint: true });
       if (child.isDirectory()) await removeDirectory(path, child);
