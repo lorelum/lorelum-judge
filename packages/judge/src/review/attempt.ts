@@ -78,6 +78,8 @@ export function withAttemptBoundary<T>(
   abortOnTimeout?: () => void,
 ): Promise<T> {
   if (signal.aborted) {
+    // The adapter may have cancelled synchronously after starting this attempt.
+    void promise.catch(() => {});
     return Promise.reject(new ReviewAbortError());
   }
   return new Promise<T>((resolve, reject) => {

@@ -35,6 +35,9 @@ current authorization are rechecked immediately before atomic replacement.
 Cancelled or conflicting writes remove the staged file without replacing the target.
 Plan invalidation, revocation, expiration and cancellation stop subsequent actions.
 The host must keep these objects and the snapshot under its own control.
+When disposing of a returned private workspace, restore owner write and search
+permissions on its read-only directories before recursive removal. Apply this
+only to directories inside the stopped private copy, without following symlinks.
 
 For a program-based judge review, the trusted host must also pass the exact
 `verification.review.ports.checker` function as the fourth `authorize` argument.

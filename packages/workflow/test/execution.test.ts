@@ -549,7 +549,7 @@ linux("execution deadlines", () => {
             if (stage === "review" && calls === 1)
               return { kind: "structured", value: { type: "done" } };
             hungSignal = request.signal;
-            if (stop === "cancelled") queueMicrotask(() => controller.abort());
+            if (stop === "cancelled") controller.abort();
             return late.promise;
           },
         };
