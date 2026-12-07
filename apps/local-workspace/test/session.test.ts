@@ -797,6 +797,72 @@ describe("local workspace session router", () => {
     }
   });
 
+  test("ordinary continuation sends only retained successful turns from the current selection", async () => {
+    type Message = { role: string; content: string };
+    let received: Message[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const body = (await request.json()) as { messages: Message[] };
+        received = body.messages;
+        const prompt = received.at(-1)!.content;
+        if (prompt === "fail") return new Response(null, { status: 503 });
+        return Response.json({ choices: [{ message: { content: `reply: ${prompt}` } }] });
+      },
+    });
+    try {
+      const session = new SessionRouter({
+        configuredModel: {
+          endpoint: `http://127.0.0.1:${server.port}/v1`,
+          config: { model: "local-chat" },
+        },
+      });
+      let selectionId = (await call(session, "model.configured", {})).state.model!.selectionId;
+      const send = (content: string) =>
+        call(session, "chat.send", {
+          selectionId,
+          includeRetainedContext: true,
+          messages: [{ role: "user", content }],
+        });
+      const retained: Message[] = [];
+      for (let i = 1; i <= 42; i++) {
+        const prompt = `turn ${i}`;
+        if (i > 40) retained.splice(0, 2);
+        retained.push({ role: "user", content: prompt });
+        const result = await send(prompt);
+        expect(result.ok).toBe(true);
+        expect(received).toEqual(retained);
+        retained.push({ role: "assistant", content: `reply: ${prompt}` });
+        expect(result.state.chat.messages).toEqual(retained);
+      }
+
+      selectionId = (await call(session, "model.configured", {})).state.model!.selectionId;
+      expect((await send("new selection")).ok).toBe(true);
+      expect(received).toEqual([{ role: "user", content: "new selection" }]);
+      expect((await send("fail")).ok).toBe(false);
+      const stopOnStart = session.subscribe((event) => {
+        if (event && typeof event === "object" && "stage" in event && event.stage === "started")
+          void session.dispatch("chat.cancel", {});
+      });
+      const cancelled = await send("cancel");
+      stopOnStart();
+      expect(cancelled.ok).toBe(false);
+      const preview = await call(session, "chat.preview", { messages: connectionTestMessages });
+      const identity = preview.state.chatDisclosure!.identity;
+      await call(session, "chat.authorize", { identity });
+      expect((await call(session, "chat.generate", { identity })).ok).toBe(true);
+      expect((await send("continue")).ok).toBe(true);
+      expect(received).toEqual([
+        { role: "user", content: "new selection" },
+        { role: "assistant", content: "reply: new selection" },
+        { role: "user", content: "continue" },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
   test("chat failure and reentrant cancellation publish state without sending a cancelled request", async () => {
     let calls = 0;
     const server = Bun.serve({

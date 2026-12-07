@@ -198,6 +198,7 @@ type ReviewTurn = {
 };
 type ChatTurn = {
   id: string;
+  selectionId: string;
   userText: string;
   reply: string | null;
   status: "running" | "completed" | "failed" | "cancelled";
@@ -474,8 +475,7 @@ export class SessionRouter {
   #evaluation = emptyEvaluation();
   #suggestions: ReviewState = emptyReview();
   #review: ActiveReview | undefined;
-  #chatModel: ModelSelection | undefined;
-  #chatMessages: readonly ChatMessage[] = [];
+  #chatModel: ConfiguredSelection | undefined;
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
   #chatGeneration = 0;
   #chatController: AbortController | undefined;
@@ -562,12 +562,12 @@ export class SessionRouter {
     }
   }
 
+  #safeText(value: string): string {
+    for (const secret of this.#secrets) value = maskSecret(value, secret);
+    return value;
+  }
   #safe(value: unknown): unknown {
-    if (typeof value === "string") {
-      let sanitized = value;
-      for (const secret of this.#secrets) sanitized = maskSecret(sanitized, secret);
-      return sanitized;
-    }
+    if (typeof value === "string") return this.#safeText(value);
     if (Array.isArray(value)) return value.map((item) => this.#safe(item));
     if (value && typeof value === "object")
       return Object.fromEntries(
@@ -685,7 +685,11 @@ export class SessionRouter {
             request: this.#executionDisclosure.request,
           }
         : null,
-      chat: { messages: this.#chatMessages, status: this.#chatStatus },
+      chat: {
+        messages:
+          this.#model?.mode === "configured" ? this.#retainedMessages(this.#model.selectionId) : [],
+        status: this.#chatStatus,
+      },
       evaluation: this.#evaluation,
       suggestions: this.#suggestions,
       reviewProgress: this.#reviewTurns.at(-1)?.progress ?? null,
@@ -728,6 +732,17 @@ export class SessionRouter {
     this.#planningController = undefined;
     this.#executionStatus = "idle";
     this.#result = null;
+  }
+  #retainedMessages(selectionId: string): ChatMessage[] {
+    const messages: ChatMessage[] = [];
+    for (const turn of this.#chatTurns) {
+      if (turn.selectionId === selectionId && turn.status === "completed" && turn.reply !== null)
+        messages.push(
+          { role: "user", content: turn.userText },
+          { role: "assistant", content: turn.reply },
+        );
+    }
+    return messages;
   }
   #invalidateChat(): void {
     const turn = this.#chatTurns.at(-1);
@@ -869,7 +884,6 @@ export class SessionRouter {
     this.#invalidate();
     if (secret) this.#secrets.add(secret);
     this.#hostModel = hostModel;
-    this.#chatMessages = [];
     this.#chatStatus = "idle";
     this.#model = {
       mode: "configured",
@@ -1555,7 +1569,7 @@ export class SessionRouter {
         case "chat.generate":
         case "chat.send": {
           const connectionTest = action === "chat.generate";
-          let model: ModelSelection;
+          let model: ConfiguredSelection;
           let messages: readonly ChatMessage[];
           let config: ModelGenerationConfig;
           let actionId: string;
@@ -1575,6 +1589,8 @@ export class SessionRouter {
           } else {
             const selected = this.#requireConfiguredSelection(data.selectionId);
             messages = chatMessages(data.messages);
+            if (data.includeRetainedContext === true && messages.length !== 1)
+              throw new Error("Retained chat context requires a single user message");
             if ([...this.#secrets].some((key) => containsSecret(messages, key)))
               throw new Error("Credential disclosure refused");
             model = selected;
@@ -1590,6 +1606,7 @@ export class SessionRouter {
             ? undefined
             : {
                 id: actionId,
+                selectionId: model.selectionId,
                 userText: messages[messages.length - 1]!.content,
                 reply: null,
                 status: "running",
@@ -1598,6 +1615,11 @@ export class SessionRouter {
           if (turn) {
             if (this.#chatTurns.length === 40) this.#chatTurns.shift();
             this.#chatTurns.push(turn);
+            if (data.includeRetainedContext === true) {
+              const retained = this.#retainedMessages(model.selectionId);
+              retained.push(messages[0]!);
+              messages = retained;
+            }
           }
           this.#emit("model", "started", "started", actionId);
           try {
@@ -1624,10 +1646,8 @@ export class SessionRouter {
             });
             if (generation !== this.#chatGeneration) throw new Error("Chat was superseded");
             if (response.kind !== "message") throw new Error("Configured model request failed");
-            if (!connectionTest)
-              this.#chatMessages = [...messages, { role: "assistant", content: response.content }];
             if (turn) {
-              turn.reply = response.content;
+              turn.reply = this.#safeText(response.content);
               finishChatTurn(turn, "completed");
             }
             this.#chatStatus = "completed";

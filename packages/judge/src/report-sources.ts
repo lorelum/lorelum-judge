@@ -33,6 +33,7 @@ export function locationText(
 export function evidenceSummary(
   ids: readonly string[],
   sources: ReadonlyMap<string, CodeSourceItem>,
+  maxNames = 3,
 ): string {
   const labels = new Set<string>();
   for (const id of ids) {
@@ -44,7 +45,7 @@ export function evidenceSummary(
     }
   }
   const names = [...labels];
-  return names.length > 3
-    ? `${names.slice(0, 3).join("、")}等 ${names.length} 处来源`
+  return names.length > maxNames
+    ? `${names.slice(0, maxNames).join("、")}等 ${names.length} 处来源`
     : names.join("、");
 }

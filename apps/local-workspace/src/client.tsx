@@ -28,6 +28,7 @@ type Plan = {
     id: string;
     goal: string;
     scope: string[];
+    sources: { id: string; kind: string; locator: string; content: string }[];
     task: { acceptance: { id: string; text: string; source: { origin: string; ref: string } }[] };
     steps: { id: string; description: string; acceptanceIds: string[] }[];
     checks: { id: string; description: string; acceptanceIds: string[] }[];
@@ -197,6 +198,29 @@ const lines = (value: string): string[] =>
 const pretty = (value: unknown): string => JSON.stringify(value, null, 2) ?? "未知";
 const pullRequestPattern =
   /(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*)\/?(?:[?#/][^\s]*)?/i;
+
+function pullRequestIdentity(url: string): string | undefined {
+  const match = pullRequestPattern.exec(url);
+  return match?.[0] === url ? match[1]?.toLowerCase() : undefined;
+}
+
+function planTargetsPullRequest(plan: Plan, target: string): boolean {
+  return plan.plan.sources.some((source) => {
+    if (source.kind !== "reference") return false;
+    if (source.id === "pull-request") return pullRequestIdentity(source.locator) === target;
+    if (source.id !== "evaluation" || !source.locator.startsWith("evaluation:")) return false;
+    try {
+      const report = JSON.parse(source.content) as Pick<CodeEvaluationReport, "source">;
+      return report.source.comparisons.some(
+        (comparison) =>
+          comparison.kind === "pull:merge-base" &&
+          pullRequestIdentity(comparison.source) === target,
+      );
+    } catch {
+      return false;
+    }
+  });
+}
 const connectionTestMessages: ChatMessage[] = [
   { role: "user", content: "连接检查：请回复“连接成功”。" },
 ];
@@ -290,8 +314,8 @@ function readReviewInput(text: string) {
   const pullRequests = new Set<string>();
   for (const url of urls) {
     const cleanUrl = url.replace(/[.,;:!?]+$/, "");
-    const match = pullRequestPattern.exec(cleanUrl);
-    if (match?.[0] === cleanUrl && match[1]) pullRequests.add(match[1]);
+    const identity = pullRequestIdentity(cleanUrl);
+    if (identity) pullRequests.add(identity);
   }
   return {
     request,
@@ -698,7 +722,6 @@ function App() {
   const modelDialog = useRef<HTMLDialogElement>(null);
   const projectDialog = useRef<HTMLDialogElement>(null);
   const beforeConversationScope = useRef(new WeakSet<ConversationMessage>());
-  const activePullRequest = useRef<string | null>(null);
   const [submittedReview, setSubmittedReview] = useState<(Submission & { id: string }) | null>(
     null,
   );
@@ -1018,7 +1041,9 @@ function App() {
     planningStopRequested.current = false;
     const target = targets[0];
     const url =
-      target && (newPlan || !state.plan || target !== activePullRequest.current) ? target : null;
+      target && (newPlan || !state.plan || !planTargetsPullRequest(state.plan, target))
+        ? target
+        : null;
     if (state.plan && !url && !newPlan) {
       if (
         state.disclosure &&
@@ -1144,7 +1169,6 @@ function App() {
             },
           });
     if (created) {
-      activePullRequest.current = url ?? null;
       setNewPlan(false);
       setTrackingPlan(true);
       const preview = await action("planning.preview", { instructions: "" });
@@ -1413,16 +1437,17 @@ function App() {
     const turnId = crypto.randomUUID();
     const submission = submit(turnId);
     if (!review) {
-      const messages: ChatMessage[] = [
-        ...(state.chat?.messages ?? []),
-        { role: "user", content: text },
-      ];
       chatCancelRequested.current = false;
       setChatGenerating("ordinary");
       try {
         const result = await action(
           "chat.send",
-          { turnId, selectionId, messages },
+          {
+            turnId,
+            selectionId,
+            messages: [{ role: "user", content: text }],
+            includeRetainedContext: true,
+          },
           true,
           chatCancelRequested,
         );
@@ -1442,10 +1467,7 @@ function App() {
         true,
       );
       if (started) {
-        if (kind === "evaluation") {
-          beforeConversationScope.current = new WeakSet(conversation);
-          activePullRequest.current = null;
-        }
+        if (kind === "evaluation") beforeConversationScope.current = new WeakSet(conversation);
         setSubmittedReview({ ...submission, id: turnId });
       } else {
         restoreDraft(submission);

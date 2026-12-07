@@ -112,6 +112,7 @@ function appendProblems(
       const support = evidenceSummary(
         problem.evidenceIds.filter((id) => !locationIds.has(id)),
         sources,
+        Infinity,
       );
       let bySupport = bodies.get(body);
       if (!bySupport) {

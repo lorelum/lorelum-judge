@@ -206,7 +206,15 @@ test("findings at one location share metadata and only share identical explanati
   const found = result?.problems[0];
   const support = evaluation.value.source.items.find((item) => item.role === "requirement");
   if (!result || !found || !support) throw new Error("expected the list finding and requirement");
-  const original: typeof found = { ...found, evidenceIds: [...found.evidenceIds, support.id] };
+  const extra = ["api-contract", "consumer", "previous-behavior"].map((path) => ({
+    ...support,
+    id: `support:${path}`,
+    path,
+  }));
+  const original: typeof found = {
+    ...found,
+    evidenceIds: [...found.evidenceIds, support.id, ...extra.map((item) => item.id)],
+  };
   const duplicate = { ...original, id: "same", title: "未应用条数上限", criterionId: "behavior" };
   const separate = {
     ...found,
@@ -218,6 +226,7 @@ test("findings at one location share metadata and only share identical explanati
   };
   const text = renderCodeEvaluation({
     ...evaluation.value,
+    source: { ...evaluation.value.source, items: [...evaluation.value.source.items, ...extra] },
     result: {
       ...result,
       problems: [original, duplicate, separate].map((p) => ({ ...p, attribution: "undetermined" })),
@@ -232,7 +241,7 @@ test("findings at one location share metadata and only share identical explanati
     separate.rationale,
     "代码片段第 1 行",
     "引用资料：代码片段",
-    "补充依据：用户明确要求",
+    "补充依据：用户明确要求、api-contract、consumer、previous-behavior",
     "尚不能确定是否由本次变更引入",
     "此项另有依据。",
   ])
