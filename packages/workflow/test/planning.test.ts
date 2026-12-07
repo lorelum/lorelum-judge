@@ -5,81 +5,20 @@ import type {
   WorkflowPlan,
   WorkflowSource,
 } from "@lorelum/judge-protocol";
-import type { JsonValue, ModelPort, ModelRequest, ModelResponse } from "@lorelum/judge-runtime";
-import { type PlanningInputs, PlanningSession } from "@lorelum/judge-workflow";
-
-const task: TaskContract = {
-  schema: "lorelum.judge.task-contract/v1",
-  id: "task-1",
-  taskClass: "cli",
-  text: "Add JSON output",
-  acceptance: [{ id: "a1", text: "Print JSON", source: { origin: "user" as const, ref: "s1" } }],
-};
-const sources: WorkflowSource[] = [
-  {
-    id: "s1",
-    kind: "user",
-    locator: "request:1",
-    version: "1",
-    content: "Print JSON",
-    status: "available",
-  },
-];
-const inputs: PlanningInputs = { task, sources };
-const signal = new AbortController().signal;
-
-function required<T>(value: T | undefined): T {
-  if (value === undefined) throw new Error("Missing test fixture value");
-  return value;
-}
-
-type Prompt = {
-  id: string;
-  revision: number;
-  task: typeof task;
-  sources: WorkflowSource[];
-  instructions: string;
-};
-function proposal(prompt: Prompt): WorkflowPlan {
-  return {
-    schema: "workflow-plan/v1",
-    id: prompt.id,
-    revision: prompt.revision,
-    task: prompt.task,
-    sources: prompt.sources,
-    goal: "Add JSON output",
-    scope: ["CLI output"],
-    steps: [
-      {
-        id: "step1",
-        description: prompt.instructions || "Implement output",
-        acceptanceIds: ["a1"],
-      },
-    ],
-    checks: [{ id: "check1", description: "Check output", acceptanceIds: ["a1"] }],
-    nonGoals: ["Deployment"],
-    missing: [],
-    conflicts: [],
-  };
-}
-function modelFor(
-  change: (plan: WorkflowPlan, request: ModelRequest) => unknown = (plan) => plan,
-): ModelPort {
-  return {
-    async generate(request) {
-      const prompt = JSON.parse(required(request.messages[1]).content) as Prompt;
-      return { kind: "structured", value: change(proposal(prompt), request) as JsonValue };
-    },
-  };
-}
-function generate(session: PlanningSession, model = modelFor(), instructions?: string) {
-  return session.generate({
-    model,
-    runId: "run",
-    signal,
-    ...(instructions === undefined ? {} : { instructions }),
-  });
-}
+import type { JsonValue, ModelPort, ModelResponse } from "@lorelum/judge-runtime";
+import { PlanningSession } from "@lorelum/judge-workflow";
+import {
+  generate,
+  generateWithDisclosure,
+  inputs,
+  modelFor,
+  type Prompt,
+  proposal,
+  required,
+  signal,
+  sources,
+  task,
+} from "./planning-fixture.js";
 
 type Conflict = WorkflowPlan["conflicts"][number];
 const shape: Conflict = { id: "shape", description: "Which JSON shape?", sourceIds: ["s1"] };
@@ -246,7 +185,7 @@ describe("planning session", () => {
         ok: false,
         error: { kind: "response" },
       });
-      expect(await session.generate({ ...options, model })).toMatchObject({
+      expect(await generateWithDisclosure(session, { ...options, model })).toMatchObject({
         ok: false,
         error: { kind: "response" },
       });
@@ -256,7 +195,7 @@ describe("planning session", () => {
 
   test("partial resolution records the host decision but keeps other conflicts blocking confirmation", async () => {
     const { session, first, options } = await conflictingDraft();
-    const next = await session.generate({
+    const next = await generateWithDisclosure(session, {
       ...options,
       model: modelFor((plan, request) => {
         const prompt = JSON.parse(required(request.messages[1]).content);
@@ -288,7 +227,7 @@ describe("planning session", () => {
       conflictIds: [format.id],
       hostDecisionRef: "private:choose-json",
     } satisfies WorkflowDecision;
-    const last = await session.generate({
+    const last = await generateWithDisclosure(session, {
       ...options,
       instructions: "Follow the user request for JSON",
       resolution,
@@ -310,7 +249,7 @@ describe("planning session", () => {
       ...options.resolution,
       conflictIds: [shape.id, format.id],
     } satisfies WorkflowDecision;
-    const child = await session.generate({ ...options, resolution });
+    const child = await generateWithDisclosure(session, { ...options, resolution });
     if (!child.ok) throw new Error("expected resolved child");
     expect(child.value).toMatchObject({
       status: "draft",
@@ -421,12 +360,12 @@ describe("planning session", () => {
     const updated = { task, sources: [...sources, { ...guide, version: "2" }] };
     expect(session.updateInputs(updated).ok).toBe(true);
     expect(
-      await session.generate({
+      await generateWithDisclosure(session, {
         ...options,
         resolution: { ...options.resolution, conflictIds: [format.id] },
       }),
     ).toMatchObject({ ok: false, error: { kind: "state" } });
-    const next = await session.generate({
+    const next = await generateWithDisclosure(session, {
       ...options,
       model: modelFor((plan, request) => {
         const prompt = JSON.parse(required(request.messages[1]).content);
@@ -461,10 +400,8 @@ describe("planning session", () => {
       { ...resolution, revision: first.revision },
       { ...resolution, planId: "another-plan" },
     ]) {
-      expect(await session.generate({ ...options, resolution: stale })).toMatchObject({
-        ok: false,
-        error: { kind: "state" },
-      });
+      const result = await generateWithDisclosure(session, { ...options, resolution: stale });
+      expect(result).toMatchObject({ ok: false, error: { kind: "state" } });
     }
     for (const invalid of [
       { resolution: { ...resolution, action: "confirm" as const } },
@@ -474,14 +411,14 @@ describe("planning session", () => {
       { resolution: { ...resolution, hostDecisionRef: "  " } },
       { resolution, instructions: "  " },
     ] satisfies Array<{ resolution: WorkflowDecision; instructions?: string }>) {
-      const result = await session.generate({ ...options, ...invalid });
+      const result = await generateWithDisclosure(session, { ...options, ...invalid });
       if (result.ok || result.error.kind !== "input") throw new Error("expected input issues");
       expect(result.error.issues.length).toBeGreaterThan(0);
       expect(session.review()?.identity).toBe(revision.value.identity);
     }
     const changed = { ...withGuide, task: { ...task, text: "Updated task" } };
     expect(session.updateInputs(changed).ok).toBe(true);
-    expect(await session.generate({ ...options, resolution })).toMatchObject({
+    expect(await generateWithDisclosure(session, { ...options, resolution })).toMatchObject({
       ok: false,
       error: { kind: "state" },
     });
@@ -805,7 +742,12 @@ describe("planning session", () => {
       });
       return plan;
     });
-    const result = await session.generate({ model, runId: "run", signal: controller.signal });
+    const result = await session.generate({
+      model,
+      runId: "run",
+      signal: controller.signal,
+      disclosureIdentity: session.grantModelDisclosure(model),
+    });
     expect(result.ok).toBe(false);
     expect(session.review()).toBeNull();
   });

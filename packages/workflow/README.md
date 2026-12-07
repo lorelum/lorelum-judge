@@ -1,8 +1,83 @@
 # @lorelum/judge-workflow
 
-Provides in-memory, host-driven task planning via a provider-neutral `ModelPort`.
-Planning is implemented; implementation, revision execution, delivery, budgets and
-long-running orchestration are not implemented by this package.
+Provides in-memory, host-driven task planning and a controlled single-run
+execution loop via provider-neutral ports. Delivery, long-running revision and
+cross-process recovery are not implemented by this package.
+
+## Controlled execution status
+
+The package provides host-owned candidate discovery and a single-use action
+session with independent evidence and public judge integration.
+`discoverWorkspace` lists tracked, modified, deleted and untracked Git paths,
+including ignored files. Supply explicit per-file exclusions with reasons; the
+host must review all included material for sensitive content. Discovery and
+the resulting hashes are not permission to disclose those files to a model.
+Discovery and snapshotting require the Linux `openat2` source helper; if the
+helper or kernel support is unavailable they fail closed. The review identity
+binds the source root, file contents and modes, and the paths and permission bits
+of existing parent directories of included Git paths. This includes a directory
+left empty by deleting a tracked file. Unrelated empty source directories and
+directories containing only excluded paths stay outside the snapshot.
+The returned review owns a live root descriptor. Pass that review to
+`new ControlledExecutionSession(plan, review)` to transfer ownership. Its
+candidate list remains available for display. To abandon discovery before
+transfer, call `await closeWorkspaceReview(review)`. After transfer, that call
+is harmless and a second session requires fresh discovery. Call
+`await session.close()` to abandon a session before implementation. Once
+implementation starts, the runner closes the descriptor when it stops.
+Git HEAD, index facts and local configuration are identified and rechecked around
+discovery and snapshotting. This detects observable changes, but is not an atomic
+Git metadata snapshot and does not prove resistance to transient malicious changes.
+Each included file is checked against its reviewed identity and mode as it is
+copied. The final check covers Git metadata, untracked names and the pinned
+root. Execution uses the verified private bytes even if the source file changes
+after it has been copied.
+
+`ControlledExecutionSession` requires a current confirmed `PlanningSession`
+and a separate host `authorize` call over the exact permission identity. Its
+structured model actions can read and write only approved paths, require an
+expected old-content hash for writes, and never write back to the source project.
+Writes are staged in a private temporary file; the target's previous content and
+current authorization are rechecked immediately before atomic replacement.
+Cancelled or conflicting writes remove the staged file without replacing the target.
+Plan invalidation, revocation, expiration and cancellation stop subsequent actions.
+The host must keep these objects and the snapshot under its own control.
+The host owns each returned private workspace, including on failure. After
+inspecting `result.workspaceRoot`, call `await result.removeWorkspace?.()`
+in a `finally` block. This bound cleanup restores directory access as needed
+and unlinks symlinks inside the stopped workspace. Repeated calls are safe.
+
+For a program-based judge review, the trusted host must also pass the exact
+`verification.review.ports.checker` function as the fourth `authorize` argument.
+Its declared checker identity is part of the approved verification configuration;
+the live function is bound by object identity and cannot be supplied by a model
+or reconstructed from JSON. The checker is trusted host code, not sandboxed
+candidate code, and must honor the supplied cancellation signal.
+
+Approved commands are executed through the injected sandbox. The supported hard
+limits cover time, model/action/command counts and output; requesting file-byte,
+memory or cost limits is rejected rather than silently ignored. If a separately
+approved verification configuration is supplied, the session copies the stopped
+candidate into an independent runner, runs authorized checks and invokes the
+public judge review. Success and early failures attempt to construct a validated
+protocol record chain, with missing evidence marked unknown or not started.
+`implement()` returns the execution status, usage and diff availability for every
+terminal outcome. Read the protocol report from `result.records?.report` and the
+review details from `result.detailReport`. A checker can use
+`workflowEvidenceView(evidence)` to look up a file by path or a check by ID.
+The frozen candidate identity and diff cover every child directory in the private
+tree, including empty directories. The independent copy preserves their modes,
+including sticky and set-group-ID bits. The snapshot root stays private to the host.
+The task's total time limit stops model and sandbox work. After stopping, local
+failure-report collection has a separate maximum of two seconds, 4 MiB of
+diagnostic data and 4096 inspected/accounted entries; it never calls the model
+or sandbox. An exceeded limit marks the diff unavailable rather than reporting
+an empty diff as fact. The source helper is aborted on the diagnostic deadline.
+Stopping and resource cleanup are control-plane operations outside the task's
+execution budget; filesystem cleanup may still depend on the operating system.
+The Linux bubblewrap consumer example exercises the complete path with a real
+temporary Git project and deterministic model; unsupported environments fail
+closed. Completion is not a quality verdict or permission to deliver.
 
 ## Planning
 
@@ -24,8 +99,14 @@ The constructor and `updateInputs` check these links and the source manifest bef
 want the same validation issues before creating a session. On revision, the model
 receives the full previous plan only when the task and source manifest still match.
 
-`generate({ model, runId, signal, instructions?, config? })` asks the model for a
-proposal with no tools; it accepts a JSON message or structured response, validates
+Before planning, the trusted host obtains a user disclosure decision for the
+current task and sources to the intended model, calls `grantModelDisclosure(port, modelName)`,
+and passes the returned identity as `disclosureIdentity` to `generate`. The request's
+`config.model` must match that name. To use the port's default, omit the model
+name in both places. Changing recipients requires a new grant. Changed inputs
+or `revokeModelDisclosure()` invalidate the grant.
+`generate({ model, runId, signal, disclosureIdentity, instructions?, config? })`
+requests a tool-free proposal, accepts a JSON message or structured response, validates
 the complete protocol plan and provenance, and rejects changes to the supplied task
 metadata, fixed acceptance criteria, sources, ID or revision. `review()` returns a
 detached snapshot including the full plan, identity, revision, status, eligibility
@@ -66,7 +147,8 @@ import { PlanningSession } from "@lorelum/judge-workflow";
 
 // task, sources and model are supplied by the host.
 const session = new PlanningSession("plan-1", { task, sources });
-const proposal = await session.generate({ model, runId: "planning-1", signal });
+const disclosureIdentity = session.grantModelDisclosure(model);
+const proposal = await session.generate({ model, runId: "planning-1", signal, disclosureIdentity });
 if (!proposal.ok) throw proposal.error;
 
 // Present proposal.value to the user. Only after the user explicitly confirms

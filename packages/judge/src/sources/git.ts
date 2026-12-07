@@ -3,10 +3,9 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { CodeSide, CodeTarget } from "@lorelum/judge-protocol";
+import { byteIdentity, type CodeSide, type CodeTarget } from "@lorelum/judge-protocol";
 import { isWithinRoot, readLocalBytes } from "./local.js";
 import {
-  byteIdentity,
   matchesPath,
   recordVerificationFailure,
   SourceChangedError,

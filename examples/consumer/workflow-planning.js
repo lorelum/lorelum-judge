@@ -65,10 +65,13 @@ export async function runWorkflowPlanning() {
     },
   };
   const signal = new AbortController().signal;
-  const first = await session.generate({ model, runId: "initial", signal });
+  const config = { model: "offline-planner" };
+  const disclosureIdentity = session.grantModelDisclosure(model, config.model);
+  const recipient = { model, config, disclosureIdentity };
+  const first = await session.generate({ ...recipient, runId: "initial", signal });
   assert(first.ok && !first.value.eligible, "initial plan must await confirmation");
   const revision = await session.generate({
-    model,
+    ...recipient,
     runId: "revision",
     signal,
     instructions: "补充输出验证步骤",
@@ -80,8 +83,22 @@ export async function runWorkflowPlanning() {
   );
   const conflict = revision.value.plan.conflicts[0];
   assert(conflict?.id === "format", "the session must carry the unresolved format conflict");
+  // This offline host keeps its decision events outside the model transcript.
+  const hostEvents = new Map();
+  function recordHostDecision(ref, action, review, conflictIds = []) {
+    hostEvents.set(ref, {
+      action,
+      planIdentity: review.identity,
+      revision: review.revision,
+      conflictIds,
+    });
+    return ref;
+  }
+  const choiceRef = recordHostDecision("example:choose-json", "resolve", revision.value, [
+    conflict.id,
+  ]);
   const resolved = await session.generate({
-    model,
+    ...recipient,
     runId: "resolve-format",
     signal,
     instructions: "采用用户要求的 JSON 格式",
@@ -92,7 +109,7 @@ export async function runWorkflowPlanning() {
       revision: revision.value.revision,
       planIdentity: revision.value.identity,
       conflictIds: [conflict.id],
-      hostDecisionRef: "example:choose-json",
+      hostDecisionRef: choiceRef,
     },
   });
   assert(resolved.ok && !resolved.value.eligible, "resolution must produce a new draft");
@@ -103,25 +120,29 @@ export async function runWorkflowPlanning() {
       resolution?.action === "resolve" &&
       resolution.planIdentity === revision.value.identity &&
       resolution.revision === revision.value.revision &&
-      resolution.hostDecisionRef === "example:choose-json" &&
+      hostEvents.get(resolution.hostDecisionRef)?.conflictIds.includes(conflict.id) &&
       resolution.conflictIds.includes(conflict.id),
     "the draft must record the resolution of the reviewed parent",
   );
+  const confirmationRef = recordHostDecision("example:confirm-3", "confirm", resolved.value);
   const confirmed = session.confirm(
     resolved.value.identity,
     resolved.value.revision,
-    "example:confirm-3",
+    confirmationRef,
   );
   assert(
     confirmed.ok && session.isEligible(resolved.value.identity, resolved.value.revision),
     "revised plan must be explicitly confirmed",
   );
   const handoff = confirmed.value.decision;
+  const confirmationEvent = hostEvents.get(handoff?.hostDecisionRef);
   assert(
     handoff?.action === "confirm" &&
       handoff.planIdentity === resolved.value.identity &&
       handoff.revision === resolved.value.revision &&
-      handoff.hostDecisionRef === "example:confirm-3",
+      confirmationEvent?.action === "confirm" &&
+      confirmationEvent.planIdentity === handoff.planIdentity &&
+      confirmationEvent.revision === handoff.revision,
     "host must receive the decision bound to the displayed revision",
   );
   const parentResolution = confirmed.value.resolvedBy;

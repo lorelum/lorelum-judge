@@ -1,5 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Identity } from "@lorelum/judge-protocol";
+import { type Identity, identityOf } from "@lorelum/judge-protocol";
+import type { ModelPort } from "@lorelum/judge-runtime";
 import { planRevision } from "./conflicts.js";
 import { type PlanningInputs, validatePlanningInputs } from "./inputs.js";
 import { callModel } from "./model.js";
@@ -13,11 +15,19 @@ import {
 import { acceptProposal, buildRequest } from "./proposal.js";
 import { type DraftState, decide, reviewOf, statusOf } from "./session-state.js";
 
+interface DisclosureGrant {
+  readonly model: ModelPort;
+  readonly modelName: string | undefined;
+  readonly identity: Identity;
+}
+
 export class PlanningSession {
   readonly #id: string;
   #inputs: PlanningInputs;
   #state: DraftState | null = null;
   #generation = 0;
+  #disclosure: DisclosureGrant | undefined;
+  readonly #invalidationListeners = new Set<() => void>();
 
   constructor(id: string, inputs: PlanningInputs) {
     if (!id.trim()) throw new Error("Plan id must not be empty");
@@ -27,9 +37,56 @@ export class PlanningSession {
     this.#inputs = checked.value;
   }
 
-  #invalidatePremises(): number {
+  /** The host grants disclosure to this port's default or to the exact named model. */
+  grantModelDisclosure(model: ModelPort, modelName?: string): Identity {
+    if (modelName !== undefined && (typeof modelName !== "string" || !modelName.trim())) {
+      throw new Error("A named planning disclosure requires a nonempty model name");
+    }
+    const previous = this.#disclosure;
+    if (previous && previous.model === model && previous.modelName === modelName)
+      return previous.identity;
+    const result = identityOf("workflow-planning-disclosure/v2", {
+      inputs: this.#inputs,
+      modelName: modelName ?? null,
+      grantId: randomUUID(),
+    });
+    if (!result.ok) throw new Error("Cannot identify planning disclosure");
+    this.#disclosure = { model, modelName, identity: result.identity };
+    if (previous) this.#invalidateReview();
+    return result.identity;
+  }
+
+  revokeModelDisclosure(): void {
+    this.#invalidatePremises();
+  }
+
+  subscribeInvalidation(listener: () => void): () => void {
+    this.#invalidationListeners.add(listener);
+    return () => {
+      this.#invalidationListeners.delete(listener);
+    };
+  }
+
+  #notifyInvalidation(): void {
+    for (const listener of [...this.#invalidationListeners]) {
+      try {
+        listener();
+      } catch {
+        /* A listener cannot prevent other listeners from dropping stale authority. */
+      }
+    }
+  }
+
+  #invalidatePremises(): void {
+    this.#disclosure = undefined;
+    this.#invalidateReview();
+  }
+
+  #invalidateReview(): number {
+    const token = ++this.#generation;
     if (this.#state) this.#state = { ...this.#state, stale: true };
-    return ++this.#generation;
+    this.#notifyInvalidation();
+    return token;
   }
 
   updateInputs(inputs: PlanningInputs): PlanningResult<null> {
@@ -46,36 +103,77 @@ export class PlanningSession {
   }
 
   async generate(options: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
-    const token = this.#invalidatePremises();
-    const { model, resolution, instructions = "", signal, runId, config } = options;
+    const token = this.#invalidateReview();
+    if (token !== this.#generation)
+      return stateError("Planning inputs or session state changed during invalidation");
+    const {
+      model,
+      disclosureIdentity,
+      resolution,
+      instructions = "",
+      signal,
+      runId,
+      config: requestedConfig,
+    } = options;
+    const grant = this.#disclosure;
+    if (!grant || grant.model !== model || grant.identity !== disclosureIdentity)
+      return stateError("Current planning source disclosure is not authorized");
+    // Validate the same detached config that the port will receive.
+    const config = requestedConfig === undefined ? undefined : { ...requestedConfig };
+    if (
+      config?.model !== grant.modelName ||
+      (config !== undefined && grant.modelName === undefined)
+    ) {
+      return stateError("The requested model does not match the planning disclosure grant");
+    }
     const inputs = this.#inputs;
     const draft = this.#state?.draft ?? null;
     if (signal.aborted) return stateError("Planning request was aborted");
     const revision = planRevision(draft, inputs, resolution, instructions);
     if (!revision.ok) return revision;
+    const controller = new AbortController();
+    const requestSignal = AbortSignal.any([signal, controller.signal]);
     const request = buildRequest(this.#id, revision.value, inputs, {
-      signal,
+      signal: requestSignal,
       runId,
       instructions,
       ...(config === undefined ? {} : { config }),
     });
-    const response = await callModel(model, request);
-    if (!response.ok) return response;
-    const proposal = acceptProposal(response.value, this.#id, revision.value, inputs);
-    if (!proposal.ok) return proposal;
-    return this.#commit(token, signal, proposal.value);
+    const beforeCall = this.#interruption(token, signal);
+    if (beforeCall) return beforeCall;
+    const unsubscribe = this.subscribeInvalidation(() => controller.abort());
+    try {
+      const response = await callModel(model, request);
+      if (!response.ok) return response;
+      const beforeRead = this.#interruption(token, signal);
+      if (beforeRead) return beforeRead;
+      const proposal = acceptProposal(response.value, this.#id, revision.value, inputs);
+      if (!proposal.ok) return proposal;
+      return this.#commit(token, signal, proposal.value);
+    } finally {
+      unsubscribe();
+    }
   }
 
-  #commit(token: number, signal: AbortSignal, draft: Draft): PlanningResult<PlanReview> {
+  #interruption(token: number, signal: AbortSignal): PlanningResult<never> | undefined {
     if (signal.aborted) return stateError("Planning request was aborted");
     if (token !== this.#generation)
       return stateError("Planning inputs or session state changed during generation");
+    return undefined;
+  }
+
+  #commit(token: number, signal: AbortSignal, draft: Draft): PlanningResult<PlanReview> {
+    const beforePublish = this.#interruption(token, signal);
+    if (beforePublish) return beforePublish;
     return this.#publish({ draft, decision: null, stale: false });
   }
 
   #publish(state: DraftState): PlanningResult<PlanReview> {
     this.#state = state;
-    return { ok: true, value: reviewOf(state) };
+    if (state.decision?.action === "revoke" || state.decision?.action === "invalidate") {
+      this.#notifyInvalidation();
+    }
+    return { ok: true, value: reviewOf(this.#state) };
   }
 
   confirm(

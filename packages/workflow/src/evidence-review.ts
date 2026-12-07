@@ -1,0 +1,303 @@
+import {
+  type EvaluateReviewGateInput,
+  type ExecuteReviewInput,
+  type ExecuteReviewResult,
+  evaluateReviewGate,
+  executeReview,
+  type ReviewGateResult,
+  type ReviewPorts,
+} from "@lorelum/judge";
+import {
+  identityOf,
+  type ValidationResult,
+  validateWorkflowCheckSpec,
+  type WorkflowCheckResult,
+  type WorkflowCheckSpec,
+  type WorkflowEvidence,
+  type WorkflowExecution,
+} from "@lorelum/judge-protocol";
+import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
+
+import { candidateMaterial, checkMaterial, type WorkflowCandidateFile } from "./evidence-view.js";
+
+type ObservedCheck = WorkflowEvidence["checks"][number] & {
+  readonly error?: string;
+};
+export type EvidenceAuthorizationStage =
+  | "before_check"
+  | "after_check"
+  | "before_review"
+  | "after_review";
+export interface EvidenceReviewInput {
+  /** An independently created, frozen candidate copy, never the implementer's working tree. */
+  readonly root: string;
+  readonly candidateIdentity: string;
+  /** Host-collected from this exact frozen copy under read and disclosure authorization. */
+  readonly candidateEvidence?: readonly WorkflowCandidateFile[];
+  readonly checks: readonly WorkflowCheckSpec[];
+  readonly sandbox: SandboxPort;
+  readonly signal: AbortSignal;
+  /** Must revalidate current authority and reserve applicable budget before side effects. Throws on denial. */
+  readonly authorize: (
+    stage: EvidenceAuthorizationStage,
+    check?: WorkflowCheckSpec,
+  ) => void | Promise<void>;
+  readonly review: {
+    readonly input: Omit<ExecuteReviewInput, "evidence" | "signal">;
+    /** Model/checker ports must themselves enforce per-call authorization, disclosure and budgets. */
+    readonly ports: ReviewPorts;
+    /** Gate freshness is evaluated against host time after the review returns. */
+    readonly gate?: Omit<
+      EvaluateReviewGateInput,
+      "execution" | "definition" | "instrument" | "now"
+    >;
+  };
+}
+export interface EvidenceReviewResult {
+  readonly candidateIdentity: string;
+  readonly candidateEvidenceAvailable: boolean;
+  readonly checks: readonly ObservedCheck[];
+  readonly review: ExecuteReviewResult | null;
+  readonly gate: ValidationResult<ReviewGateResult> | null;
+  readonly completeness: "complete" | "incomplete";
+  readonly enforcement: "eligible" | "ineligible" | "unknown";
+  readonly stopReason: string | null;
+  readonly usage: { readonly commands: number; readonly outputBytes: number };
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+function unobserved(status: "unavailable" | "cancelled" | "not_started"): WorkflowCheckResult {
+  return { status, exitCode: null, stdout: "", stderr: "" };
+}
+
+function observed(outcome: SandboxRunResult): WorkflowCheckResult {
+  const { status, exitCode, stdout, stderr } = outcome;
+  if (typeof stdout !== "string" || typeof stderr !== "string") {
+    throw new Error("Invalid sandbox output");
+  }
+  if (status === "exited" && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255) {
+    return { status: exitCode === 0 ? "passed" : "failed", exitCode, stdout, stderr };
+  }
+  if (
+    (status === "cancelled" || status === "timed_out" || status === "truncated") &&
+    exitCode === null
+  ) {
+    return { status, exitCode, stdout, stderr };
+  }
+  // Preserve any captured output for diagnostics when the adapter returns an invalid outcome.
+  return { status: "unavailable", exitCode: null, stdout, stderr };
+}
+
+function snapshotCheck(check: WorkflowCheckSpec): WorkflowCheckSpec {
+  if (
+    !check ||
+    typeof check !== "object" ||
+    Reflect.ownKeys(check).some((key) => {
+      const field = Object.getOwnPropertyDescriptor(check, key);
+      return !field || !("value" in field);
+    })
+  ) {
+    throw new Error("Invalid or unknown approved check fields");
+  }
+  const parsed = validateWorkflowCheckSpec(check);
+  if (!parsed.ok) {
+    throw new Error(`Invalid or unknown approved check fields: ${JSON.stringify(parsed.issues)}`);
+  }
+  const spec = parsed.value;
+  if (spec.readPaths.length !== 1 || spec.readPaths[0] !== ".") {
+    throw new Error("Independent sandbox checks require whole-candidate read access");
+  }
+  Object.freeze(spec.args);
+  Object.freeze(spec.readPaths);
+  return Object.freeze(spec);
+}
+
+function isCompleted({ result }: ObservedCheck): boolean {
+  return result.status === "passed" || result.status === "failed";
+}
+
+/** Runs checks against a read-only sandbox mount. The caller owns and authenticates the snapshot. */
+export async function runEvidenceReview(input: EvidenceReviewInput): Promise<EvidenceReviewResult> {
+  const candidateIdentity = input.candidateIdentity;
+  const root = input.root;
+  const checks = input.checks.map(snapshotCheck);
+  const candidateEvidence = (input.candidateEvidence ?? []).map((file) =>
+    candidateMaterial(candidateIdentity, file),
+  );
+  const results: ObservedCheck[] = [];
+  let outputBytes = 0;
+  let stopReason: string | null = null;
+  let commands = 0;
+  let review: ExecuteReviewResult | null = null;
+  let gate: ValidationResult<ReviewGateResult> | null = null;
+  for (const check of checks) {
+    if (stopReason !== null || input.signal.aborted) {
+      stopReason ??= "cancelled";
+      results.push({ spec: check, result: unobserved("not_started") });
+      continue;
+    }
+    try {
+      await input.authorize("before_check", check);
+      if (input.signal.aborted) throw new Error("cancelled");
+    } catch (error) {
+      stopReason = input.signal.aborted
+        ? "cancelled"
+        : `authorization or budget: ${message(error)}`;
+      results.push({ spec: check, result: unobserved("not_started") });
+      continue;
+    }
+    commands++;
+    try {
+      const outcome = await input.sandbox.run({
+        root,
+        writablePaths: [],
+        executable: check.executable,
+        args: check.args,
+        cwd: check.cwd,
+        timeoutMs: check.timeoutMs,
+        maxOutputBytes: check.maxOutputBytes,
+        signal: input.signal,
+      });
+      const result = observed(outcome);
+      outputBytes +=
+        Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
+      results.push({ spec: check, result });
+    } catch (error) {
+      results.push({
+        spec: check,
+        result: unobserved(input.signal.aborted ? "cancelled" : "unavailable"),
+        error: message(error),
+      });
+    }
+    try {
+      await input.authorize("after_check", check);
+      if (input.signal.aborted) throw new Error("cancelled");
+    } catch (error) {
+      stopReason = input.signal.aborted
+        ? "cancelled"
+        : `authorization or budget: ${message(error)}`;
+    }
+    if (results[results.length - 1]?.result.status === "cancelled") stopReason ??= "cancelled";
+  }
+  if (stopReason === null && !input.signal.aborted) {
+    try {
+      await input.authorize("before_review");
+      if (input.signal.aborted) throw new Error("cancelled");
+      const evidence = [
+        ...candidateEvidence,
+        ...results.map((check) => checkMaterial(candidateIdentity, check)),
+      ];
+      review = await executeReview(
+        { ...input.review.input, evidence, signal: input.signal },
+        input.review.ports,
+      );
+      await input.authorize("after_review");
+      if (input.signal.aborted) throw new Error("cancelled");
+      if (review.ok && input.review.gate !== undefined) {
+        gate = evaluateReviewGate({
+          ...input.review.gate,
+          now: new Date().toISOString(),
+          execution: review.value.execution,
+          definition: review.value.definition,
+          instrument: review.value.instrument,
+        });
+      }
+    } catch (error) {
+      review = null;
+      gate = null;
+      stopReason = input.signal.aborted
+        ? "cancelled"
+        : `authorization, budget, or review: ${message(error)}`;
+    }
+  } else if (input.signal.aborted) stopReason ??= "cancelled";
+  const completeness = results.length > 0 && results.every(isCompleted) ? "complete" : "incomplete";
+  const candidateEvidenceAvailable = candidateEvidence.length > 0;
+  const enforcement =
+    stopReason !== null ||
+    completeness !== "complete" ||
+    results.some(({ result }) => result.status !== "passed")
+      ? "ineligible"
+      : gate?.ok
+        ? gate.value.enforcementEligibility &&
+          gate.value.decision.qualityOutcome === "pass" &&
+          candidateEvidenceAvailable &&
+          results.every(({ spec }) => spec.version !== null && spec.environmentIdentity !== null)
+          ? "eligible"
+          : "ineligible"
+        : "unknown";
+  return {
+    candidateIdentity,
+    candidateEvidenceAvailable,
+    checks: results,
+    review,
+    gate,
+    completeness,
+    enforcement,
+    stopReason,
+    usage: { commands, outputBytes },
+  };
+}
+
+interface EvidenceReportContext {
+  readonly planIdentity: string;
+  readonly planRevision: number;
+  readonly workspaceIdentity: string;
+  readonly diff: string | null;
+  readonly changes: readonly string[] | null;
+  readonly deleted: readonly string[] | null;
+  readonly totalUsage: WorkflowExecution["usage"];
+}
+
+/** Detailed host diagnostics, including the underlying judge and gate results. */
+export interface EvidenceDetailReport
+  extends EvidenceReportContext,
+    Omit<EvidenceReviewResult, "candidateEvidenceAvailable"> {
+  readonly reviewIdentity: string | null;
+  readonly gateIdentity: string | null;
+  readonly quality: ReviewGateResult["decision"]["qualityOutcome"] | "unknown";
+  readonly unknowns: readonly string[];
+}
+
+/** Compose a transparent report without promoting missing results into success. */
+export function composeEvidenceReport(
+  context: EvidenceReportContext,
+  result: EvidenceReviewResult,
+): EvidenceDetailReport {
+  const reviewIdentity = result.review?.ok
+    ? identityOf("workflow-review/v1", result.review.value)
+    : null;
+  const gateIdentity = result.gate?.ok
+    ? identityOf("workflow-review-gate/v1", result.gate.value)
+    : null;
+  return {
+    ...context,
+    candidateIdentity: result.candidateIdentity,
+    checks: result.checks,
+    review: result.review,
+    gate: result.gate,
+    reviewIdentity: reviewIdentity?.ok ? reviewIdentity.identity : null,
+    gateIdentity: gateIdentity?.ok ? gateIdentity.identity : null,
+    quality: result.gate?.ok ? result.gate.value.decision.qualityOutcome : "unknown",
+    completeness: result.completeness,
+    enforcement: result.enforcement,
+    usage: result.usage,
+    stopReason: result.stopReason,
+    unknowns: [
+      ...(result.candidateEvidenceAvailable ? [] : ["candidate code evidence unavailable"]),
+      ...result.checks
+        .filter(({ spec }) => spec.version === null || spec.environmentIdentity === null)
+        .map(({ spec }) => `check ${spec.id}: version or environment identity unavailable`),
+      ...result.checks
+        .filter((check) => !isCompleted(check))
+        .map(
+          ({ spec, result, error }) =>
+            `check ${spec.id}: ${result.status}${error ? `: ${error}` : ""}`,
+        ),
+      ...(result.review === null || !result.review.ok ? ["review unavailable"] : []),
+      ...(result.gate === null || !result.gate.ok ? ["gate unavailable"] : []),
+      ...(result.stopReason === null ? [] : [result.stopReason]),
+    ],
+  };
+}

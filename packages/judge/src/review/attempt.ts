@@ -1,5 +1,9 @@
 import type { ModelResponse, ModelResponseMetadata } from "@lorelum/judge-runtime";
-import { isModelPortError } from "@lorelum/judge-runtime";
+import {
+  AttemptBoundaryError,
+  isModelPortError,
+  withAttemptBoundary as withRuntimeAttemptBoundary,
+} from "@lorelum/judge-runtime";
 
 import type { ReviewFailure } from "./types.js";
 
@@ -71,44 +75,18 @@ export function providerFailure(error: unknown): {
   return { code: "provider_error", category: "provider" };
 }
 
-export function withAttemptBoundary<T>(
+export async function withAttemptBoundary<T>(
   promise: Promise<T>,
   signal: AbortSignal,
   timeoutMs: number | undefined,
   abortOnTimeout?: () => void,
 ): Promise<T> {
-  if (signal.aborted) {
-    return Promise.reject(new ReviewAbortError());
+  try {
+    return await withRuntimeAttemptBoundary(promise, signal, timeoutMs, abortOnTimeout);
+  } catch (error) {
+    if (!(error instanceof AttemptBoundaryError)) throw error;
+    throw error.kind === "cancelled" ? new ReviewAbortError() : new ReviewTimeoutError();
   }
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    const finish = (settle: () => void): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      settle();
-    };
-    const onAbort = (): void => {
-      finish(() => reject(new ReviewAbortError()));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    const timer =
-      timeoutMs === undefined
-        ? undefined
-        : setTimeout(() => {
-            finish(() => reject(new ReviewTimeoutError()));
-            abortOnTimeout?.();
-          }, timeoutMs);
-    promise.then(
-      (value) => {
-        finish(() => resolve(value));
-      },
-      (error: unknown) => {
-        finish(() => reject(error));
-      },
-    );
-  });
 }
 
 export function responseFacts(response: ModelResponse): ResponseFacts | undefined {

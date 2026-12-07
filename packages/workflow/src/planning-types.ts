@@ -50,8 +50,11 @@ export interface GeneratePlanOptions {
   readonly model: ModelPort;
   readonly runId: string;
   readonly signal: AbortSignal;
+  /** Current grant for these inputs, this port, and the selected model (or port default). */
+  readonly disclosureIdentity: Identity;
   readonly instructions?: string;
   readonly resolution?: WorkflowDecision;
+  /** A configured model requires a grant naming that exact model. Omit for the port default. */
   readonly config?: ModelGenerationConfig;
 }
 
