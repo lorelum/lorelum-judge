@@ -188,9 +188,12 @@ async function inspectWorkspace(
   exclusions: readonly WorkspaceExclusion[],
   signal?: AbortSignal,
   visit?: (entry: TreeEntry) => Promise<void>,
+  approvedGitIdentity?: string,
 ): Promise<WorkspaceCandidateReview> {
   const rootIdentity = { dev: rootHandle.dev, ino: rootHandle.ino };
   const gitIdentity = await gitMetadataIdentity(absolute, signal);
+  if (approvedGitIdentity !== undefined && gitIdentity !== approvedGitIdentity)
+    throw new Error("Workspace changed after review: Git metadata");
   const topOutput = await gitOutput(absolute, ["rev-parse", "--show-toplevel"], signal);
   const top = topOutput.endsWith("\n") ? topOutput.slice(0, -1) : topOutput;
   if (resolve(top) !== absolute || relative(absolute, top).split(sep).includes(".."))
@@ -336,6 +339,7 @@ export async function createWorkspaceSnapshot(
         exclusions,
         signal,
         copyReviewedEntry,
+        captured.gitIdentity,
       );
       guard();
       if (current.identity !== captured.identity) throw new Error("Workspace changed after review");

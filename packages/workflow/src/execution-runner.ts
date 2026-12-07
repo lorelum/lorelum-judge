@@ -2,7 +2,6 @@ import type { ProgramChecker, ReviewPorts } from "@lorelum/judge";
 import type { WorkflowAuthorization, WorkflowPlan } from "@lorelum/judge-protocol";
 import type { ModelPort } from "@lorelum/judge-runtime";
 import { type EvidenceReviewResult, runEvidenceReview } from "./evidence-review.js";
-import type { WorkflowCandidateFile } from "./evidence-view.js";
 import type {
   ExecutionDiff,
   ExecutionObservation,
@@ -79,17 +78,11 @@ async function verify(
   review: IndependentReview,
   budget: ExecutionBudget,
 ): Promise<EvidenceReviewResult> {
-  const decoder = new TextDecoder("utf-8", { fatal: true });
-  const candidateEvidence: WorkflowCandidateFile[] = frozen.disclosureFiles.map(
-    ({ path, identity, data }) => {
-      budget.guard();
-      return { path, identity, content: decoder.decode(data) };
-    },
-  );
+  if (frozen.disclosureError !== null) throw new Error(frozen.disclosureError);
   return runEvidenceReview({
     root: frozen.root,
     candidateIdentity: frozen.identity,
-    candidateEvidence,
+    candidateEvidence: frozen.disclosureFiles,
     checks: review.checks,
     signal: budget.signal,
     sandbox: budget.sandbox,
@@ -122,13 +115,19 @@ export async function runImplementation(input: {
   controller: AbortController;
 }): Promise<ImplementationResult> {
   const { plan, permission, authorization, workspaceRecord, review, options } = input;
-  const budget = new ExecutionBudget(
-    permission,
-    input.session,
-    input.controller,
-    options.signal,
-    options.sandbox,
-  );
+  let budget: ExecutionBudget;
+  try {
+    budget = new ExecutionBudget(
+      permission,
+      input.session,
+      input.controller,
+      options.signal,
+      options.sandbox,
+    );
+  } catch (error) {
+    await closeWorkspaceReview(input.workspace);
+    throw error;
+  }
   const observations: ExecutionObservation[] = [];
   let snapshot: WorkspaceSnapshot | undefined;
   let frozen: IndependentCandidate | undefined;

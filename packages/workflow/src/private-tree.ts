@@ -3,7 +3,7 @@ import {
   lstat,
   mkdir,
   mkdtemp,
-  opendir,
+  readdir,
   realpath,
   rmdir,
   unlink,
@@ -41,19 +41,21 @@ async function removePrivateTree(
   const rootStat = await lstat(root, { bigint: true });
   if (rootStat.dev !== created.dev || rootStat.ino !== created.ino)
     throw new Error("Private cleanup root changed");
-  const removeDirectory = async (directory: string, stat: typeof rootStat): Promise<void> => {
+  const separator = Buffer.from(sep);
+  const removeDirectory = async (directory: Buffer, stat: typeof rootStat): Promise<void> => {
     if (!stat.isDirectory() || stat.dev !== rootStat.dev)
       throw new Error("Private cleanup directory changed");
     if ((stat.mode & 0o700n) !== 0o700n) await chmod(directory, 0o700);
-    const entries = await opendir(directory);
-    for await (const entry of entries) {
-      const path = join(directory, entry.name);
-      if (entry.isDirectory()) await removeDirectory(path, await lstat(path, { bigint: true }));
+    const names = await readdir(directory, { encoding: "buffer" });
+    for (const name of names) {
+      const path = Buffer.concat([directory, separator, name]);
+      const child = await lstat(path, { bigint: true });
+      if (child.isDirectory()) await removeDirectory(path, child);
       else await unlink(path);
     }
     await rmdir(directory);
   };
-  await removeDirectory(root, rootStat);
+  await removeDirectory(Buffer.from(root), rootStat);
 }
 
 /** Populate only from verified entries, with parents created before their children. */

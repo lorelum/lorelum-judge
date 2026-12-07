@@ -2,6 +2,7 @@ import type { Stats } from "node:fs";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
+import type { WorkflowCandidateFile } from "./evidence-view.js";
 import { safePath } from "./execution-paths.js";
 import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
 import {
@@ -24,8 +25,8 @@ export interface FrozenCandidate {
   }[];
 }
 export interface IndependentCandidate extends FrozenCandidate {
-  /** Only the verified bytes selected for disclosure are retained after freezing. */
-  readonly disclosureFiles: readonly Extract<TreeEntry, { kind: "file" }>[];
+  readonly disclosureFiles: readonly WorkflowCandidateFile[];
+  readonly disclosureError: string | null;
   remove(): Promise<void>;
 }
 
@@ -289,19 +290,32 @@ export async function freezeCandidate(
   const copy = await writePrivateTree(root, "lorelum-runner-", guard, async (write) => {
     const files: { path: string; identity: string; mode: number }[] = [];
     const directories: CandidateDirectory[] = [];
-    const disclosureFiles: Extract<TreeEntry, { kind: "file" }>[] = [];
+    const disclosureFiles: WorkflowCandidateFile[] = [];
+    let disclosureError: string | null = null;
+    const decoder = new TextDecoder("utf-8", { fatal: true });
     await walkStoppedTree(root, guard, async (entry) => {
       await write(entry);
       if (entry.kind === "file") {
         files.push({ path: entry.path, identity: entry.identity, mode: entry.mode });
-        if (disclosurePaths?.has(entry.path)) disclosureFiles.push(entry);
+        if (disclosureError === null && disclosurePaths?.has(entry.path)) {
+          try {
+            disclosureFiles.push({
+              path: entry.path,
+              identity: entry.identity,
+              content: decoder.decode(entry.data),
+            });
+          } catch {
+            disclosureError = `Invalid UTF-8 in selected file: ${entry.path}`;
+            disclosureFiles.length = 0;
+          }
+        }
       } else {
         directories.push({ path: entry.path, mode: entry.mode });
       }
     });
     const identity = identityOf("workflow-frozen-candidate/v2", { directories, files });
     if (!identity.ok) throw new Error("Cannot identify stopped candidate");
-    return { identity: identity.identity, directories, files, disclosureFiles };
+    return { identity: identity.identity, directories, files, disclosureFiles, disclosureError };
   });
   return { ...copy.value, root: copy.root, remove: copy.remove };
 }

@@ -101,6 +101,20 @@ linux("controlled execution", () => {
     return model;
   }
 
+  test("releases the workspace reader when a JS caller omits the execution signal", async () => {
+    const model = authorizeCommand();
+    const close = spyOn(workspace, "closeWorkspaceReview");
+    try {
+      const options = { model, sandbox: { run: unexpectedRun }, runId: "bad-input" };
+      // @ts-expect-error The JavaScript consumer did not supply a signal.
+      await expect(fixture.session.implement(options)).rejects.toThrow();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(unexpectedRun).not.toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+    }
+  });
+
   test("discovers dirty tracked files and excludes untracked sensitive files", () => {
     const { candidates } = fixture.workspace;
     expect(candidates.find((item) => item.path === "file.txt")?.origin).toBe("modified");

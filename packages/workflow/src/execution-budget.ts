@@ -35,8 +35,8 @@ export class ExecutionBudget {
     this.#controller = controller;
     this.#external = external;
     this.signal = controller.signal;
-    this.#unsubscribe = session.subscribeInvalidation(this.#abort);
     external.addEventListener("abort", this.#abort, { once: true });
+    this.#unsubscribe = session.subscribeInvalidation(this.#abort);
     const untilExpiry = Math.max(0, permission.expiresAt - Date.now());
     this.#timer = setTimeout(
       untilExpiry >= permission.limits.totalTimeMs

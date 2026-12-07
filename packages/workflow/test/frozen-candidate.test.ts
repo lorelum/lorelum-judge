@@ -46,7 +46,7 @@ linux("candidate diff", () => {
     }
   });
 
-  test("retains only selected evidence bytes and still detects changes to the runner", async () => {
+  test("retains only selected disclosure text and still detects changes to the runner", async () => {
     const root = await mkdtemp(join(tmpdir(), "workflow-disclosure-"));
     let frozen: IndependentCandidate | undefined;
     try {
@@ -56,7 +56,7 @@ linux("candidate diff", () => {
       expect(frozen.files.map(({ path }) => path)).toEqual(["included", "local-only"]);
       expect(frozen.disclosureFiles.map(({ path }) => path)).toEqual(["included"]);
       await writeFile(join(frozen.root, "included"), "later edit");
-      expect(Buffer.from(frozen.disclosureFiles[0]!.data).toString("utf8")).toBe("approved");
+      expect(frozen.disclosureFiles[0]?.content).toBe("approved");
       await expect(compareCandidate(new Map(), frozen)).rejects.toThrow("Frozen candidate changed");
     } finally {
       await frozen?.remove();
@@ -71,6 +71,10 @@ linux("candidate diff", () => {
     try {
       await mkdir(join(root, "read-only"), { mode: 0o500 });
       frozen = await freezeCandidate(root, () => {});
+      const rawDirectory = Buffer.concat([Buffer.from(`${frozen.root}/`), Buffer.from([0xff])]);
+      await mkdir(rawDirectory);
+      await writeFile(Buffer.concat([rawDirectory, Buffer.from([0x2f, 0xfe])]), "private");
+      await chmod(rawDirectory, 0o500);
       await Promise.all([frozen.remove(), frozen.remove()]);
       replacement = frozen.root;
       await mkdir(replacement, { mode: 0o700 });
