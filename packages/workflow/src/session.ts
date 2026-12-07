@@ -45,16 +45,12 @@ export class PlanningSession {
     return { ok: true, value: null };
   }
 
-  async generate({
-    model,
-    resolution,
-    instructions = "",
-    ...requestOptions
-  }: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
+  async generate(options: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
     const token = this.#invalidatePremises();
+    const { model, resolution, instructions = "", signal, runId, config } = options;
     const inputs = this.#inputs;
     const draft = this.#state?.draft ?? null;
-    if (requestOptions.signal.aborted) return stateError("Planning request was aborted");
+    if (signal.aborted) return stateError("Planning request was aborted");
     const revision = planRevision(draft, inputs, resolution, instructions);
     if (!revision.ok) return revision;
     const request = buildRequest(
@@ -62,7 +58,7 @@ export class PlanningSession {
       revision.value,
       inputs,
       draft,
-      requestOptions,
+      { signal, runId, ...(config === undefined ? {} : { config }) },
       instructions,
     );
     const response = await callModel(model, request);
