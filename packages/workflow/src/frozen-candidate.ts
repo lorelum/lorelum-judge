@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, opendir, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import type { Stats } from "node:fs";
+import { lstat, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
+import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
 import {
   readSafeDirectoryMode,
   readSafeSource,
@@ -24,11 +24,14 @@ export interface FrozenCandidate {
 export interface IndependentCandidate extends FrozenCandidate {
   remove(): Promise<void>;
 }
-export type BaselineEntry =
-  | { readonly data: Uint8Array; readonly mode: number }
-  | { readonly mode: number };
 
-export interface DiagnosticBudget {
+export interface CandidateComparison {
+  diff: string;
+  changes: string[];
+  deleted: string[];
+}
+
+interface DiagnosticBudget {
   readonly signal: AbortSignal;
   remainingBytes: number;
   remainingEntries: number;
@@ -61,92 +64,25 @@ async function boundedSourceRead(
   return result;
 }
 
-/** Compare file bytes and entry modes in one pass for both the diff and path counts. */
-export async function compareCandidate(
-  baseline: ReadonlyMap<string, BaselineEntry>,
-  candidate: FrozenCandidate,
-  guard?: () => void,
-  diagnostic?: DiagnosticBudget,
-): Promise<{ diff: string; changes: string[]; deleted: string[] }> {
-  guard?.();
-  const pinned = await safeSourceRoot(candidate.root, diagnostic?.signal);
-  try {
-    if (diagnostic) {
-      const count = baseline.size + candidate.files.length + candidate.directories.length;
-      if (count > diagnostic.remainingEntries) throw new Error("Diagnostic entry limit exceeded");
-      diagnostic.remainingEntries -= count;
-    }
-    const files = new Map(candidate.files.map((file) => [file.path, file]));
-    const directories = new Map(candidate.directories.map((dir) => [dir.path, dir]));
-    const paths = [...new Set([...baseline.keys(), ...files.keys(), ...directories.keys()])].sort();
-    const changes: string[] = [];
-    const deleted: string[] = [];
-    const sections: string[] = [];
-    for (const path of paths) {
-      diagnostic?.signal.throwIfAborted();
-      guard?.();
-      const before = baseline.get(path);
-      const file = files.get(path);
-      const directory = directories.get(path);
-      if (directory) {
-        consumeDiagnosticBytes(diagnostic, 16);
-        const mode = await readSafeDirectoryMode(candidate.root, path, pinned, diagnostic?.signal);
-        if (mode !== directory.mode) throw new Error(`Frozen candidate changed: ${path}`);
-      }
-      const content = file
-        ? await boundedSourceRead(candidate.root, path, pinned, diagnostic)
-        : null;
-      const after = content?.data;
-      guard?.();
-      if (
-        file &&
-        (!content ||
-          content.mode !== file.mode ||
-          `sha256:${createHash("sha256").update(content.data).digest("hex")}` !== file.identity)
-      )
-        throw new Error(`Frozen candidate changed: ${path}`);
-      const oldData = before && "data" in before ? before.data : undefined;
-      if (oldData) consumeDiagnosticBytes(diagnostic, oldData.byteLength);
-      const sameBytes =
-        oldData !== undefined && after !== undefined && Buffer.compare(oldData, after) === 0;
-      const sameDirectory = !!before && !oldData && !!directory;
-      const current = file ?? directory;
-      if ((sameBytes || sameDirectory) && before?.mode === current?.mode) continue;
-      (current ? changes : deleted).push(path);
-      const oldType = !before ? "absent" : oldData ? "file" : "directory";
-      const newType = !current ? "absent" : file ? "file" : "directory";
-      const title = `--- ${JSON.stringify(path)}\n+++ ${JSON.stringify(path)}\nold type ${oldType}\nnew type ${newType}\nold mode ${before ? before.mode.toString(8).padStart(3, "0") : "absent"}\nnew mode ${current ? current.mode.toString(8).padStart(3, "0") : "absent"}`;
-      if (sameBytes || (!oldData && !after)) {
-        consumeDiagnosticBytes(diagnostic, Buffer.byteLength(title, "utf8") + 1);
-        sections.push(title);
-        continue;
-      }
-      let section: string;
-      try {
-        const decoder = new TextDecoder("utf-8", { fatal: true });
-        const oldText = oldData ? decoder.decode(oldData) : "";
-        const newText = after ? decoder.decode(after) : "";
-        if (oldText.includes("\0") || newText.includes("\0")) throw new Error("binary");
-        section = `${title}\n${oldText.replace(/^/gm, "-")}\n${newText.replace(/^/gm, "+")}`;
-      } catch {
-        section = `${title}\nBinary content changed`;
-      }
-      consumeDiagnosticBytes(diagnostic, Buffer.byteLength(section, "utf8") + 1);
-      sections.push(section);
-    }
-    return { diff: sections.join("\n"), changes, deleted };
-  } finally {
-    await pinned.close();
-  }
+function entryChanged(before: Stats, after: Stats): boolean {
+  return (
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    before.mode !== after.mode ||
+    before.nlink !== after.nlink ||
+    before.size !== after.size ||
+    before.mtimeMs !== after.mtimeMs ||
+    before.ctimeMs !== after.ctimeMs
+  );
 }
 
-/** Inspect a stopped private tree, optionally copying it into an independent private runner. */
-async function inspectCandidate(
+/** Visit each stopped-tree entry once, while its checked bytes are available. */
+async function walkStoppedTree(
   root: string,
   guard: () => void,
+  visitEntry: (entry: TreeEntry) => void | Promise<void>,
   diagnostic?: DiagnosticBudget,
-  destination?: string,
-): Promise<FrozenCandidate> {
+): Promise<void> {
   guard();
   if ((await realpath(root)) !== root) throw new Error("Candidate root is not canonical");
   const rootStat = await lstat(root);
@@ -160,8 +96,6 @@ async function inspectCandidate(
   }
   const pinned = await safeSourceRoot(root, diagnostic?.signal);
   try {
-    const files: { path: string; identity: string; mode: number }[] = [];
-    const directories: CandidateDirectory[] = [];
     const visit = async (directory: string, prefix: string): Promise<void> => {
       const entries: string[] = [];
       const dir = await opendir(directory);
@@ -189,63 +123,129 @@ async function inspectCandidate(
           consumeDiagnosticBytes(diagnostic, 16);
           if ((await readSafeDirectoryMode(root, path, pinned, diagnostic?.signal)) !== mode)
             throw new Error(`Candidate directory changed: ${path}`);
-          directories.push({ path, mode });
-          if (destination) await mkdir(join(destination, path), { mode: 0o700 });
+          await visitEntry({ kind: "directory", path, mode });
           await visit(source, path);
           const after = await lstat(source);
-          if (
-            after.dev !== entry.dev ||
-            after.ino !== entry.ino ||
-            after.mode !== entry.mode ||
-            after.mtimeMs !== entry.mtimeMs ||
-            after.ctimeMs !== entry.ctimeMs
-          )
-            throw new Error(`Candidate directory changed: ${path}`);
+          if (entryChanged(entry, after)) throw new Error(`Candidate directory changed: ${path}`);
         } else if (entry.isFile() && entry.nlink === 1) {
           const content = await boundedSourceRead(root, path, pinned, diagnostic);
           if (!content || content.mode !== (entry.mode & 0o777))
             throw new Error(`Candidate changed while reporting: ${path}`);
-          const data = content.data;
           const after = await lstat(source);
-          if (
-            !after.isFile() ||
-            after.nlink !== 1 ||
-            after.dev !== entry.dev ||
-            after.ino !== entry.ino ||
-            after.size !== entry.size ||
-            after.mode !== entry.mode ||
-            after.mtimeMs !== entry.mtimeMs ||
-            after.ctimeMs !== entry.ctimeMs
-          )
+          if (entryChanged(entry, after))
             throw new Error(`Candidate changed while reporting: ${path}`);
           guard();
-          if (destination) {
-            const target = join(destination, path);
-            await writeFile(target, data, { flag: "wx", mode: 0o600 });
-            await chmod(target, content.mode);
-          }
-          files.push({
-            path,
-            identity: `sha256:${createHash("sha256").update(data).digest("hex")}`,
-            mode: entry.mode & 0o777,
-          });
+          await visitEntry(fileEntry(path, content));
         } else throw new Error(`Unsupported candidate entry: ${path}`);
       }
     };
     await visit(root, "");
     guard();
-    const identity = identityOf("workflow-frozen-candidate/v2", { directories, files });
-    if (!identity.ok) throw new Error("Cannot identify stopped candidate");
-    return { root: destination ?? root, identity: identity.identity, directories, files };
+    if (entryChanged(rootStat, await lstat(root))) throw new Error("Candidate root changed");
   } finally {
     await pinned.close();
   }
 }
 
+function diffSection(
+  path: string,
+  before: TreeEntry | undefined,
+  after: TreeEntry | undefined,
+  budget?: DiagnosticBudget,
+): string | undefined {
+  const oldFile = before?.kind === "file" ? before : undefined;
+  const newFile = after?.kind === "file" ? after : undefined;
+  if (oldFile) consumeDiagnosticBytes(budget, oldFile.data.byteLength);
+  const sameContent = oldFile?.identity === newFile?.identity;
+  if (before?.kind === after?.kind && before?.mode === after?.mode && sameContent) return;
+  const title = `--- ${JSON.stringify(path)}\n+++ ${JSON.stringify(path)}\nold type ${before?.kind ?? "absent"}\nnew type ${after?.kind ?? "absent"}\nold mode ${before ? before.mode.toString(8).padStart(3, "0") : "absent"}\nnew mode ${after ? after.mode.toString(8).padStart(3, "0") : "absent"}`;
+  let section = title;
+  if (!sameContent) {
+    try {
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const oldText = oldFile ? decoder.decode(oldFile.data) : "";
+      const newText = newFile ? decoder.decode(newFile.data) : "";
+      if (oldText.includes("\0") || newText.includes("\0")) throw new Error("binary");
+      section = `${title}\n${oldText.replace(/^/gm, "-")}\n${newText.replace(/^/gm, "+")}`;
+    } catch {
+      section = `${title}\nBinary content changed`;
+    }
+  }
+  consumeDiagnosticBytes(budget, Buffer.byteLength(section, "utf8") + 1);
+  return section;
+}
+
+async function diffStoppedTree(
+  root: string,
+  baseline: ReadonlyMap<string, TreeEntry>,
+  guard: () => void,
+  budget?: DiagnosticBudget,
+  expected?: FrozenCandidate,
+): Promise<CandidateComparison> {
+  if (budget && baseline.size > budget.remainingEntries)
+    throw new Error("Diagnostic entry limit exceeded");
+  const unseen = new Set(baseline.keys());
+  const sections = new Map<string, string>();
+  const deleted: string[] = [];
+  const changes: string[] = [];
+  const files = new Map(expected?.files.map((file) => [file.path, file]));
+  const directories = new Map(expected?.directories.map((dir) => [dir.path, dir.mode]));
+  await walkStoppedTree(
+    root,
+    guard,
+    (entry) => {
+      const path = entry.path;
+      if (expected) {
+        if (entry.kind === "file") {
+          const file = files.get(path);
+          if (file?.identity !== entry.identity || file.mode !== entry.mode)
+            throw new Error(`Frozen candidate changed: ${path}`);
+          files.delete(path);
+        } else {
+          if (directories.get(path) !== entry.mode)
+            throw new Error(`Frozen candidate changed: ${path}`);
+          directories.delete(path);
+        }
+      }
+      unseen.delete(path);
+      const section = diffSection(path, baseline.get(path), entry, budget);
+      if (section !== undefined) {
+        sections.set(path, section);
+        changes.push(path);
+      }
+    },
+    budget,
+  );
+  if (files.size || directories.size) throw new Error("Frozen candidate changed");
+  for (const path of unseen) {
+    guard();
+    if (budget && --budget.remainingEntries < 0) throw new Error("Diagnostic entry limit exceeded");
+    const section = diffSection(path, baseline.get(path), undefined, budget);
+    if (section !== undefined) {
+      sections.set(path, section);
+      deleted.push(path);
+    }
+  }
+  const diff = [...sections.keys()]
+    .sort()
+    .map((path) => sections.get(path))
+    .join("\n");
+  return { diff, changes: changes.sort(), deleted: deleted.sort() };
+}
+
+/** Compare against the identified check copy, including changes made since freezing. */
+export function compareCandidate(
+  baseline: ReadonlyMap<string, TreeEntry>,
+  candidate: FrozenCandidate,
+  guard = () => {},
+): Promise<CandidateComparison> {
+  return diffStoppedTree(candidate.root, baseline, guard, undefined, candidate);
+}
+
 /** Bounded, local-only reporting after the task has stopped. */
 export async function collectFailureDiff(
   root: string,
-  baseline: ReadonlyMap<string, BaselineEntry>,
+  baseline: ReadonlyMap<string, TreeEntry>,
   limits: { readonly timeMs?: number; readonly bytes?: number; readonly entries?: number } = {},
 ): Promise<string> {
   const timeMs = limits.timeMs ?? 2000;
@@ -276,48 +276,11 @@ export async function collectFailureDiff(
     reject(new Error("Diagnostic time limit exceeded"));
   }, timeMs);
   try {
-    const work = (async () => {
-      const candidate = await inspectCandidate(
-        root,
-        () => controller.signal.throwIfAborted(),
-        budget,
-      );
-      return (await compareCandidate(baseline, candidate, undefined, budget)).diff;
-    })();
-    return await Promise.race([work, deadline]);
+    const work = diffStoppedTree(root, baseline, () => controller.signal.throwIfAborted(), budget);
+    return (await Promise.race([work, deadline])).diff;
   } finally {
     clearTimeout(timer);
     controller.abort();
-  }
-}
-/** Finalize modes only after populating the host-private tree, children before parents. */
-export async function applyDirectoryModes(
-  root: string,
-  directories: readonly CandidateDirectory[],
-  guard: () => void,
-): Promise<void> {
-  let index = directories.length;
-  try {
-    while (index > 0) {
-      const directory = directories[--index];
-      if (!directory) throw new Error("Missing candidate directory");
-      guard();
-      const target = join(root, directory.path);
-      await chmod(target, directory.mode);
-      if (((await lstat(target)).mode & 0o7777) !== directory.mode)
-        throw new Error(`Cannot preserve directory mode: ${directory.path}`);
-    }
-    guard();
-  } catch (error) {
-    await restoreDirectoryAccess(root, directories.slice(index));
-    throw error;
-  }
-}
-
-/** The copy is private and stopped. Restore owner access so its contents can be removed. */
-async function restoreDirectoryAccess(root: string, directories: readonly CandidateDirectory[]) {
-  for (const directory of directories) {
-    if ((directory.mode & 0o700) !== 0o700) await chmod(join(root, directory.path), 0o700);
   }
 }
 
@@ -326,20 +289,20 @@ export async function freezeCandidate(
   root: string,
   guard: () => void,
 ): Promise<IndependentCandidate> {
-  guard();
-  const destination = await mkdtemp(join(await realpath(tmpdir()), "lorelum-runner-"));
-  try {
-    const frozen = await inspectCandidate(root, guard, undefined, destination);
-    await applyDirectoryModes(destination, frozen.directories, guard);
-    return {
-      ...frozen,
-      async remove() {
-        await restoreDirectoryAccess(destination, frozen.directories);
-        await rm(destination, { recursive: true, force: true });
-      },
-    };
-  } catch (error) {
-    await rm(destination, { recursive: true, force: true });
-    throw error;
-  }
+  const copy = await writePrivateTree(root, "lorelum-runner-", guard, async (write) => {
+    const files: { path: string; identity: string; mode: number }[] = [];
+    const directories: CandidateDirectory[] = [];
+    await walkStoppedTree(root, guard, async (entry) => {
+      await write(entry);
+      if (entry.kind === "file") {
+        files.push({ path: entry.path, identity: entry.identity, mode: entry.mode });
+      } else {
+        directories.push({ path: entry.path, mode: entry.mode });
+      }
+    });
+    const identity = identityOf("workflow-frozen-candidate/v2", { directories, files });
+    if (!identity.ok) throw new Error("Cannot identify stopped candidate");
+    return { identity: identity.identity, directories, files };
+  });
+  return { ...copy.value, root: copy.root, remove: copy.remove };
 }

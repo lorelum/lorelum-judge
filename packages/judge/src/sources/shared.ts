@@ -6,7 +6,7 @@ import type {
   CodeSourceRole,
   SourceSnapshot,
 } from "@lorelum/judge-protocol";
-import { codeSourceLines } from "@lorelum/judge-protocol";
+import { byteIdentity, codeSourceLines } from "@lorelum/judge-protocol";
 import type { SourceLimits, SourceOptions, SourceReadRequest } from "./types.js";
 
 export const DEFAULT_SOURCE_LIMITS: Readonly<SourceLimits> = {
@@ -17,9 +17,7 @@ export const DEFAULT_SOURCE_LIMITS: Readonly<SourceLimits> = {
   maxRequests: 128,
 };
 
-export function byteIdentity(bytes: Uint8Array): string {
-  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-}
+export { byteIdentity };
 
 export function sourceError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

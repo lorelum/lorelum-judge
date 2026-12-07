@@ -1,0 +1,35 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:lorelum:judge:workflow-check-result:v1",
+  "title": "WorkflowCheckResult",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "exitCode", "stdout", "stderr"],
+  "properties": {
+    "status": {
+      "enum": [
+        "passed",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "truncated",
+        "unavailable",
+        "not_started"
+      ]
+    },
+    "exitCode": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
+    "stdout": { "type": "string" },
+    "stderr": { "type": "string" }
+  },
+  "if": { "properties": { "status": { "const": "passed" } } },
+  "then": { "properties": { "exitCode": { "const": 0 } } },
+  "else": {
+    "if": { "properties": { "status": { "const": "failed" } } },
+    "then": { "properties": { "exitCode": { "type": "integer", "minimum": 1 } } },
+    "else": {
+      "properties": { "exitCode": { "type": "null" } },
+      "if": { "properties": { "status": { "const": "not_started" } } },
+      "then": { "properties": { "stdout": { "const": "" }, "stderr": { "const": "" } } }
+    }
+  }
+}

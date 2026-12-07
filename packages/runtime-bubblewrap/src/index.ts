@@ -311,20 +311,19 @@ async function runChecked(
       clearTimeout(timer);
       request.signal.removeEventListener("abort", abort);
       resolve(
-        commandExit.then((exitCode) => {
+        commandExit.then((exitCode): SandboxRunResult => {
           if (launchError) throw launchError;
-          if (!stop && (signal || exitCode === null || monitorExit !== exitCode)) {
-            throw new Error("Bubblewrap did not confirm execution and exit of the sandbox command");
-          }
           const out = decodeOutput(stdout, request.maxOutputBytes);
           const err = decodeOutput(stderr, request.maxOutputBytes - out.size);
-          const stopped = stop ?? (out.truncated || err.truncated ? "truncated" : undefined);
-          return {
-            status: stopped ?? (exitCode === 0 ? "completed" : "failed"),
-            exitCode: stopped ? null : exitCode,
-            stdout: out.text,
-            stderr: err.text,
-          };
+          const output = { stdout: out.text, stderr: err.text };
+          if (stop) return { status: stop, exitCode: null, ...output };
+          if (signal || exitCode === null || monitorExit !== exitCode) {
+            throw new Error("Bubblewrap did not confirm execution and exit of the sandbox command");
+          }
+          if (out.truncated || err.truncated) {
+            return { status: "truncated", exitCode: null, ...output };
+          }
+          return { status: "exited", exitCode, ...output };
         }),
       );
     });

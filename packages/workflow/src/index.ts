@@ -1,4 +1,11 @@
 export * from "./evidence-review.js";
+export {
+  type WorkflowCandidateFile,
+  type WorkflowEvidenceView,
+  workflowCandidateEvidenceId,
+  workflowCheckEvidenceId,
+  workflowEvidenceView,
+} from "./evidence-view.js";
 export * from "./execution.js";
 export { type CandidateTask, type PlanningInputs, validatePlanningInputs } from "./inputs.js";
 export type {

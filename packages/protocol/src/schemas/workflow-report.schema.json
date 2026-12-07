@@ -32,5 +32,16 @@
     "enforcement": { "enum": ["eligible", "ineligible", "unknown"] },
     "unknowns": { "type": "array", "items": { "type": "string", "minLength": 1 } }
   },
+  "if": { "properties": { "enforcement": { "const": "eligible" } } },
+  "then": {
+    "properties": {
+      "candidateIdentity": { "type": "string" },
+      "quality": { "const": "passed" },
+      "checks": { "const": "complete" },
+      "unknowns": { "type": "array", "maxItems": 0 },
+      "reviewIdentity": { "type": "string" },
+      "gateIdentity": { "type": "string" }
+    }
+  },
   "definitions": { "identity": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" } }
 }

@@ -53,7 +53,7 @@ linux("bubblewrap isolation", () => {
   test("reports the exit code of a command that ran and failed", async () => {
     const request = await fixture();
     const result = await createBubblewrapSandbox().run({ ...request, args: ["-c", "exit 1"] });
-    expect(result.status).toBe("failed");
+    expect(result.status).toBe("exited");
     expect(result.exitCode).toBe(1);
   }, 60000);
 
@@ -75,7 +75,7 @@ linux("bubblewrap isolation", () => {
       ...request,
       args: ["-c", "kill -TERM $$"],
     });
-    expect(result.status).toBe("failed");
+    expect(result.status).toBe("exited");
     expect(result.exitCode).toBe(143);
   }, 60000);
 
@@ -97,7 +97,7 @@ linux("bubblewrap isolation", () => {
         "for n in user mnt pid net ipc uts; do /usr/bin/readlink /proc/self/ns/$n; done; /usr/bin/cat /proc/self/status; /usr/bin/env",
       ],
     });
-    expect(result.status).toBe("completed");
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     const lines = result.stdout.split("\n");
     for (let index = 0; index < names.length; index++) {
       expect(lines[index]).toMatch(new RegExp(`^${names[index]}:\\[\\d+\\]$`));
@@ -154,7 +154,7 @@ linux("bubblewrap isolation", () => {
         ...hidden,
       ],
     });
-    expect(result.status).toBe("completed");
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
   }, 60000);
 
   test("allows only approved writes and hides host files from children", async () => {
@@ -169,7 +169,7 @@ linux("bubblewrap isolation", () => {
         `echo ok > /work/allowed/file; (echo bad > /work/readonly/file) 2>/dev/null && exit 21; /usr/bin/ln -s '${secret}/secret' /work/allowed/link; /usr/bin/test ! -e /work/allowed/link || exit 22; /usr/bin/cat /work/allowed/file`,
       ],
     });
-    expect(result.status).toBe("completed");
+    expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     expect(result.stdout.trim()).toBe("ok");
     expect(await readFile(path.join(request.root, "readonly", "file"), "utf8")).toBe("original");
   }, 60000);
@@ -189,7 +189,7 @@ linux("bubblewrap isolation", () => {
           `/usr/bin/test -x /usr/bin/unshare || exit 30; (/usr/bin/bash -c 'echo hello > /dev/tcp/127.0.0.1/${address.port}') 2>/dev/null && exit 31; /usr/bin/unshare -Ur /usr/bin/true 2>/dev/null && exit 32; exit 0`,
         ],
       });
-      expect(result.status).toBe("completed");
+      expect(result).toMatchObject({ status: "exited", exitCode: 0 });
     } finally {
       server.close();
     }
@@ -199,6 +199,7 @@ linux("bubblewrap isolation", () => {
     const request = await fixture();
     const sandbox = createBubblewrapSandbox();
     await expect(sandbox.run({ ...request, cwd: "../" })).rejects.toThrow();
+    // @ts-expect-error JavaScript callers may supply an unsupported read scope.
     await expect(sandbox.run({ ...request, readPaths: ["readonly"] })).rejects.toThrow(
       "entire private copy",
     );

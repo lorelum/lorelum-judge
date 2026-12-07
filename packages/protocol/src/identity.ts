@@ -11,6 +11,11 @@ import {
 
 export type Identity = `sha256:${string}`;
 
+/** SHA-256 of the exact bytes, without decoding or canonicalization. */
+export function byteIdentity(bytes: Uint8Array): Identity {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
 export interface IdentityError {
   readonly path: string;
   readonly reason: "undefined" | "not_finite" | "bigint" | "unsupported";

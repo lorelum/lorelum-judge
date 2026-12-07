@@ -57,6 +57,14 @@ try {
     cwd: temporaryRoot,
     stdio: "inherit",
   });
+  if (process.platform === "linux") {
+    const testPath = join(consumerDirectory, "workflow-execution-consumer.test.js");
+    copyFileSync(
+      join(repositoryRoot, "tests/workflow-execution-consumer.integration.js"),
+      testPath,
+    );
+    execFileSync(process.execPath, ["test", testPath], { cwd: temporaryRoot, stdio: "inherit" });
+  }
 } finally {
   rmSync(temporaryRoot, { recursive: true, force: true });
 }

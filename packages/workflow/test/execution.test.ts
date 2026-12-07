@@ -1,433 +1,341 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import type { JsonValue, ModelPort, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
+import type { ModelPort, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
+import { finalizeExecution } from "../src/execution-finalizer.js";
+import { capturePermissionRecord, captureWorkspaceRecord } from "../src/execution-records.js";
 import {
   ControlledExecutionSession,
+  closeWorkspaceReview,
   discoverWorkspace,
   type ExecutionPermission,
-  PlanningSession,
   type VerificationConfiguration,
   verificationIdentity,
+  workflowCheckEvidenceId,
 } from "../src/index.js";
-
-async function confirmedPlan() {
-  const task = {
-    schema: "lorelum.judge.task-contract/v1" as const,
-    id: "task",
-    taskClass: "test",
-    text: "Edit file",
-    acceptance: [{ id: "a", text: "Edit", source: { origin: "user" as const, ref: "s" } }],
-  };
-  const sources = [
-    {
-      id: "s",
-      kind: "user" as const,
-      locator: "request",
-      version: "1",
-      content: "Edit",
-      status: "available" as const,
-    },
-  ];
-  const plan = new PlanningSession("plan", { task, sources });
-  let revision = 0;
-  const model: ModelPort = {
-    async generate() {
-      return {
-        kind: "structured",
-        value: {
-          schema: "workflow-plan/v1",
-          id: "plan",
-          revision: ++revision,
-          task,
-          sources,
-          goal: "Edit",
-          scope: ["file"],
-          steps: [{ id: "step", description: "Edit", acceptanceIds: ["a"] }],
-          checks: [{ id: "check", description: "Inspect", acceptanceIds: ["a"] }],
-          nonGoals: ["delivery"],
-          missing: [],
-          conflicts: [],
-        } as unknown as JsonValue,
-      };
-    },
-  };
-  const generate = () =>
-    plan.generate({
-      model,
-      runId: "plan",
-      signal: new AbortController().signal,
-      disclosureIdentity: plan.grantModelDisclosure(model),
-    });
-  const proposal = await generate();
-  if (!proposal.ok) throw new Error("planning failed");
-  const confirmed = plan.confirm(
-    proposal.value.identity,
-    proposal.value.revision,
-    "test:confirm-file-edit-plan",
-  );
-  expect(confirmed.ok && confirmed.value.operationAuthorized === false).toBe(true);
-  return { plan, proposal: proposal.value, generate };
-}
+import {
+  actionModel,
+  confirmedPlan,
+  type ExecutionFixture,
+  executionFixture,
+} from "./execution-fixture.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("controlled execution", () => {
-  test("dirty and untracked files are reviewed and edits stay in a private copy", async () => {
-    const root = await mkdtemp(join(tmpdir(), "workflow-project-"));
-    let copy: string | null = null;
-    let cancelledCopy: string | null = null;
-    let modeCopy: string | null = null;
-    let limitedCopy: string | null = null;
-    try {
-      const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
-      git("init");
-      git("config", "user.email", "test@example.invalid");
-      git("config", "user.name", "Test");
-      await writeFile(join(root, "file.txt"), "base");
-      await chmod(join(root, "file.txt"), 0o644);
-      await mkdir(join(root, "work"));
-      await chmod(join(root, "work"), 0o1755);
-      await writeFile(join(root, "work", "script.txt"), "script");
-      await chmod(join(root, "work", "script.txt"), 0o644);
-      git("add", "file.txt", "work/script.txt");
-      git("commit", "-m", "initial");
-      await writeFile(join(root, "file.txt"), "dirty");
-      await writeFile(join(root, "secret.txt"), "secret");
-      const workspace = await discoverWorkspace(root, [
-        { path: "secret.txt", reason: "sensitive" },
-      ]);
-      expect(workspace.candidates.find((item) => item.path === "file.txt")?.origin).toBe(
-        "modified",
-      );
-      expect(workspace.candidates.find((item) => item.path === "secret.txt")?.status).toBe(
-        "excluded",
-      );
-      const { plan, proposal, generate } = await confirmedPlan();
-      const session = new ControlledExecutionSession(plan, workspace);
-      const permission = session.propose({
-        planIdentity: proposal.identity,
-        planRevision: proposal.revision,
-        workspaceIdentity: workspace.identity,
-        readPaths: ["file.txt"],
-        commandReadPaths: [],
-        writePaths: ["file.txt"],
-        writablePaths: [],
-        commands: [],
-        disclosures: ["plan", "file-content"],
-        modelRecipient: "test-model",
-        limits: {
-          totalTimeMs: 30000,
-          commandTimeMs: 1000,
-          modelCalls: 3,
-          actions: 3,
-          commands: 1,
-          outputBytes: 10000,
-        },
-        expiresAt: Date.now() + 30000,
-        isolation: "bubblewrap-no-network",
-      });
-      let sandboxRuns = 0;
-      const sandbox: SandboxPort = {
-        async run() {
-          sandboxRuns++;
-          throw new Error("unexpected sandbox call");
-        },
-      };
-      const unauthorizedCommand = {
-        executable: "/bin/true",
-        args: [],
-        cwd: ".",
-        root: "/",
-        writablePaths: ["etc"],
-      };
-      const maliciousSession = new ControlledExecutionSession(plan, workspace);
-      expect(() =>
-        maliciousSession.propose({
-          ...permission.permission,
-          commands: [unauthorizedCommand],
-        }),
-      ).toThrow("unknown fields");
-      for (const invalid of [
-        { readPaths: ["file.txt", "file.txt"] },
-        { writePaths: ["file.txt", "file.txt"] },
-        { writablePaths: ["work", "work"] },
-        { commandReadPaths: [".", "."] },
-        { disclosures: ["plan", "plan"] as const },
-      ]) {
-        expect(() => maliciousSession.propose({ ...permission.permission, ...invalid })).toThrow(
-          TypeError,
-        );
-      }
-      expect(sandboxRuns).toBe(0);
-      expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
-      let calls = 0;
-      const implementer: ModelPort = {
-        async generate() {
-          calls++;
-          return {
-            kind: "structured",
-            value:
-              calls === 1
-                ? {
-                    type: "write",
-                    path: "file.txt",
-                    expectedIdentity: `sha256:${createHash("sha256").update("dirty").digest("hex")}`,
-                    content: "changed",
-                  }
-                : { type: "done" },
-          };
-        },
-      };
-      const checker = () => ({ verdicts: [] });
-      const configuration: VerificationConfiguration = {
-        checks: [],
-        review: {
-          input: { definition: {}, method: { kind: "program", checker: { id: "host-checker" } } },
-          ports: { checker },
-        },
-      };
-      const checkerSession = new ControlledExecutionSession(plan, workspace);
-      const checkerPermission = checkerSession.propose(
-        { ...permission.permission, verificationIdentity: verificationIdentity(configuration) },
-        configuration,
-      );
-      expect(() =>
-        checkerSession.authorize(checkerPermission.identity, implementer, "decision"),
-      ).toThrow();
-      expect(() =>
-        checkerSession.authorize(checkerPermission.identity, implementer, "decision", () => ({
-          verdicts: [],
-        })),
-      ).toThrow();
-      expect(() =>
-        checkerSession.authorize(checkerPermission.identity, implementer, "decision", checker),
-      ).not.toThrow();
-      checkerSession.revoke();
-      session.authorize(permission.identity, implementer, "user-decision-1");
-      const result = await session.implement({
-        model: implementer,
-        sandbox,
-        runId: "run",
-        signal: new AbortController().signal,
-      });
-      copy = result.workspaceRoot;
-      expect(result.status).toBe("failed");
-      expect(result.records).toBeDefined();
-      expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
-      expect(copy).not.toBeNull();
-      expect(await readFile(join(copy!, "file.txt"), "utf8")).toBe("changed");
-      expect(calls).toBe(2);
-      expect(result.reason).toContain("verification");
-      const failureReport = result.report as { diff: string; unknowns: string[] };
-      expect(failureReport.diff).toContain("-dirty");
-      expect(failureReport.diff).toContain("+changed");
-      expect(failureReport.unknowns).not.toContain("diff unavailable");
+  let root: string;
+  let fixture: ExecutionFixture;
+  let copy: string | null;
+  const command = { executable: "/bin/true", args: [], cwd: "." };
+  const checker = () => ({ verdicts: [] });
+  const programReview = {
+    input: {
+      definition: {},
+      method: { kind: "program" as const, checker: { id: "host-checker" } },
+    },
+    ports: { checker },
+  };
+  const approvedCheck = {
+    ...command,
+    id: "check",
+    version: null,
+    environmentIdentity: null,
+    readPaths: ["."],
+    timeoutMs: 1000,
+    maxOutputBytes: 1000,
+  };
+  const unexpectedRun = mock(async () => {
+    throw new Error("unexpected sandbox call");
+  });
 
-      const nextWorkspace = await discoverWorkspace(root, [
-        { path: "secret.txt", reason: "sensitive" },
-      ]);
-      const controller = new AbortController();
-      const doneModel: ModelPort = {
-        async generate() {
-          return { kind: "structured", value: { type: "done" } };
-        },
-      };
-      const checkConfiguration: VerificationConfiguration = {
-        checks: [
-          {
-            id: "check",
-            version: null,
-            environmentIdentity: null,
-            executable: "/bin/true",
-            args: [],
-            cwd: ".",
-            readPaths: ["."],
-            timeoutMs: 1000,
-            maxOutputBytes: 1000,
-          },
-        ],
-        review: {
-          input: { definition: {}, method: { kind: "program", checker: { id: "host-checker" } } },
-          ports: { checker },
-        },
-      };
-      const cancelledSession = new ControlledExecutionSession(plan, nextWorkspace);
-      const cancelledPermission = cancelledSession.propose(
-        {
-          ...permission.permission,
-          workspaceIdentity: nextWorkspace.identity,
-          commandReadPaths: ["."],
-          commands: [{ executable: "/bin/true", args: [], cwd: "." }],
-          disclosures: ["plan", "file-content", "command-output", "review"],
-          verificationIdentity: verificationIdentity(checkConfiguration),
-        },
-        checkConfiguration,
-      );
-      cancelledSession.authorize(
-        cancelledPermission.identity,
-        doneModel,
-        "decision-cancelled",
-        checker,
-      );
-      const cancelled = await cancelledSession.implement({
-        model: doneModel,
-        runId: "cancel-after-check",
-        signal: controller.signal,
-        sandbox: {
-          async run() {
-            controller.abort();
-            return {
-              status: "completed",
-              exitCode: 1,
-              stdout: "known failure",
-              stderr: "failure output",
-            };
-          },
-        },
-      });
-      cancelledCopy = cancelled.workspaceRoot;
-      expect(cancelled.status).toBe("cancelled");
-      expect(cancelled.evidence?.checks[0]?.status).toBe("failed");
-      expect(cancelled.evidence?.checks[0]?.exitCode).toBe(1);
-      expect(cancelled.evidence?.checks[0]?.stdout).toBe("known failure");
-      expect(cancelled.evidence?.review).toBeNull();
-      const cancelledReport = cancelled.report as {
-        checks: string;
-        quality: string;
-        unknowns: string[];
-      };
-      expect(cancelledReport.quality).toBe("unknown");
-      expect(cancelledReport.unknowns).toContain("review unavailable");
-      const modeWorkspace = await discoverWorkspace(root, [
-        { path: "secret.txt", reason: "sensitive" },
-      ]);
-      const modeSession = new ControlledExecutionSession(plan, modeWorkspace);
-      const modePermission = modeSession.propose({
-        ...permission.permission,
-        workspaceIdentity: modeWorkspace.identity,
-        commandReadPaths: ["."],
-        writablePaths: ["work"],
-        commands: [{ executable: "/bin/chmod", args: ["+x", "work/script.txt"], cwd: "." }],
-        disclosures: ["plan", "command-output"],
-      });
-      let modeCalls = 0;
-      const modeModel: ModelPort = {
-        async generate() {
-          modeCalls++;
-          return {
-            kind: "structured",
-            value: modeCalls === 1 ? { type: "command", index: 0 } : { type: "done" },
-          };
-        },
-      };
-      modeSession.authorize(modePermission.identity, modeModel, "decision-mode");
-      const modeResult = await modeSession.implement({
-        model: modeModel,
-        runId: "mode-only",
-        signal: new AbortController().signal,
-        sandbox: {
-          async run(request) {
-            await chmod(join(request.root, "work", "script.txt"), 0o755);
-            return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
-          },
-        },
-      });
-      modeCopy = modeResult.workspaceRoot;
-      const modeReport = modeResult.report as { diff: string };
-      expect(modeReport.diff).toContain("old mode 644");
-      expect(modeReport.diff).toContain("new mode 755");
-      const limitedWorkspace = await discoverWorkspace(root, [
-        { path: "secret.txt", reason: "sensitive" },
-      ]);
-      const limitedSession = new ControlledExecutionSession(plan, limitedWorkspace);
-      const limitedPermission = limitedSession.propose({
-        ...modePermission.permission,
-        workspaceIdentity: limitedWorkspace.identity,
-      });
-      let limitedCalls = 0;
-      const limitedModel: ModelPort = {
-        async generate() {
-          limitedCalls++;
-          return {
-            kind: "structured",
-            value: limitedCalls === 1 ? { type: "command", index: 0 } : { type: "done" },
-          };
-        },
-      };
-      limitedSession.authorize(limitedPermission.identity, limitedModel, "decision-large");
-      const limitedResult = await limitedSession.implement({
-        model: limitedModel,
-        runId: "diagnostic-limit",
-        signal: new AbortController().signal,
-        sandbox: {
-          async run(request) {
-            await writeFile(
-              join(request.root, "work", "large.bin"),
-              Buffer.alloc(4 * 1024 * 1024 + 1),
-            );
-            return { status: "completed", exitCode: 0, stdout: "", stderr: "" };
-          },
-        },
-      });
-      limitedCopy = limitedResult.workspaceRoot;
-      const limitedReport = limitedResult.report as { diff: string; unknowns: string[] };
-      expect(limitedReport.diff).toBe("");
-      expect(
-        limitedReport.unknowns.some(
-          (item) => item.includes("diff unavailable") && item.includes("limit"),
-        ),
-      ).toBe(true);
-      expect(limitedCalls).toBe(2);
-      expect(
-        workspace.candidates.find((item) => item.path === "secret.txt")?.contentIdentity,
-      ).toBeNull();
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), "workflow-project-"));
+    copy = null;
+    unexpectedRun.mockClear();
+    fixture = await executionFixture(root);
+  });
+  afterEach(async () => {
+    await closeWorkspaceReview(fixture.workspace);
+    if (copy) await rm(copy, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
+  });
 
-      const staleWorkspace = await discoverWorkspace(root, [
-        { path: "secret.txt", reason: "sensitive" },
-      ]);
-      const staleSession = new ControlledExecutionSession(plan, staleWorkspace);
-      const stalePermission = staleSession.propose(permission.permission);
-      staleSession.authorize(
-        stalePermission.identity,
-        implementer,
-        "test:approve-before-revocation",
-      );
-      plan.revokeModelDisclosure();
-      expect(plan.review()).toMatchObject({
-        status: "invalidated",
-        eligible: false,
-        decision: { action: "confirm", hostDecisionRef: "test:confirm-file-edit-plan" },
-      });
-      const replacement = await generate();
-      if (!replacement.ok) throw new Error("replacement proposal failed");
-      expect(replacement.value.revision).toBe(proposal.revision + 1);
-      expect(replacement.value.identity).not.toBe(proposal.identity);
-      const stale = await staleSession.implement({
-        model: implementer,
-        sandbox,
-        runId: "stale-confirmation",
-        signal: new AbortController().signal,
-      });
-      expect(stale.status).toBe("cancelled");
-      expect(stale.workspaceRoot).toBeNull();
-      expect(stale.usage.modelCalls).toBe(0);
-      expect(stale.records).toMatchObject({
-        plan: proposal.plan,
-        authorization: { planIdentity: proposal.identity, planRevision: proposal.revision },
-        execution: { status: "cancelled", planIdentity: proposal.identity },
-      });
-      expect(sandboxRuns).toBe(0);
-    } finally {
-      if (limitedCopy) await rm(limitedCopy, { recursive: true, force: true });
-      if (modeCopy) await rm(modeCopy, { recursive: true, force: true });
-      if (cancelledCopy) await rm(cancelledCopy, { recursive: true, force: true });
-      if (copy) await rm(copy, { recursive: true, force: true });
-      await rm(root, { recursive: true, force: true });
+  async function implement(
+    model: ModelPort,
+    sandbox: SandboxPort = { run: unexpectedRun },
+    signal = new AbortController().signal,
+  ) {
+    const result = await fixture.session.implement({ model, sandbox, runId: "run", signal });
+    copy = result.workspaceRoot;
+    return result;
+  }
+
+  function authorizeCommand() {
+    const command = { executable: "/bin/chmod", args: ["+x", "work/script.txt"], cwd: "." };
+    const proposal = fixture.session.propose({
+      ...fixture.permission,
+      commandReadPaths: ["."],
+      writablePaths: ["work"],
+      commands: [command],
+      disclosures: ["plan", "command-output"],
+    });
+    const model = actionModel({ type: "command", index: 0 }, { type: "done" });
+    fixture.session.authorize(proposal.identity, model, "decision:command");
+    return model;
+  }
+
+  test("discovers dirty tracked files and excludes untracked sensitive files", () => {
+    const { candidates } = fixture.workspace;
+    expect(candidates.find((item) => item.path === "file.txt")?.origin).toBe("modified");
+    expect(candidates.find((item) => item.path === "secret.txt")).toMatchObject({
+      status: "excluded",
+      contentIdentity: null,
+    });
+  });
+
+  test("rejects command fields outside the approved shape before authorization", async () => {
+    const { session, permission } = fixture;
+    const invalid = { ...command, root: "/", writablePaths: ["etc"] };
+    expect(() =>
+      session.propose({ ...permission, commandReadPaths: ["."], commands: [invalid] }),
+    ).toThrow("unknown fields");
+    await expect(implement(actionModel())).rejects.toThrow();
+    expect(unexpectedRun).not.toHaveBeenCalled();
+    expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
+  });
+
+  test("rejects duplicate permission paths and disclosures", () => {
+    const { session, permission } = fixture;
+    for (const duplicate of [
+      { readPaths: ["file.txt", "file.txt"] },
+      { writePaths: ["file.txt", "file.txt"] },
+      { writablePaths: ["work", "work"] },
+      { commandReadPaths: [".", "."] },
+      { disclosures: ["plan", "plan"] as const },
+    ]) {
+      expect(() => session.propose({ ...permission, ...duplicate })).toThrow(TypeError);
     }
+  });
+
+  test("rejects unsupported sandbox read scopes when proposing a command", () => {
+    for (const commandReadPaths of [[], ["file.txt"], [".", "work"]]) {
+      expect(() =>
+        fixture.session.propose({
+          ...fixture.permission,
+          commandReadPaths,
+          commands: [command],
+          disclosures: ["plan", "command-output"],
+        }),
+      ).toThrow();
+    }
+  });
+
+  test("rejects a verification check outside the proposed sandbox read scope", () => {
+    const configuration: VerificationConfiguration = {
+      checks: [{ ...approvedCheck, readPaths: ["file.txt"] }],
+      review: programReview,
+    };
+    expect(() =>
+      fixture.session.propose(
+        {
+          ...fixture.permission,
+          commandReadPaths: ["."],
+          commands: [command],
+          disclosures: ["plan", "file-content", "command-output", "review"],
+          verificationIdentity: verificationIdentity(configuration),
+        },
+        configuration,
+      ),
+    ).toThrow();
+  });
+
+  test("requires explicit authorization of the exact program checker", () => {
+    const configuration: VerificationConfiguration = { checks: [], review: programReview };
+    const { session, permission } = fixture;
+    const proposal = session.propose(
+      {
+        ...permission,
+        disclosures: ["plan", "file-content", "review"],
+        verificationIdentity: verificationIdentity(configuration),
+      },
+      configuration,
+    );
+    const model = actionModel();
+    expect(() => session.authorize(proposal.identity, model, "decision")).toThrow();
+    expect(() =>
+      session.authorize(proposal.identity, model, "decision", () => ({ verdicts: [] })),
+    ).toThrow();
+    expect(() => session.authorize(proposal.identity, model, "decision", checker)).not.toThrow();
+    session.revoke();
+  });
+
+  test("keeps edits private and reports their diff when verification is missing", async () => {
+    const model = actionModel(
+      {
+        type: "write",
+        path: "file.txt",
+        expectedIdentity: `sha256:${createHash("sha256").update("dirty").digest("hex")}`,
+        content: "changed",
+      },
+      { type: "done" },
+    );
+    const { session, permission } = fixture;
+    session.authorize(session.propose(permission).identity, model, "user-decision-1");
+    const result = await implement(model);
+    expect(result.status).toBe("failed");
+    expect(result.reason).toContain("verification");
+    expect(result.usage.modelCalls).toBe(2);
+    expect(unexpectedRun).not.toHaveBeenCalled();
+    expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
+    if (!result.workspaceRoot) throw new Error("Expected a private workspace");
+    expect(await readFile(join(result.workspaceRoot, "file.txt"), "utf8")).toBe("changed");
+    const report = result.records?.report;
+    if (!report) throw new Error("Expected the execution record chain");
+    expect(report.diff).toContain("-dirty");
+    expect(report.diff).toContain("+changed");
+    expect(report.unknowns).not.toContain("diff unavailable");
+    expect(result.diff).toEqual({ status: "available", text: report.diff });
+  });
+
+  test("retains an exited check's output when the sandbox cancels synchronously", async () => {
+    const controller = new AbortController();
+    const model = actionModel({ type: "done" });
+    const configuration: VerificationConfiguration = {
+      checks: [approvedCheck],
+      review: programReview,
+    };
+    const { session, permission } = fixture;
+    const proposal = session.propose(
+      {
+        ...permission,
+        commandReadPaths: ["."],
+        commands: [command],
+        disclosures: ["plan", "file-content", "command-output", "review"],
+        verificationIdentity: verificationIdentity(configuration),
+      },
+      configuration,
+    );
+    session.authorize(proposal.identity, model, "decision-cancelled", checker);
+    const result = await implement(
+      model,
+      {
+        async run() {
+          controller.abort();
+          return {
+            status: "exited",
+            exitCode: 1,
+            stdout: "known failure",
+            stderr: "failure output",
+          };
+        },
+      },
+      controller.signal,
+    );
+    expect(result.status).toBe("cancelled");
+    const check = {
+      spec: configuration.checks[0],
+      result: { status: "failed", exitCode: 1, stdout: "known failure", stderr: "failure output" },
+    };
+    expect(result.evidence?.checks[0]).toMatchObject(check);
+    expect(result.records?.evidence.checks[0]).toMatchObject(check);
+    expect(result.detailReport?.checks[0]).toMatchObject(check);
+    expect(result.evidence?.review).toBeNull();
+    expect(result.records?.report.quality).toBe("unknown");
+    expect(result.records?.report.unknowns).toContain("review unavailable");
+  });
+
+  test("includes mode-only changes in the failure diff", async () => {
+    const result = await implement(authorizeCommand(), {
+      async run(request) {
+        await chmod(join(request.root, "work", "script.txt"), 0o755);
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(result.records?.report.diff).toContain("old mode 644");
+    expect(result.records?.report.diff).toContain("new mode 755");
+  });
+
+  test("marks the diff unavailable when the diagnostic byte limit is exceeded", async () => {
+    const result = await implement(authorizeCommand(), {
+      async run(request) {
+        await writeFile(join(request.root, "work", "large.bin"), Buffer.alloc(4 * 1024 * 1024 + 1));
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(result.usage.modelCalls).toBe(2);
+    expect(result.diff).toMatchObject({
+      status: "unavailable",
+      reason: expect.stringContaining("limit"),
+    });
+    expect(result.records?.report.diff).toBe("");
+    expect(
+      result.records?.report.unknowns.some(
+        (message) => message.includes("diff unavailable") && message.includes("limit"),
+      ),
+    ).toBe(true);
+  });
+
+  test("returns the collected diff even when the records cannot be linked", () => {
+    const { proposal, workspace, permission } = fixture;
+    const captured = captureWorkspaceRecord(workspace);
+    const approved = capturePermissionRecord(permission, captured.identity, null);
+    const diff = { status: "available" as const, text: "-dirty\n+changed" };
+    const result = finalizeExecution({
+      plan: proposal.plan,
+      authorization: { ...approved, decision: "approved", decisionRef: "test:approve" },
+      workspaceRecord: { ...captured, identity: proposal.identity },
+      workspaceRoot: null,
+      usage: {
+        totalTimeMs: 0,
+        commandTimeMs: 0,
+        modelCalls: 1,
+        actions: 1,
+        commands: 0,
+        outputBytes: 0,
+      },
+      startedAt: performance.now(),
+      observations: [],
+      terminal: { status: "failed", reason: "independent verification unavailable" },
+      diff,
+    });
+    expect(result.status).toBe("failed");
+    expect(result.records).toBeUndefined();
+    expect(result.reason).toContain("record");
+    expect(result.diff).toEqual(diff);
+  });
+
+  test("cancels an authorization bound to a revoked and replaced plan", async () => {
+    const { session, plan, permission, generate, proposal } = fixture;
+    const model = actionModel();
+    session.authorize(
+      session.propose(permission).identity,
+      model,
+      "test:approve-before-revocation",
+    );
+    plan.revokeModelDisclosure();
+    expect(plan.review()).toMatchObject({
+      status: "invalidated",
+      eligible: false,
+      decision: { action: "confirm", hostDecisionRef: "test:confirm-file-edit-plan" },
+    });
+    const replacement = await generate();
+    if (!replacement.ok) throw new Error("replacement proposal failed");
+    expect(replacement.value.revision).toBe(proposal.revision + 1);
+    expect(replacement.value.identity).not.toBe(proposal.identity);
+    const result = await implement(model);
+    expect(result.status).toBe("cancelled");
+    expect(result.workspaceRoot).toBeNull();
+    expect(result.usage.modelCalls).toBe(0);
+    expect(result.records).toMatchObject({
+      plan: proposal.plan,
+      authorization: { planIdentity: proposal.identity, planRevision: proposal.revision },
+      execution: { status: "cancelled", planIdentity: proposal.identity },
+    });
+    expect(result.diff.status).toBe("unavailable");
+    expect(unexpectedRun).not.toHaveBeenCalled();
   });
 });
 
@@ -518,7 +426,7 @@ linux("execution deadlines", () => {
                   { verdict: "met", description: "satisfied" },
                   { verdict: "unmet", description: "unsatisfied" },
                 ],
-                evidence: [{ evidenceId: "check-1", role: "primary" }],
+                evidence: [{ evidenceId: workflowCheckEvidenceId("check"), role: "primary" }],
               },
             ],
             metadata: [{ criterionId: "c", role: "decisive", covers: [], appliesTo: ["code"] }],
@@ -571,7 +479,7 @@ linux("execution deadlines", () => {
           runId: "hung-model",
           sandbox: {
             async run() {
-              return { status: "completed", exitCode: 0, stdout: "checked", stderr: "" };
+              return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
             },
           },
         });
@@ -580,7 +488,10 @@ linux("execution deadlines", () => {
         expect(result.status).toBe(stop);
         expect(result.usage.modelCalls).toBe(stage === "implementation" ? 1 : 2);
         expect(result.records).toMatchObject({ execution: { status: stop } });
-        if (stage === "review") expect(result.evidence?.checks[0]?.stdout).toBe("checked");
+        if (stage === "review") {
+          expect(result.evidence?.checks[0]?.result.stdout).toBe("checked");
+          expect(result.records?.evidence.checks[0]?.result.stdout).toBe("checked");
+        }
         const usage = { ...result.usage };
         if (stop === "timed_out") late.reject(new Error("late fixture rejection"));
         else late.resolve({ kind: "structured", value: { type: "command", index: 0 } });
@@ -589,48 +500,47 @@ linux("execution deadlines", () => {
         expect(result.observations).toEqual([]);
       }, 10000);
     }
-    test(`preserves a ${stage} command timeout and its output`, async () => {
-      const { session, permission } = await fixture();
-      const model: ModelPort = {
-        async generate() {
-          return {
-            kind: "structured",
-            value: stage === "review" ? { type: "done" } : { type: "command", index: 0 },
-          };
-        },
-      };
-      const verification = stage === "review" ? llmReview(model) : undefined;
-      const proposal = session.propose(
-        {
-          ...permission,
-          ...(verification ? { verificationIdentity: verificationIdentity(verification) } : {}),
-        },
-        verification,
-      );
-      session.authorize(proposal.identity, model, "decision:fixture");
-      const result = await session.implement({
-        model,
-        signal: new AbortController().signal,
-        runId: "command-timeout",
-        sandbox: {
-          async run() {
-            return { status: "timed_out", exitCode: null, stdout: "partial", stderr: "" };
+    for (const status of ["timed_out", "cancelled", "truncated"] as const) {
+      test(`preserves ${stage} command output when the sandbox reports ${status}`, async () => {
+        const { session, permission } = await fixture();
+        const model = actionModel(
+          stage === "review" ? { type: "done" } : { type: "command", index: 0 },
+        );
+        const verification = stage === "review" ? llmReview(model) : undefined;
+        const proposal = session.propose(
+          {
+            ...permission,
+            ...(verification ? { verificationIdentity: verificationIdentity(verification) } : {}),
           },
-        },
-      });
-      copy = result.workspaceRoot;
-      expect(result.status).toBe("timed_out");
-      expect(result.usage.modelCalls).toBe(1);
-      expect(result.records).toMatchObject({ execution: { status: "timed_out" } });
-      if (stage === "review") {
-        expect(result.evidence?.checks[0]).toMatchObject({
-          status: "timed_out",
-          stdout: "partial",
+          verification,
+        );
+        session.authorize(proposal.identity, model, "decision:fixture");
+        const stopped = { status, exitCode: null, stdout: "partial", stderr: "diagnostic" };
+        const result = await session.implement({
+          model,
+          signal: new AbortController().signal,
+          runId: `command-${status}`,
+          sandbox: {
+            async run() {
+              return stopped;
+            },
+          },
         });
-      } else {
-        expect(result.observations[0]).toMatchObject({ status: "timed_out", stdout: "partial" });
-      }
-    });
+        copy = result.workspaceRoot;
+        if (status !== "truncated") {
+          expect(result.status).toBe(status);
+          expect(result.records?.execution.status).toBe(status);
+          expect(result.usage.modelCalls).toBe(1);
+        }
+        if (stage === "review") {
+          expect(result.evidence?.checks[0]?.result).toMatchObject(stopped);
+          expect(result.records?.evidence.checks[0]?.result).toMatchObject(stopped);
+        } else {
+          expect(result.observations[0]).toMatchObject(stopped);
+          if (status === "truncated") expect(result.status).toBe("failed");
+        }
+      });
+    }
   }
 });
 

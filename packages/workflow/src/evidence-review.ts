@@ -1,6 +1,5 @@
 import {
   type EvaluateReviewGateInput,
-  type EvidenceMaterial,
   type ExecuteReviewInput,
   type ExecuteReviewResult,
   evaluateReviewGate,
@@ -8,37 +7,22 @@ import {
   type ReviewGateResult,
   type ReviewPorts,
 } from "@lorelum/judge";
-import { identityOf, type ValidationResult } from "@lorelum/judge-protocol";
+import {
+  identityOf,
+  type ValidationResult,
+  validateWorkflowCheckSpec,
+  type WorkflowCheckResult,
+  type WorkflowCheckSpec,
+  type WorkflowEvidence,
+  type WorkflowExecution,
+} from "@lorelum/judge-protocol";
 import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 
-export interface ApprovedEvidenceCheck {
-  readonly id: string;
-  readonly version: string | null;
-  readonly environmentIdentity: string | null;
-  readonly executable: string;
-  readonly args: readonly string[];
-  readonly cwd: string;
-  readonly readPaths: readonly string[];
-  readonly timeoutMs: number;
-  readonly maxOutputBytes: number;
-}
+import { candidateMaterial, checkMaterial, type WorkflowCandidateFile } from "./evidence-view.js";
 
-export type EvidenceCheckStatus =
-  | "passed"
-  | "failed"
-  | "cancelled"
-  | "timed_out"
-  | "truncated"
-  | "unavailable"
-  | "not_started";
-export interface EvidenceCheckResult extends ApprovedEvidenceCheck {
-  readonly status: EvidenceCheckStatus;
-  readonly exitCode: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
+type ObservedCheck = WorkflowEvidence["checks"][number] & {
   readonly error?: string;
-  readonly outputBytes: number;
-}
+};
 export type EvidenceAuthorizationStage =
   | "before_check"
   | "after_check"
@@ -49,14 +33,14 @@ export interface EvidenceReviewInput {
   readonly root: string;
   readonly candidateIdentity: string;
   /** Host-collected from this exact frozen copy under read and disclosure authorization. */
-  readonly candidateEvidence?: readonly EvidenceMaterial[];
-  readonly checks: readonly ApprovedEvidenceCheck[];
+  readonly candidateEvidence?: readonly WorkflowCandidateFile[];
+  readonly checks: readonly WorkflowCheckSpec[];
   readonly sandbox: SandboxPort;
   readonly signal: AbortSignal;
   /** Must revalidate current authority and reserve applicable budget before side effects. Throws on denial. */
   readonly authorize: (
     stage: EvidenceAuthorizationStage,
-    check?: ApprovedEvidenceCheck,
+    check?: WorkflowCheckSpec,
   ) => void | Promise<void>;
   readonly review: {
     readonly input: Omit<ExecuteReviewInput, "evidence" | "signal">;
@@ -72,7 +56,7 @@ export interface EvidenceReviewInput {
 export interface EvidenceReviewResult {
   readonly candidateIdentity: string;
   readonly candidateEvidenceAvailable: boolean;
-  readonly checks: readonly EvidenceCheckResult[];
+  readonly checks: readonly ObservedCheck[];
   readonly review: ExecuteReviewResult | null;
   readonly gate: ValidationResult<ReviewGateResult> | null;
   readonly completeness: "complete" | "incomplete";
@@ -84,72 +68,66 @@ export interface EvidenceReviewResult {
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-function pending(check: ApprovedEvidenceCheck): EvidenceCheckResult {
-  return {
-    ...check,
-    status: "not_started",
-    exitCode: null,
-    stdout: "",
-    stderr: "",
-    outputBytes: 0,
-  };
+function unobserved(status: "unavailable" | "cancelled" | "not_started"): WorkflowCheckResult {
+  return { status, exitCode: null, stdout: "", stderr: "" };
 }
 
-function evidenceStatus(outcome: SandboxRunResult): EvidenceCheckStatus {
-  const { status, exitCode } = outcome;
-  if (status !== "completed" && status !== "failed") return status;
-  if (status === "completed" && exitCode === 0) return "passed";
-  if (exitCode !== null && Number.isSafeInteger(exitCode) && exitCode > 0) return "failed";
-  return "unavailable";
+function observed(outcome: SandboxRunResult): WorkflowCheckResult {
+  const { status, exitCode, stdout, stderr } = outcome;
+  if (typeof stdout !== "string" || typeof stderr !== "string") {
+    throw new Error("Invalid sandbox output");
+  }
+  if (status === "exited" && Number.isInteger(exitCode) && exitCode >= 0 && exitCode <= 255) {
+    return { status: exitCode === 0 ? "passed" : "failed", exitCode, stdout, stderr };
+  }
+  if (
+    (status === "cancelled" || status === "timed_out" || status === "truncated") &&
+    exitCode === null
+  ) {
+    return { status, exitCode, stdout, stderr };
+  }
+  // Preserve any captured output for diagnostics when the adapter returns an invalid outcome.
+  return { status: "unavailable", exitCode: null, stdout, stderr };
+}
+
+function snapshotCheck(check: WorkflowCheckSpec): WorkflowCheckSpec {
+  if (
+    !check ||
+    typeof check !== "object" ||
+    Reflect.ownKeys(check).some((key) => {
+      const field = Object.getOwnPropertyDescriptor(check, key);
+      return !field || !("value" in field);
+    })
+  ) {
+    throw new Error("Invalid or unknown approved check fields");
+  }
+  const parsed = validateWorkflowCheckSpec(check);
+  if (!parsed.ok) {
+    throw new Error(`Invalid or unknown approved check fields: ${JSON.stringify(parsed.issues)}`);
+  }
+  const spec = parsed.value;
+  if (spec.readPaths.length !== 1 || spec.readPaths[0] !== ".") {
+    throw new Error("Independent sandbox checks require whole-candidate read access");
+  }
+  Object.freeze(spec.args);
+  Object.freeze(spec.readPaths);
+  return Object.freeze(spec);
+}
+
+function isCompleted({ result }: ObservedCheck): boolean {
+  return result.status === "passed" || result.status === "failed";
 }
 
 /** Runs checks against a read-only sandbox mount. The caller owns and authenticates the snapshot. */
 export async function runEvidenceReview(input: EvidenceReviewInput): Promise<EvidenceReviewResult> {
   const candidateIdentity = input.candidateIdentity;
   const root = input.root;
-  const fields = [
-    "id",
-    "version",
-    "environmentIdentity",
-    "executable",
-    "args",
-    "cwd",
-    "readPaths",
-    "timeoutMs",
-    "maxOutputBytes",
-  ];
-  const checks = input.checks.map((check) => {
-    if (
-      check === null ||
-      typeof check !== "object" ||
-      Reflect.ownKeys(check).some((key) => typeof key !== "string" || !fields.includes(key)) ||
-      fields.some((key) => {
-        const descriptor = Object.getOwnPropertyDescriptor(check, key);
-        return descriptor === undefined || !("value" in descriptor);
-      })
-    ) {
-      throw new Error("Invalid or unknown approved check fields");
-    }
-    return Object.freeze({
-      id: check.id,
-      version: check.version,
-      environmentIdentity: check.environmentIdentity,
-      executable: check.executable,
-      args: Object.freeze([...check.args]),
-      cwd: check.cwd,
-      readPaths: Object.freeze([...check.readPaths]),
-      timeoutMs: check.timeoutMs,
-      maxOutputBytes: check.maxOutputBytes,
-    });
-  });
-  const candidateEvidence =
-    input.candidateEvidence?.map((material) => ({
-      ...material,
-      ...(material.conflictsWith === undefined
-        ? {}
-        : { conflictsWith: [...material.conflictsWith] }),
-    })) ?? [];
-  const results: EvidenceCheckResult[] = [];
+  const checks = input.checks.map(snapshotCheck);
+  const candidateEvidence = (input.candidateEvidence ?? []).map((file) =>
+    candidateMaterial(candidateIdentity, file),
+  );
+  const results: ObservedCheck[] = [];
+  let outputBytes = 0;
   let stopReason: string | null = null;
   let commands = 0;
   let review: ExecuteReviewResult | null = null;
@@ -157,7 +135,7 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
   for (const check of checks) {
     if (stopReason !== null || input.signal.aborted) {
       stopReason ??= "cancelled";
-      results.push(pending(check));
+      results.push({ spec: check, result: unobserved("not_started") });
       continue;
     }
     try {
@@ -167,14 +145,14 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
       stopReason = input.signal.aborted
         ? "cancelled"
         : `authorization or budget: ${message(error)}`;
-      results.push(pending(check));
+      results.push({ spec: check, result: unobserved("not_started") });
       continue;
     }
     commands++;
     try {
       const outcome = await input.sandbox.run({
         root,
-        readPaths: check.readPaths,
+        readPaths: ["."],
         writablePaths: [],
         executable: check.executable,
         args: check.args,
@@ -183,20 +161,14 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
         maxOutputBytes: check.maxOutputBytes,
         signal: input.signal,
       });
-      const status = evidenceStatus(outcome);
-      results.push({
-        ...check,
-        status,
-        exitCode: status === "unavailable" ? null : outcome.exitCode,
-        stdout: outcome.stdout,
-        stderr: outcome.stderr,
-        outputBytes:
-          Buffer.byteLength(outcome.stdout, "utf8") + Buffer.byteLength(outcome.stderr, "utf8"),
-      });
+      const result = observed(outcome);
+      outputBytes +=
+        Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
+      results.push({ spec: check, result });
     } catch (error) {
       results.push({
-        ...pending(check),
-        status: input.signal.aborted ? "cancelled" : "unavailable",
+        spec: check,
+        result: unobserved(input.signal.aborted ? "cancelled" : "unavailable"),
         error: message(error),
       });
     }
@@ -208,7 +180,7 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
         ? "cancelled"
         : `authorization or budget: ${message(error)}`;
     }
-    if (results[results.length - 1]?.status === "cancelled") stopReason ??= "cancelled";
+    if (results[results.length - 1]?.result.status === "cancelled") stopReason ??= "cancelled";
   }
   if (stopReason === null && !input.signal.aborted) {
     try {
@@ -216,33 +188,7 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
       if (input.signal.aborted) throw new Error("cancelled");
       const evidence = [
         ...candidateEvidence,
-        ...results.map(
-          (check, index): EvidenceMaterial =>
-            check.status === "passed" || check.status === "failed"
-              ? {
-                  id: `check-${index + 1}`,
-                  status: "present",
-                  text: JSON.stringify({
-                    candidateIdentity,
-                    id: check.id,
-                    version: check.version,
-                    environmentIdentity: check.environmentIdentity,
-                    executable: check.executable,
-                    args: check.args,
-                    cwd: check.cwd,
-                    readPaths: check.readPaths,
-                    timeoutMs: check.timeoutMs,
-                    maxOutputBytes: check.maxOutputBytes,
-                    status: check.status,
-                    exitCode: check.exitCode,
-                    stdout: check.stdout,
-                    stderr: check.stderr,
-                    ...(check.error === undefined ? {} : { error: check.error }),
-                    outputBytes: check.outputBytes,
-                  }),
-                }
-              : { id: `check-${index + 1}`, status: "unavailable" },
-        ),
+        ...results.map((check) => checkMaterial(candidateIdentity, check)),
       ];
       review = await executeReview(
         { ...input.review.input, evidence, signal: input.signal },
@@ -267,24 +213,18 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
         : `authorization, budget, or review: ${message(error)}`;
     }
   } else if (input.signal.aborted) stopReason ??= "cancelled";
-  const completeness =
-    results.length > 0 &&
-    results.every((check) => check.status === "passed" || check.status === "failed")
-      ? "complete"
-      : "incomplete";
-  const candidateEvidenceAvailable = candidateEvidence.some(
-    (material) => material.status === "present" && typeof material.text === "string",
-  );
+  const completeness = results.length > 0 && results.every(isCompleted) ? "complete" : "incomplete";
+  const candidateEvidenceAvailable = candidateEvidence.length > 0;
   const enforcement =
     stopReason !== null ||
     completeness !== "complete" ||
-    results.some((check) => check.status !== "passed")
+    results.some(({ result }) => result.status !== "passed")
       ? "ineligible"
       : gate?.ok
         ? gate.value.enforcementEligibility &&
           gate.value.decision.qualityOutcome === "pass" &&
           candidateEvidenceAvailable &&
-          results.every((check) => check.version !== null && check.environmentIdentity !== null)
+          results.every(({ spec }) => spec.version !== null && spec.environmentIdentity !== null)
           ? "eligible"
           : "ineligible"
         : "unknown";
@@ -297,15 +237,35 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
     completeness,
     enforcement,
     stopReason,
-    usage: { commands, outputBytes: results.reduce((sum, check) => sum + check.outputBytes, 0) },
+    usage: { commands, outputBytes },
   };
 }
 
+interface EvidenceReportContext {
+  readonly planIdentity: string;
+  readonly planRevision: number;
+  readonly workspaceIdentity: string;
+  readonly diff: string | null;
+  readonly changes: readonly string[] | null;
+  readonly deleted: readonly string[] | null;
+  readonly totalUsage: WorkflowExecution["usage"];
+}
+
+/** Detailed host diagnostics, including the underlying judge and gate results. */
+export interface EvidenceDetailReport
+  extends EvidenceReportContext,
+    Omit<EvidenceReviewResult, "candidateEvidenceAvailable"> {
+  readonly reviewIdentity: string | null;
+  readonly gateIdentity: string | null;
+  readonly quality: ReviewGateResult["decision"]["qualityOutcome"] | "unknown";
+  readonly unknowns: readonly string[];
+}
+
 /** Compose a transparent report without promoting missing results into success. */
-export function composeEvidenceReport<T extends Record<string, unknown>>(
-  context: T,
+export function composeEvidenceReport(
+  context: EvidenceReportContext,
   result: EvidenceReviewResult,
-) {
+): EvidenceDetailReport {
   const reviewIdentity = result.review?.ok
     ? identityOf("workflow-review/v1", result.review.value)
     : null;
@@ -328,11 +288,14 @@ export function composeEvidenceReport<T extends Record<string, unknown>>(
     unknowns: [
       ...(result.candidateEvidenceAvailable ? [] : ["candidate code evidence unavailable"]),
       ...result.checks
-        .filter((check) => check.version === null || check.environmentIdentity === null)
-        .map((check) => `check ${check.id}: version or environment identity unavailable`),
+        .filter(({ spec }) => spec.version === null || spec.environmentIdentity === null)
+        .map(({ spec }) => `check ${spec.id}: version or environment identity unavailable`),
       ...result.checks
-        .filter((check) => !["passed", "failed"].includes(check.status))
-        .map((check) => `check ${check.id}: ${check.status}`),
+        .filter((check) => !isCompleted(check))
+        .map(
+          ({ spec, result, error }) =>
+            `check ${spec.id}: ${result.status}${error ? `: ${error}` : ""}`,
+        ),
       ...(result.review === null || !result.review.ok ? ["review unavailable"] : []),
       ...(result.gate === null || !result.gate.ok ? ["gate unavailable"] : []),
       ...(result.stopReason === null ? [] : [result.stopReason]),

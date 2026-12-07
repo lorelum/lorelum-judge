@@ -1,15 +1,14 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
-import { applyDirectoryModes } from "./frozen-candidate.js";
+import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
 import {
   readSafeDirectoryMode,
   readSafeSource,
   type SafeSourceRoot,
   safeSourceRoot,
+  verifySafeSourceRoot,
 } from "./safe-source.js";
 
 /** A review item, not an authorization to disclose or execute anything. */
@@ -179,143 +178,8 @@ export async function discoverWorkspace(
   if ((await realpath(absolute)) !== absolute)
     throw new Error("Project root must not traverse symbolic links");
   const rootHandle = await safeSourceRoot(absolute, signal);
-  const rootIdentity = { dev: rootHandle.dev, ino: rootHandle.ino };
   try {
-    const gitIdentity = await gitMetadataIdentity(absolute, signal);
-    const topOutput = await gitOutput(absolute, ["rev-parse", "--show-toplevel"], signal);
-    const top = topOutput.endsWith("\n") ? topOutput.slice(0, -1) : topOutput;
-    if (resolve(top) !== absolute || relative(absolute, top).split(sep).includes(".."))
-      throw new Error("Expected Git project root");
-    const excluded = new Map<string, string>();
-    for (const item of exclusions) {
-      if (!pathIsSafe(item.path) || !item.reason.trim() || excluded.has(item.path))
-        throw new Error("Invalid exclusion");
-      excluded.set(item.path, item.reason);
-    }
-    if ((await git(absolute, ["ls-files", "--unmerged", "-z"], signal)).length)
-      throw new Error("Unmerged Git index entries are unsupported");
-    // `git diff` trusts these index flags and can miss actual working-tree bytes.
-    // -v lowercases assume-unchanged entries; S denotes skip-worktree.
-    const indexTags = await git(absolute, ["ls-files", "-v", "-z", "--cached"], signal);
-    if (indexTags.some((entry) => entry[0] === "S" || /^[a-z] /.test(entry)))
-      throw new Error("Git index contains assume-unchanged or skip-worktree entries");
-    const tracked = new Set(await git(absolute, ["ls-files", "-z", "--cached"], signal));
-    const untracked = new Set(await git(absolute, ["ls-files", "-z", "--others"], signal));
-    const modified = new Set([
-      ...(await git(
-        absolute,
-        [
-          "diff",
-          "--name-only",
-          "-z",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--no-renames",
-          "--ignore-submodules=all",
-        ],
-        signal,
-      )),
-      ...(await git(
-        absolute,
-        [
-          "diff",
-          "--cached",
-          "--name-only",
-          "-z",
-          "--no-ext-diff",
-          "--no-textconv",
-          "--no-renames",
-          "--ignore-submodules=all",
-        ],
-        signal,
-      )),
-    ]);
-    const paths = [...new Set([...tracked, ...untracked])].sort();
-    const candidates: WorkspaceCandidate[] = [];
-    for (const path of paths) {
-      signal?.throwIfAborted();
-      if (!pathIsSafe(path)) throw new Error(`Unsupported Git path: ${path}`);
-      const origin = untracked.has(path)
-        ? "untracked"
-        : modified.has(path)
-          ? "modified"
-          : "committed";
-      const reason = excluded.get(path);
-      if (reason !== undefined) {
-        candidates.push({
-          path,
-          origin,
-          status: "excluded",
-          exclusionReason: reason,
-          contentIdentity: null,
-          mode: null,
-          size: null,
-        });
-        continue;
-      }
-      const file = await readSafeSource(absolute, path, rootHandle, signal);
-      candidates.push(
-        file
-          ? {
-              path,
-              origin,
-              status: "present",
-              exclusionReason: null,
-              contentIdentity: `sha256:${createHash("sha256").update(file.data).digest("hex")}`,
-              mode: file.mode,
-              size: file.data.byteLength,
-            }
-          : {
-              path,
-              origin,
-              status: "deleted",
-              exclusionReason: null,
-              contentIdentity: null,
-              mode: null,
-              size: null,
-            },
-      );
-    }
-    for (const path of excluded.keys())
-      if (!paths.includes(path)) throw new Error(`Excluded path is not a candidate: ${path}`);
-    // Stay within the reviewed Git paths. A deleted tracked file may leave an empty parent.
-    const parents = new Set<string>();
-    for (const item of candidates) {
-      if (item.status === "excluded") continue;
-      for (let end = item.path.indexOf("/"); end >= 0; end = item.path.indexOf("/", end + 1))
-        parents.add(item.path.slice(0, end));
-    }
-    const directories: CandidateDirectory[] = [];
-    for (const path of [...parents].sort()) {
-      const mode = await readSafeDirectoryMode(absolute, path, rootHandle, signal);
-      if (mode !== null) directories.push({ path, mode });
-    }
-    const finalRoot = await safeSourceRoot(absolute, signal);
-    try {
-      if (finalRoot.dev !== rootIdentity.dev || finalRoot.ino !== rootIdentity.ino)
-        throw new Error("Project root changed during discovery");
-    } finally {
-      await finalRoot.close();
-    }
-    if ((await gitMetadataIdentity(absolute, signal)) !== gitIdentity)
-      throw new Error("Git metadata changed during discovery");
-    signal?.throwIfAborted();
-    const identity = identityOf("workflow-workspace-candidates/v1", {
-      root: absolute,
-      rootIdentity,
-      gitIdentity,
-      candidates,
-      directories,
-    });
-    if (!identity.ok) throw new Error("Unable to identify workspace candidates");
-    const review = {
-      root: absolute,
-      rootIdentity,
-      gitIdentity,
-      identity: identity.identity,
-      candidates,
-      directories,
-    };
+    const review = await inspectWorkspace(absolute, rootHandle, exclusions, signal);
     sourceRoots.set(review, rootHandle);
     return review;
   } catch (error) {
@@ -324,12 +188,114 @@ export async function discoverWorkspace(
   }
 }
 
+async function inspectWorkspace(
+  absolute: string,
+  rootHandle: SafeSourceRoot,
+  exclusions: readonly WorkspaceExclusion[],
+  signal?: AbortSignal,
+  visit?: (entry: TreeEntry) => Promise<void>,
+): Promise<WorkspaceCandidateReview> {
+  const rootIdentity = { dev: rootHandle.dev, ino: rootHandle.ino };
+  const gitIdentity = await gitMetadataIdentity(absolute, signal);
+  const topOutput = await gitOutput(absolute, ["rev-parse", "--show-toplevel"], signal);
+  const top = topOutput.endsWith("\n") ? topOutput.slice(0, -1) : topOutput;
+  if (resolve(top) !== absolute || relative(absolute, top).split(sep).includes(".."))
+    throw new Error("Expected Git project root");
+  const excluded = new Map<string, string>();
+  for (const item of exclusions) {
+    if (!pathIsSafe(item.path) || !item.reason.trim() || excluded.has(item.path))
+      throw new Error("Invalid exclusion");
+    excluded.set(item.path, item.reason);
+  }
+  if ((await git(absolute, ["ls-files", "--unmerged", "-z"], signal)).length)
+    throw new Error("Unmerged Git index entries are unsupported");
+  // `git diff` trusts these index flags and can miss actual working-tree bytes.
+  // -v lowercases assume-unchanged entries; S denotes skip-worktree.
+  const indexTags = await git(absolute, ["ls-files", "-v", "-z", "--cached"], signal);
+  if (indexTags.some((entry) => entry[0] === "S" || /^[a-z] /.test(entry)))
+    throw new Error("Git index contains assume-unchanged or skip-worktree entries");
+  const untracked = new Set(await git(absolute, ["ls-files", "-z", "--others"], signal));
+  const paths = new Set(untracked);
+  for (const entry of indexTags) {
+    if (entry[1] !== " ") throw new Error("Invalid Git index tag");
+    paths.add(entry.slice(2));
+  }
+  const diffFlags = [
+    "--name-only",
+    "-z",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--ignore-submodules=all",
+  ];
+  const modified = new Set([
+    ...(await git(absolute, ["diff", ...diffFlags], signal)),
+    ...(await git(absolute, ["diff", "--cached", ...diffFlags], signal)),
+  ]);
+  for (const path of excluded.keys())
+    if (!paths.has(path)) throw new Error(`Excluded path is not a candidate: ${path}`);
+
+  // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
+  const parents = new Set<string>();
+  for (const path of paths) {
+    if (!pathIsSafe(path)) throw new Error(`Unsupported Git path: ${path}`);
+    if (excluded.has(path)) continue;
+    for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
+      parents.add(path.slice(0, end));
+  }
+  const directories: CandidateDirectory[] = [];
+  for (const path of [...parents].sort()) {
+    const mode = await readSafeDirectoryMode(absolute, path, rootHandle, signal);
+    if (mode !== null) {
+      directories.push({ path, mode });
+      if (visit) await visit({ kind: "directory", path, mode });
+    }
+  }
+  const candidates: WorkspaceCandidate[] = [];
+  for (const path of [...paths].sort()) {
+    signal?.throwIfAborted();
+    const origin = untracked.has(path)
+      ? "untracked"
+      : modified.has(path)
+        ? "modified"
+        : "committed";
+    const exclusionReason = excluded.get(path) ?? null;
+    const source =
+      exclusionReason === null ? await readSafeSource(absolute, path, rootHandle, signal) : null;
+    const file = source && fileEntry(path, source);
+    if (file && visit) await visit(file);
+    candidates.push({
+      path,
+      origin,
+      status: exclusionReason !== null ? "excluded" : file ? "present" : "deleted",
+      exclusionReason,
+      contentIdentity: file?.identity ?? null,
+      mode: file?.mode ?? null,
+      size: file?.data.byteLength ?? null,
+    });
+  }
+  await verifySafeSourceRoot(absolute, rootHandle, signal);
+  if ((await gitMetadataIdentity(absolute, signal)) !== gitIdentity)
+    throw new Error("Git metadata changed during discovery");
+  signal?.throwIfAborted();
+  const review = { root: absolute, rootIdentity, gitIdentity, candidates, directories };
+  const identity = identityOf("workflow-workspace-candidates/v1", review);
+  if (!identity.ok) throw new Error("Unable to identify workspace candidates");
+  return { ...review, identity: identity.identity };
+}
+
+export interface WorkspaceSnapshot {
+  readonly root: string;
+  readonly baseline: ReadonlyMap<string, TreeEntry>;
+  remove(): Promise<void>;
+}
+
 /** Create a private snapshot using only securely opened, rechecked source bytes. */
 export async function createWorkspaceSnapshot(
   reviewed: WorkspaceCandidateReview,
   guard: () => void,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<WorkspaceSnapshot> {
   const pinnedRoot = sourceRoots.get(reviewed);
   if (!pinnedRoot) throw new Error("Workspace review has no live source capability");
   const captured = structuredClone(reviewed);
@@ -337,59 +303,49 @@ export async function createWorkspaceSnapshot(
     .filter((item) => item.status === "excluded")
     .map((item) => ({ path: item.path, reason: item.exclusionReason ?? "" }));
   guard();
-  const current = await discoverWorkspace(captured.root, exclusions, signal);
-  try {
-    guard();
-    if (current.identity !== captured.identity) throw new Error("Workspace changed after review");
-  } finally {
-    await closeWorkspaceReview(current);
-  }
-  const parent = await realpath(tmpdir());
-  guard();
-  const destination = await mkdtemp(join(parent, "lorelum-workflow-"));
-  try {
-    if (destination === captured.root || destination.startsWith(`${captured.root}${sep}`))
-      throw new Error("Private snapshot must be outside the original project");
-    for (const directory of current.directories) {
+  await verifySafeSourceRoot(captured.root, pinnedRoot, signal);
+  const expectedFiles = new Map(captured.candidates.map((item) => [item.path, item]));
+  const expectedDirs = new Map(captured.directories.map((item) => [item.path, item.mode]));
+  const copy = await writePrivateTree(
+    captured.root,
+    "lorelum-workflow-",
+    guard,
+    async (write) => {
+      const baseline = new Map<string, TreeEntry>();
+      const copyReviewedEntry = async (entry: TreeEntry) => {
+        guard();
+        if (entry.kind === "file") {
+          const expected = expectedFiles.get(entry.path);
+          if (
+            expected?.status !== "present" ||
+            expected.mode !== entry.mode ||
+            expected.size !== entry.data.byteLength ||
+            expected.contentIdentity !== entry.identity
+          )
+            throw new Error(`Workspace changed after review: ${entry.path}`);
+        } else if (expectedDirs.get(entry.path) !== entry.mode) {
+          throw new Error(`Workspace changed after review: ${entry.path}`);
+        }
+        await write(entry);
+        baseline.set(entry.path, entry);
+      };
+      const current = await inspectWorkspace(
+        captured.root,
+        pinnedRoot,
+        exclusions,
+        signal,
+        copyReviewedEntry,
+      );
       guard();
-      await mkdir(join(destination, directory.path), { mode: 0o700 });
-    }
-    for (const item of current.candidates) {
+      if (current.identity !== captured.identity) throw new Error("Workspace changed after review");
+      // A second change to an already-modified file can preserve its Git status.
+      const final = await inspectWorkspace(captured.root, pinnedRoot, exclusions, signal);
       guard();
-      if (item.status !== "present") continue;
-      const file = await readSafeSource(current.root, item.path, pinnedRoot, signal);
-      guard();
-      if (
-        !file ||
-        file.mode !== item.mode ||
-        file.data.byteLength !== item.size ||
-        `sha256:${createHash("sha256").update(file.data).digest("hex")}` !== item.contentIdentity
-      )
-        throw new Error(`Workspace changed after review: ${item.path}`);
-      const target = join(destination, item.path);
-      guard();
-      await writeFile(target, file.data, {
-        flag: "wx",
-        mode: file.mode,
-        ...(signal ? { signal } : {}),
-      });
-      guard();
-      await chmod(target, file.mode);
-      guard();
-    }
-    guard();
-    const finalReview = await discoverWorkspace(captured.root, exclusions, signal);
-    try {
-      guard();
-      if (finalReview.identity !== captured.identity)
+      if (final.identity !== captured.identity)
         throw new Error("Workspace changed during snapshot");
-    } finally {
-      await closeWorkspaceReview(finalReview);
-    }
-    await applyDirectoryModes(destination, current.directories, guard);
-    return destination;
-  } catch (error) {
-    await rm(destination, { recursive: true, force: true });
-    throw error;
-  }
+      return baseline;
+    },
+    signal,
+  );
+  return { root: copy.root, baseline: copy.value, remove: copy.remove };
 }

@@ -2,11 +2,14 @@ import { describe, expect, test } from "bun:test";
 import {
   identityOf,
   validateWorkflowAuthorization,
+  validateWorkflowCheckResult,
+  validateWorkflowCheckSpec,
   validateWorkflowEvidence,
   validateWorkflowPermission,
   validateWorkflowRecordChain,
   validateWorkflowReport,
   validateWorkflowWorkspace,
+  type WorkflowCheckResult,
   workflowAuthorizationIdentity,
   workflowEvidenceIdentity,
   workflowExecutionIdentity,
@@ -121,11 +124,12 @@ function records(decision: "approved" | "denied" = "approved") {
     stopReason: "done",
     usage: limits,
   };
+  const observation = { spec: check, result: checkResult("passed", 0) };
   const evidence = {
     schema: "workflow-evidence/v1",
     executionIdentity: id(workflowExecutionIdentity(execution)),
     candidateIdentity: hash,
-    checks: [{ ...check, status: "passed", exitCode: 0, stdout: "", stderr: "" }],
+    checks: [observation] as const,
   };
   const report = {
     schema: "workflow-report/v1",
@@ -142,6 +146,10 @@ function records(decision: "approved" | "denied" = "approved") {
     unknowns: [],
   };
   return { plan, workspace, authorization, execution, evidence, report };
+}
+
+function checkResult(status: WorkflowCheckResult["status"], exitCode: number | null) {
+  return { status, exitCode, stdout: "", stderr: "" };
 }
 
 describe("workflow execution records", () => {
@@ -204,14 +212,22 @@ describe("workflow execution records", () => {
     expect(validateWorkflowAuthorization({ ...r.authorization, expiresAt: "not-a-date" }).ok).toBe(
       false,
     );
-    const changedEvidence = { ...r.evidence, checks: [{ ...r.evidence.checks[0], timeoutMs: 1 }] };
-    expect(
-      validateWorkflowRecordChain({
-        ...r,
-        evidence: changedEvidence,
-        report: { ...r.report, evidenceIdentity: id(workflowEvidenceIdentity(changedEvidence)) },
-      }).ok,
-    ).toBe(false);
+    const { spec, result } = r.evidence.checks[0];
+    for (const change of [
+      { id: "another" },
+      { executable: "/bin/another" },
+      { cwd: "elsewhere" },
+      { args: ["extra"] },
+      { version: "2" },
+      { environmentIdentity: null },
+      { timeoutMs: 1 },
+      { maxOutputBytes: 1 },
+      { readPaths: ["src"] },
+    ]) {
+      const evidence = { ...r.evidence, checks: [{ spec: { ...spec, ...change }, result }] };
+      const report = { ...r.report, evidenceIdentity: id(workflowEvidenceIdentity(evidence)) };
+      expect(validateWorkflowRecordChain({ ...r, evidence, report }).ok).toBe(false);
+    }
     const excluded = {
       path: ".env",
       source: "unknown",
@@ -236,6 +252,8 @@ describe("workflow execution records", () => {
     };
     for (const change of [
       { readPaths: ["src", "src"] },
+      { commandReadPaths: ["src"], verification: null, verificationIdentity: null },
+      { commandReadPaths: [], verification: null, verificationIdentity: null },
       { verification: scoped, verificationIdentity: id(identityOf(scoped.schema, scoped)) },
       { verificationIdentity: null },
       { commands: [] },
@@ -248,6 +266,15 @@ describe("workflow execution records", () => {
         preflight,
       );
     }
+    expect(
+      validateWorkflowPermission({
+        ...permission,
+        commands: [],
+        commandReadPaths: [],
+        verification: null,
+        verificationIdentity: null,
+      }).ok,
+    ).toBe(true);
     expect(validateWorkflowPermission({ ...permission, decision, decisionRef }).ok).toBe(false);
   });
   test("validates directory paths and binds their modes in the workspace identity", () => {
@@ -300,7 +327,7 @@ describe("workflow execution records", () => {
       ...r.evidence,
       executionIdentity,
       candidateIdentity: null,
-      checks: [{ ...r.evidence.checks[0], status: "not_started", exitCode: null }],
+      checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("not_started", null) }],
     };
     const report = {
       ...r.report,
@@ -367,7 +394,7 @@ describe("workflow execution records", () => {
     ] as const) {
       const failed = {
         ...r.evidence,
-        checks: [{ ...r.evidence.checks[0], status: "failed", exitCode }],
+        checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("failed", exitCode) }],
       };
       expect(validateWorkflowEvidence(failed).ok).toBe(valid);
       const report = {
@@ -381,13 +408,13 @@ describe("workflow execution records", () => {
     expect(
       validateWorkflowEvidence({
         ...r.evidence,
-        checks: [{ ...r.evidence.checks[0], exitCode: 1 }],
+        checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("passed", 1) }],
       }).ok,
     ).toBe(false);
     expect(validateWorkflowReport({ ...r.report, checks: "incomplete" }).ok).toBe(false);
     const evidence = {
       ...r.evidence,
-      checks: [{ ...r.evidence.checks[0], status: "unavailable", exitCode: null }],
+      checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("unavailable", null) }],
     };
     const report = {
       ...r.report,
@@ -407,7 +434,7 @@ describe("workflow execution records", () => {
     const evidence = {
       ...r.evidence,
       candidateIdentity: null,
-      checks: [{ ...r.evidence.checks[0], status: "not_started", exitCode: null }],
+      checks: [{ spec: r.evidence.checks[0].spec, result: checkResult("not_started", null) }],
     };
     const report = {
       ...r.report,
@@ -438,8 +465,60 @@ describe("workflow execution records", () => {
     expect(
       validateWorkflowEvidence({
         ...evidence,
-        checks: [{ ...evidence.checks[0], stdout: "output" }],
+        checks: evidence.checks.map(({ spec, result }) => ({
+          spec,
+          result: { ...result, stdout: "output" },
+        })),
       }).ok,
     ).toBe(false);
+  });
+  test("validates shared check schemas at both boundaries", () => {
+    const { authorization, evidence } = records();
+    const { spec, result } = evidence.checks[0];
+    for (const change of [
+      { args: ["x\0"] },
+      { executable: "x\0" },
+      { cwd: ".." },
+      { readPaths: ["a//b"] },
+      { timeoutMs: -1 },
+      { environmentIdentity: "invalid" },
+    ]) {
+      const invalid = { ...spec, ...change };
+      const verification = { ...authorization.verification, checks: [invalid] };
+      expect(validateWorkflowCheckSpec(invalid).ok).toBe(false);
+      expect(
+        validateWorkflowEvidence({ ...evidence, checks: [{ spec: invalid, result }] }).ok,
+      ).toBe(false);
+      expect(
+        validateWorkflowAuthorization({
+          ...authorization,
+          verification,
+          verificationIdentity: id(identityOf(verification.schema, verification)),
+        }).ok,
+      ).toBe(false);
+    }
+    expect(validateWorkflowEvidence({ ...evidence, checks: [{ ...spec, ...result }] }).ok).toBe(
+      false,
+    );
+    for (const status of ["cancelled", "timed_out", "truncated", "unavailable", "not_started"]) {
+      expect(validateWorkflowCheckResult({ ...result, status, exitCode: null }).ok).toBe(true);
+      expect(validateWorkflowCheckResult({ ...result, status }).ok).toBe(false);
+    }
+  });
+
+  test("reads source records once and returns the detached, validated chain", () => {
+    const r = records();
+    let reads = 0;
+    const checked = validateWorkflowRecordChain({
+      ...r,
+      get evidence() {
+        if (++reads !== 1) throw new Error("evidence was read twice");
+        return r.evidence;
+      },
+    });
+    if (!checked.ok) throw new Error(JSON.stringify(checked.issues));
+    r.evidence.checks[0].spec.readPaths.push("elsewhere");
+    expect(checked.value.evidence.checks[0]?.spec.readPaths).toEqual(["."]);
+    expect(validateWorkflowRecordChain(checked.value).ok).toBe(true);
   });
 });

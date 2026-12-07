@@ -4,7 +4,13 @@ import { once } from "node:events";
 import { chmod, link, mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readSafeSource, type SafeSourceRoot, safeSourceRoot } from "../src/safe-source.js";
+import {
+  readSafeDirectoryMode,
+  readSafeSource,
+  type SafeSourceRoot,
+  safeSourceRoot,
+  verifySafeSourceRoot,
+} from "../src/safe-source.js";
 
 describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
   test("reads bytes and mode, rejects links and a replaced root", async () => {
@@ -52,6 +58,62 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
     } finally {
       await identity?.close();
       await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  test("matches concurrent replies to the selected files and directory", async () => {
+    const root = await mkdtemp(join(tmpdir(), "safe-source-batch-"));
+    const pinned = await safeSourceRoot(root);
+    try {
+      const large = Buffer.alloc(192 * 1024, 0x61);
+      await mkdir(join(root, "nested"));
+      await chmod(join(root, "nested"), 0o710);
+      await writeFile(join(root, "nested", "large"), large);
+      await writeFile(join(root, "line\nbreak"), Buffer.from([0, 13, 10, 255]));
+      await writeFile(join(root, "empty"), "");
+      const [first, directory, missing, second, zero] = await Promise.all([
+        readSafeSource(root, "nested/large", pinned),
+        readSafeDirectoryMode(root, "nested", pinned),
+        readSafeSource(root, "missing", pinned),
+        readSafeSource(root, "line\nbreak", pinned),
+        readSafeSource(root, "empty", pinned),
+        verifySafeSourceRoot(root, pinned),
+      ]);
+      expect(first?.data.equals(large)).toBe(true);
+      expect(directory).toBe(0o710);
+      expect(missing).toBeNull();
+      expect(second?.data).toEqual(Buffer.from([0, 13, 10, 255]));
+      expect(zero?.data.length).toBe(0);
+    } finally {
+      await pinned.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("reaps a cancelled reader during startup and interrupts outstanding reads", async () => {
+    const root = await mkdtemp(join(tmpdir(), "safe-source-cancel-"));
+    let pinned: SafeSourceRoot | undefined;
+    try {
+      const startup = new AbortController();
+      const opening = safeSourceRoot(root, startup.signal);
+      startup.abort(new Error("cancel startup"));
+      await expect(opening).rejects.toThrow("cancel startup");
+
+      await writeFile(join(root, "file"), "contents");
+      pinned = await safeSourceRoot(root);
+      const reading = new AbortController();
+      const replies = Promise.allSettled([
+        readSafeSource(root, "file", pinned, reading.signal),
+        readSafeSource(root, "file", pinned),
+      ]);
+      await Promise.resolve();
+      reading.abort(new Error("cancel read"));
+      expect((await replies).map((reply) => reply.status)).toEqual(["rejected", "rejected"]);
+      await pinned.close();
+      await expect(readSafeSource(root, "file", pinned)).rejects.toThrow();
+    } finally {
+      await pinned?.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

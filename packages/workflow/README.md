@@ -53,6 +53,10 @@ approved verification configuration is supplied, the session copies the stopped
 candidate into an independent runner, runs authorized checks and invokes the
 public judge review. Success and early failures attempt to construct a validated
 protocol record chain, with missing evidence marked unknown or not started.
+`implement()` returns the execution status, usage and diff availability for every
+terminal outcome. Read the protocol report from `result.records?.report` and the
+review details from `result.detailReport`. A checker can use
+`workflowEvidenceView(evidence)` to look up a file by path or a check by ID.
 The frozen candidate identity and diff cover every child directory in the private
 tree, including empty directories. The independent copy preserves their modes,
 including sticky and set-group-ID bits. The snapshot root stays private to the host.

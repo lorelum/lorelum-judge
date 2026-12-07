@@ -3,12 +3,12 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/pr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type BaselineEntry,
   collectFailureDiff,
   compareCandidate,
   freezeCandidate,
   type IndependentCandidate,
 } from "../src/frozen-candidate.js";
+import { fileEntry, type TreeEntry } from "../src/private-tree.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("candidate diff", () => {
@@ -19,12 +19,22 @@ linux("candidate diff", () => {
       const path = join(root, "script.sh");
       await writeFile(path, "echo ok\n");
       await chmod(path, 0o755);
-      const baseline = new Map([["script.sh", { data: Buffer.from("echo ok\n"), mode: 0o644 }]]);
+      const before = fileEntry("script.sh", { data: Buffer.from("echo ok\n"), mode: 0o644 });
+      const baseline = new Map([[before.path, before]]);
       runner = await freezeCandidate(root, () => {});
       const { diff: frozenDiff } = await compareCandidate(baseline, runner);
       expect(frozenDiff).toContain("old mode 644");
       expect(frozenDiff).toContain("new mode 755");
       expect(await collectFailureDiff(root, baseline)).toBe(frozenDiff);
+      // A single path consumes one entry and each side's bytes exactly once.
+      const byteLimit =
+        "script.sh".length + 32 + before.data.byteLength * 2 + Buffer.byteLength(frozenDiff) + 1;
+      expect(await collectFailureDiff(root, baseline, { entries: 1, bytes: byteLimit })).toBe(
+        frozenDiff,
+      );
+      await expect(collectFailureDiff(root, baseline, { bytes: byteLimit - 1 })).rejects.toThrow(
+        "limit",
+      );
       await expect(collectFailureDiff(root, baseline, { bytes: 16 })).rejects.toThrow("limit");
       await expect(collectFailureDiff(root, baseline, { entries: 0 })).rejects.toThrow(
         "entry limit",
@@ -50,8 +60,8 @@ linux("candidate diff", () => {
       await chmod(join(root, "old"), 0o750);
       await chmod(join(root, "kept"), 0o700);
       const original = await freeze(root);
-      const baseline = new Map<string, BaselineEntry>(
-        original.directories.map(({ path, mode }) => [path, { mode }]),
+      const baseline = new Map<string, TreeEntry>(
+        original.directories.map(({ path, mode }) => [path, { kind: "directory", path, mode }]),
       );
       expect((await compareCandidate(baseline, original)).diff).toBe("");
 

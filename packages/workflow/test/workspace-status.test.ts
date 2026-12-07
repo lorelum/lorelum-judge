@@ -7,6 +7,7 @@ import {
   closeWorkspaceReview,
   createWorkspaceSnapshot,
   discoverWorkspace,
+  type WorkspaceSnapshot,
 } from "../src/workspace.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
@@ -86,7 +87,7 @@ linux("workspace Git index flags", () => {
 
   test("copies only reviewed Git parent directories, preserving their modes and empty parents", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-directories-"));
-    let snapshot: string | undefined;
+    let snapshot: WorkspaceSnapshot | undefined;
     try {
       const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
       git("init");
@@ -112,12 +113,36 @@ linux("workspace Git index flags", () => {
           { path: "included", mode: 0o1755 },
         ]);
         snapshot = await createWorkspaceSnapshot(review, () => {});
-        expect((await readdir(snapshot)).sort()).toEqual(["former", "included"]);
-        expect(await readdir(join(snapshot, "former"))).toEqual([]);
-        expect(await readFile(join(snapshot, "included/keep"), "utf8")).toBe("keep");
+        expect((await readdir(snapshot.root)).sort()).toEqual(["former", "included"]);
+        expect(await readdir(join(snapshot.root, "former"))).toEqual([]);
+        expect(await readFile(join(snapshot.root, "included/keep"), "utf8")).toBe("keep");
+        await writeFile(join(snapshot.root, "included/keep"), "changed private copy");
+        expect([...snapshot.baseline.keys()].sort()).toEqual([
+          "former",
+          "included",
+          "included/keep",
+        ]);
+        const kept = snapshot.baseline.get("included/keep");
+        expect(kept?.kind === "file" && Buffer.from(kept.data).toString("utf8")).toBe("keep");
         for (const directory of review.directories) {
-          expect((await lstat(join(snapshot, directory.path))).mode & 0o7777).toBe(directory.mode);
+          expect((await lstat(join(snapshot.root, directory.path))).mode & 0o7777).toBe(
+            directory.mode,
+          );
+          expect(snapshot.baseline.get(directory.path)).toEqual({
+            kind: "directory",
+            ...directory,
+          });
         }
+        await writeFile(join(root, "included/keep"), "new bytes");
+        await expect(createWorkspaceSnapshot(review, () => {})).rejects.toThrow(
+          "Workspace changed",
+        );
+        await writeFile(join(root, "included/keep"), "keep");
+        git("config", "workflow.snapshot-test", "changed");
+        await expect(createWorkspaceSnapshot(review, () => {})).rejects.toThrow(
+          "Workspace changed",
+        );
+        git("config", "--unset", "workflow.snapshot-test");
         await chmod(join(root, "former"), 0o700);
         await expect(createWorkspaceSnapshot(review, () => {})).rejects.toThrow(
           "Workspace changed",
@@ -126,7 +151,7 @@ linux("workspace Git index flags", () => {
         await closeWorkspaceReview(review);
       }
     } finally {
-      if (snapshot) await rm(snapshot, { recursive: true, force: true });
+      await snapshot?.remove();
       await rm(root, { recursive: true, force: true });
     }
   });

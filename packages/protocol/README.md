@@ -7,6 +7,9 @@
 functions validate each record and `workflow...Identity` hashes the complete validated record.
 `validateWorkflowRecordChain` additionally checks plan, workspace, authorization, execution,
 evidence and report identity links, plan revision, check references and completion claims.
+Independent checks pair their approved `spec` with an observed `result`.
+The record chain resolves each spec by check ID and compares its full
+configuration with the authorization before accepting its result.
 Identity covers the ordered record, including paths, commands, disclosure recipients, isolation,
 and limits. A changed record has a different identity. The limits record supports elapsed and
 per-command time, model calls, actions, commands and output bytes. File read, model input and

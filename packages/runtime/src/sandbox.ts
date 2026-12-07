@@ -1,7 +1,7 @@
 export interface SandboxRunRequest {
   root: string;
-  /** Project paths whose contents commands may read; adapters may reject unsupported scopes. */
-  readPaths: readonly string[];
+  /** Commands require explicit authorization to read the whole private copy. */
+  readPaths: readonly ["."];
   writablePaths: readonly string[];
   executable: string;
   args: readonly string[];
@@ -11,12 +11,14 @@ export interface SandboxRunRequest {
   signal: AbortSignal;
 }
 
-export interface SandboxRunResult {
-  status: "completed" | "failed" | "cancelled" | "timed_out" | "truncated";
-  exitCode: number | null;
-  stdout: string;
-  stderr: string;
-}
+export type SandboxRunResult =
+  | { status: "exited"; exitCode: number; stdout: string; stderr: string }
+  | {
+      status: "cancelled" | "timed_out" | "truncated";
+      exitCode: null;
+      stdout: string;
+      stderr: string;
+    };
 
 export interface SandboxPort {
   run(request: SandboxRunRequest): Promise<SandboxRunResult>;
