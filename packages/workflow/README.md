@@ -40,7 +40,7 @@ Changing content, version or availability under an existing ID keeps the rule in
 
 After the user resolves all conflicts in the displayed plan, pass its identity
 as `resolvedConflictsOf` and their resolution in `instructions` to `generate`.
-If a cited source has changed since that review, generate a revised draft and
+If the host task or a cited source has changed since that review, generate a revised draft and
 request a resolution for the new identity. If the model repeats a resolved
 conflict exactly, generation fails and preserves the reviewed identity for retry.
 This input guides drafting. Hosts that need an audit trail for the resolution

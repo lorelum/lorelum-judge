@@ -243,18 +243,25 @@ describe("planning session", () => {
       ),
     ).toMatchObject({ ok: false, error: { kind: "state" } });
     expect(session.review()?.identity).toBe(original.value.identity);
-    expect(
-      session.updateInputs({ task, sources: [...sources, { ...extra, version: "2" }] }).ok,
-    ).toBe(true);
-    expect(
-      await session.generate({
-        model: withConflicts([]),
-        runId: "old-resolution",
-        signal,
-        resolvedConflictsOf: original.value.identity,
-        instructions: "Use JSON",
-      }),
-    ).toMatchObject({ ok: false, error: { kind: "state" } });
+    const updatedTask = {
+      ...task,
+      acceptance: [{ ...required(task.acceptance[0]), text: "Print a JSON array" }],
+    };
+    for (const changed of [
+      { task, sources: [...sources, { ...extra, version: "2" }] },
+      { task: updatedTask, sources: [...sources, extra] },
+    ]) {
+      expect(session.updateInputs(changed).ok).toBe(true);
+      expect(
+        await session.generate({
+          model: withConflicts([]),
+          runId: "old-resolution",
+          signal,
+          resolvedConflictsOf: original.value.identity,
+          instructions: "Use JSON",
+        }),
+      ).toMatchObject({ ok: false, error: { kind: "state" } });
+    }
     expect(session.updateInputs(inputs).ok).toBe(true);
     expect(await generate(session, withConflicts([]))).toMatchObject({
       ok: false,

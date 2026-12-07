@@ -81,6 +81,7 @@ export class PlanningSession {
   readonly #id: string;
   #inputs: PlanningInputs;
   #plan: WorkflowPlan | undefined;
+  #reviewedTask: PlanningInputs["task"] | undefined;
   #acceptanceProposed = false;
   #identity: Identity | undefined;
   #decision: WorkflowDecision | null = null;
@@ -141,6 +142,8 @@ export class PlanningSession {
         "Conflict resolution requires the displayed conflicting plan and the user's instructions",
       );
     }
+    if (resolved !== undefined && !sameData(this.#reviewedTask, inputs.task))
+      return stateError("Review the updated task before resolving the plan");
     if (
       resolved !== undefined &&
       previous?.conflicts.some((conflict) =>
@@ -259,6 +262,7 @@ export class PlanningSession {
     if (generation !== this.#generation)
       return stateError("Planning inputs or session state changed during generation");
     this.#plan = plan;
+    this.#reviewedTask = inputs.task;
     this.#acceptanceProposed = !("acceptance" in inputs.task);
     this.#identity = identity.identity;
     this.#status = "draft";
