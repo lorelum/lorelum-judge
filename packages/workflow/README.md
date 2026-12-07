@@ -20,15 +20,18 @@ In a workflow plan, each acceptance `source.ref` resolves to the `id` of an
 available entry in the supplied sources. For an external decision, policy or
 contract, use its reference as that entry's `id` and put its address in `locator`.
 The constructor and `updateInputs` check these links and the source manifest before generation.
+`validatePlanningInputs` is available from this workflow package for hosts that
+want the same validation issues before creating a session. On revision, the model
+receives the full previous plan only when the task and source manifest still match.
 
 `generate({ model, runId, signal, instructions?, config? })` asks the model for a
 proposal with no tools; it accepts a JSON message or structured response, validates
 the complete protocol plan and provenance, and rejects changes to the supplied task
 metadata, fixed acceptance criteria, sources, ID or revision. `review()` returns a
 detached snapshot including the full plan, identity, revision, status, eligibility
-and `operationAuthorized: false`. Errors are returned
-as `PlanningResult` with validation issues, the original model/input error, or a
-state/response explanation. Invalid constructor input throws.
+and `operationAuthorized: false`. `PlanningResult` distinguishes `input` (host
+validation issues), `state` (stale or ineligible review), `model` (adapter
+failure), and `response` (invalid model proposal). Invalid constructor input throws.
 
 The host presents that review to the user. Only an explicit host call to
 `confirm(identity, revision, hostDecisionRef)` can confirm the exact displayed draft. Unresolved
@@ -40,14 +43,14 @@ an ID from the previous plan rejects the proposal, including on a resolution.
 Removing a cited source via `updateInputs` drops the affected conflict from
 the next draft. Changing a source under the same ID carries the conflict forward.
 
-To resolve specific conflicts, pass `resolution: { planIdentity, conflictIds,
-hostDecisionRef }` and the user's `instructions` to `generate`. Use the
-displayed identity, distinct open conflict IDs and the host audit event for
-that decision. A change to the host task or a source cited by a selected
-conflict requires a new review before resolving it. Other open conflicts
-carry forward and block confirmation. `PlanReview.resolution` records the
-resolution applied to that revision. The model receives the selected IDs and
-instructions. The audit reference stays with the host.
+To resolve conflicts, pass a complete `WorkflowDecision` with `action: "resolve"`
+in `generate`'s `resolution` option. Set `planId`, `revision` and `planIdentity`
+from the displayed parent, select its `conflictIds`, supply the host event in
+`hostDecisionRef`, and pass the user's `instructions` separately. A change to
+the host task or a selected conflict's source requires a new review. Remaining
+conflicts block confirmation. The child draft exposes the resolve record in
+`PlanReview.decision`. Confirming that child replaces it with a confirm record
+bound to the child's own identity. The host keeps audit references locally.
 
 `isEligible(identity, revision)` checks that exact confirmation. Eligibility means only that the plan is confirmed, **not** that
 network access, installation, credentials, file changes, command execution, review,
@@ -101,7 +104,8 @@ unchanged valid inputs preserve confirmation. A rejected input update also
 invalidates the old confirmation and retains the last accepted inputs.
 Conflicting material must be resolved before confirmation. `revoke(hostDecisionRef)`
 withdraws confirmation and `invalidate(hostDecisionRef)` explicitly invalidates the plan.
-Automatic invalidation clears `review().decision`, as does a new draft. An in-flight response
+Automatic invalidation clears `review().decision`. A new draft exposes the resolution
+that produced it, or `null` for ordinary revisions. An in-flight response
 or reentrant response property cannot overwrite a later input or state change, or
 publish a plan after cancellation. The host is responsible for reporting new
 material and conflicts and supplying genuine user decisions; the model cannot

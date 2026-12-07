@@ -86,12 +86,25 @@ export async function runWorkflowPlanning() {
     signal,
     instructions: "采用用户要求的 JSON 格式",
     resolution: {
+      schema: "workflow-decision/v1",
+      action: "resolve",
+      planId: revision.value.plan.id,
+      revision: revision.value.revision,
       planIdentity: revision.value.identity,
       conflictIds: [conflict.id],
       hostDecisionRef: "example:choose-json",
     },
   });
   assert(resolved.ok && !resolved.value.eligible, "resolution must produce a new draft");
+  const resolution = resolved.value.decision;
+  assert(
+    resolved.value.status === "draft" &&
+      resolution?.action === "resolve" &&
+      resolution.planIdentity === revision.value.identity &&
+      resolution.revision === revision.value.revision &&
+      resolution.conflictIds.includes(conflict.id),
+    "the draft must record the resolution of the reviewed parent",
+  );
   const confirmed = session.confirm(
     resolved.value.identity,
     resolved.value.revision,
@@ -117,6 +130,6 @@ export async function runWorkflowPlanning() {
     revision: resolved.value.revision,
     acceptanceProposed: resolved.value.acceptanceProposed,
     hostDecisionRef: handoff.hostDecisionRef,
-    operationAuthorized: false,
+    operationAuthorized: confirmed.value.operationAuthorized,
   };
 }

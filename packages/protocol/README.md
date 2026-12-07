@@ -52,8 +52,10 @@ valid plan data, not a confirmation.
 `workflowPlanIdentity` hashes the entire validated plan, including source
 locator, version, content and status, and array order. Any change requires a
 new confirmation. `WorkflowDecision` (`workflow-decision/v1`) identifies a plan
-revision and identity, an action and a host audit event reference;
-`validateWorkflowDecision` checks its shape only. The host is responsible for
+revision and identity, an action and a host audit event reference. The `resolve`
+action requires distinct `conflictIds` from the reviewed parent. The other
+actions omit that field. `validateWorkflowDecision` checks the record shape.
+`validateWorkflowSource` checks a single versioned source. The host is responsible for
 authenticating and recording the user's decision: neither a decision record nor
 its reference proves identity or grants permission to execute, modify files,
 access credentials, install, use the network, or deliver. Plan confirmation

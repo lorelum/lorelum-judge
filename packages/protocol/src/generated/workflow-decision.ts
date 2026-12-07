@@ -9,7 +9,11 @@ schema: "workflow-decision/v1"
 planId: string
 revision: number
 planIdentity: string
-action: ("confirm" | "revoke" | "invalidate")
+action: ("confirm" | "revoke" | "invalidate" | "resolve")
+/**
+ * @minItems 1
+ */
+conflictIds?: [string, ...(string)[]]
 /**
  * Host-controlled audit event reference; not proof of identity or authorization.
  */

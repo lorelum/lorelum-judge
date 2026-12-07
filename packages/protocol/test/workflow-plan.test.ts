@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-  validatePlanningInputs,
   validateTaskContract,
   validateWorkflowDecision,
   validateWorkflowPlan,
+  validateWorkflowSource,
   type WorkflowPlan,
   workflowPlanIdentity,
 } from "../src/index.js";
@@ -76,7 +76,6 @@ describe("workflow plan", () => {
       const value = plan();
       required(value.sources[0]).status = status;
       expect(validateWorkflowPlan(value).ok).toBe(false);
-      expect(validatePlanningInputs({ task: value.task, sources: value.sources }).ok).toBe(false);
     }
     const value = plan();
     value.task.acceptance[0].source.ref = "unknown";
@@ -91,47 +90,23 @@ describe("workflow plan", () => {
     task.acceptance[0].source = { origin: "decision", ref };
     source.locator = ref;
     expect(validateTaskContract(task).ok).toBe(true);
-    expect(validatePlanningInputs({ task, sources }).ok).toBe(false);
     expect(validateWorkflowPlan(value).ok).toBe(false);
     source.id = ref;
-    expect(validatePlanningInputs({ task, sources }).ok).toBe(true);
     expect(validateWorkflowPlan(value).ok).toBe(true);
   });
 
-  test("host metadata and manifests are validated even before acceptance is proposed", () => {
-    const { task, sources } = plan();
-    const { schema, id, taskClass, text } = task;
-    const candidate = { schema, id, taskClass, text };
-    const source = required(sources[0]);
-    expect(validatePlanningInputs({ task: candidate, sources })).toEqual({
-      ok: true,
-      value: { task: candidate, sources },
-    });
-    for (const bad of [
-      { task: candidate, sources: [] },
-      {
-        task: candidate,
-        sources: [
-          { ...source, status: "truncated" },
-          { ...source, id: "s2", status: "unavailable" },
-        ],
-      },
-      { task: candidate, sources: {} },
-      { task: candidate, sources: [{ ...source, content: "" }] },
-      { task: candidate, sources: [{ ...source, kind: "decision" }] },
-      { task: candidate, sources: [source, source] },
-      { task: { ...candidate, taskClass: "*" }, sources },
-      { task: { ...candidate, extra: true }, sources },
-      { task: { ...candidate, acceptance: [] }, sources },
-      {
-        task: candidate,
-        get sources() {
-          throw new Error("unreadable manifest");
-        },
-      },
-    ]) {
-      expect(validatePlanningInputs(bad).ok).toBe(false);
-    }
+  test("validates standalone source records and detaches them from host input", () => {
+    const source = required(plan().sources[0]);
+    const result = validateWorkflowSource(source);
+    expect(result).toEqual({ ok: true, value: source });
+    if (!result.ok) throw new Error("Expected a valid source");
+    source.version = "changed";
+    expect(result.value.version).toBe("1");
+    expect(validateWorkflowSource({ ...source, content: "" }).ok).toBe(false);
+    expect(validateWorkflowSource({ ...source, content: "", status: "unavailable" }).ok).toBe(true);
+    expect(validateWorkflowSource({ ...source, version: "" }).ok).toBe(false);
+    expect(validateWorkflowSource({ ...source, kind: "decision" }).ok).toBe(false);
+    expect(validateWorkflowSource({ ...source, extra: true }).ok).toBe(false);
   });
 
   test("rejects duplicates, dangling references, and missing step or check coverage", () => {
@@ -241,7 +216,22 @@ describe("workflow plan", () => {
     };
     expect(validateWorkflowDecision(decision).ok).toBe(true);
     expect(validateWorkflowDecision({ ...decision, hostDecisionRef: "" }).ok).toBe(false);
+    expect(validateWorkflowDecision({ ...decision, hostDecisionRef: " \t\n" }).ok).toBe(false);
     expect(validateWorkflowDecision({ ...decision, planIdentity: "untrusted" }).ok).toBe(false);
     expect(validateWorkflowDecision({ ...decision, action: "approve-everything" }).ok).toBe(false);
+
+    const resolution = { ...decision, action: "resolve" };
+    expect(validateWorkflowDecision({ ...resolution, conflictIds: ["c1", "c2"] }).ok).toBe(true);
+    expect(validateWorkflowDecision(resolution).ok).toBe(false);
+    for (const conflictIds of [[], ["c1", "c1"], [""], [1], "c1"]) {
+      expect(validateWorkflowDecision({ ...resolution, conflictIds }).ok).toBe(false);
+    }
+    for (const action of ["confirm", "revoke", "invalidate"]) {
+      expect(validateWorkflowDecision({ ...decision, action }).ok).toBe(true);
+      expect(validateWorkflowDecision({ ...decision, action, conflictIds: ["c1"] }).ok).toBe(false);
+      expect(validateWorkflowDecision({ ...decision, action, conflictIds: undefined }).ok).toBe(
+        false,
+      );
+    }
   });
 });

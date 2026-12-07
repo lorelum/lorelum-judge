@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import type { TaskContract, WorkflowPlan, WorkflowSource } from "@lorelum/judge-protocol";
+import type {
+  TaskContract,
+  WorkflowDecision,
+  WorkflowPlan,
+  WorkflowSource,
+} from "@lorelum/judge-protocol";
 import type { JsonValue, ModelPort, ModelRequest, ModelResponse } from "@lorelum/judge-runtime";
-import { type PlanningInputs, PlanningSession } from "../src/index.js";
+import { type PlanningInputs, PlanningSession } from "@lorelum/judge-workflow";
 
 const task: TaskContract = {
   schema: "lorelum.judge.task-contract/v1",
@@ -98,10 +103,14 @@ async function conflictingDraft() {
     signal,
     instructions: "Use a JSON array",
     resolution: {
+      schema: "workflow-decision/v1" as const,
+      action: "resolve" as const,
+      planId: first.value.plan.id,
+      revision: first.value.revision,
       planIdentity: first.value.identity,
       conflictIds: [shape.id],
       hostDecisionRef: "private:choose-array",
-    },
+    } satisfies WorkflowDecision,
   };
   return { session, first: first.value, options };
 }
@@ -232,10 +241,13 @@ describe("planning session", () => {
     const { session, first, options } = await conflictingDraft();
     const rewritten = { ...shape, description: "Changed" };
     for (const model of [withConflicts(shape), withConflicts(rewritten)]) {
-      expect(await generate(session, model)).toMatchObject({ ok: false, error: { kind: "state" } });
+      expect(await generate(session, model)).toMatchObject({
+        ok: false,
+        error: { kind: "response" },
+      });
       expect(await session.generate({ ...options, model })).toMatchObject({
         ok: false,
-        error: { kind: "state" },
+        error: { kind: "response" },
       });
       expect(session.review()?.identity).toBe(first.identity);
     }
@@ -243,7 +255,6 @@ describe("planning session", () => {
 
   test("partial resolution records the host decision but keeps other conflicts blocking confirmation", async () => {
     const { session, options } = await conflictingDraft();
-    let reads = 0;
     const next = await session.generate({
       ...options,
       model: modelFor((plan, request) => {
@@ -256,34 +267,43 @@ describe("planning session", () => {
         expect(JSON.stringify(request)).not.toContain(options.resolution.hostDecisionRef);
         return plan;
       }),
-      get instructions() {
-        return ++reads === 1 ? options.instructions : "";
-      },
     });
     if (!next.ok) throw new Error("expected partially resolved draft");
-    expect(next.value.resolution).toEqual(options.resolution);
+    expect(next.value.status).toBe("draft");
+    expect(next.value.decision).toEqual(options.resolution);
     expect(next.value.plan.steps[0]?.description).toBe(options.instructions);
     expect(next.value.plan.conflicts).toEqual([format]);
     expect(session.confirm(next.value.identity, next.value.revision, "event:confirm").ok).toBe(
       false,
     );
 
+    const resolution: WorkflowDecision = {
+      ...options.resolution,
+      planIdentity: next.value.identity,
+      revision: next.value.revision,
+      conflictIds: [format.id],
+      hostDecisionRef: "private:choose-json",
+    };
     const last = await session.generate({
       ...options,
       instructions: "Follow the user request for JSON",
-      resolution: {
-        planIdentity: next.value.identity,
-        conflictIds: [format.id],
-        hostDecisionRef: "private:choose-json",
-      },
+      resolution,
     });
     if (!last.ok) throw new Error("expected resolved draft");
     expect(last.value.status).toBe("draft");
+    expect(last.value.decision).toEqual(resolution);
     expect(last.value.plan.conflicts).toEqual([]);
     expect(last.value.eligible).toBe(false);
-    expect(session.confirm(last.value.identity, last.value.revision, "event:confirm").ok).toBe(
-      true,
-    );
+    const confirmed = session.confirm(last.value.identity, last.value.revision, "event:confirm");
+    if (!confirmed.ok) throw new Error("expected confirmation");
+    expect(confirmed.value.decision).toEqual({
+      schema: "workflow-decision/v1",
+      action: "confirm",
+      planId: last.value.plan.id,
+      revision: last.value.revision,
+      planIdentity: last.value.identity,
+      hostDecisionRef: "event:confirm",
+    });
   });
 
   test("removing a source drops only conflicts citing it", async () => {
@@ -307,22 +327,41 @@ describe("planning session", () => {
     const next = await session.generate(options);
     if (!next.ok) throw new Error("unrelated source change must not stale the selection");
     expect(next.value.plan.conflicts).toEqual([format]);
+    expect(next.value.decision).toEqual(options.resolution);
+    expect(session.updateInputs(withGuide).ok).toBe(true);
+    expect(session.review()).toMatchObject({ status: "invalidated", decision: null });
   });
 
   test("resolution requires the displayed identity, a valid selection and an explicit host decision", async () => {
     const { session, first, options } = await conflictingDraft();
     const revision = await generate(session);
     if (!revision.ok) throw new Error("expected revised draft");
-    const resolution = { ...options.resolution, planIdentity: revision.value.identity };
+    const resolution = {
+      ...options.resolution,
+      planIdentity: revision.value.identity,
+      revision: revision.value.revision,
+    };
+    for (const stale of [
+      { ...resolution, planIdentity: first.identity },
+      { ...resolution, revision: first.revision },
+      { ...resolution, planId: "another-plan" },
+    ]) {
+      expect(await session.generate({ ...options, resolution: stale })).toMatchObject({
+        ok: false,
+        error: { kind: "state" },
+      });
+    }
     for (const invalid of [
-      { resolution: { ...resolution, planIdentity: first.identity } },
-      { resolution: { ...resolution, conflictIds: [] } },
+      { resolution: { ...resolution, action: "confirm" as const } },
+      { resolution: { ...resolution, conflictIds: JSON.parse("[]") } },
       { resolution: { ...resolution, conflictIds: [shape.id, shape.id] } },
       { resolution: { ...resolution, conflictIds: [shape.id, "unknown"] } },
       { resolution: { ...resolution, hostDecisionRef: "  " } },
       { resolution, instructions: "  " },
-    ]) {
-      expect((await session.generate({ ...options, ...invalid })).ok).toBe(false);
+    ] satisfies Array<{ resolution: WorkflowDecision; instructions?: string }>) {
+      const result = await session.generate({ ...options, ...invalid });
+      if (result.ok || result.error.kind !== "input") throw new Error("expected input issues");
+      expect(result.error.issues.length).toBeGreaterThan(0);
       expect(session.review()?.identity).toBe(revision.value.identity);
     }
     const changed = { ...withGuide, task: { ...task, text: "Updated task" } };
