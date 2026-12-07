@@ -1,21 +1,13 @@
 // Generated from src/schemas by scripts/generate-protocol-types.ts. Do not edit.
 
 
-export type WorkflowSource = {
-id: string
-kind: ("user" | "authority" | "reference")
-locator: string
-version: string
-content: string
-status: ("available" | "unavailable" | "truncated")
-}
 export type Strings = string[]
 
 export interface WorkflowPlan {
 schema: "workflow-plan/v1"
 id: string
 revision: number
-sources: WorkflowSource[]
+sources: import("./workflow-source.js").WorkflowSource[]
 task: TaskContract
 goal: string
 scope: Strings

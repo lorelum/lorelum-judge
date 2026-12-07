@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  validatePlanningInputs,
+  validateTaskContract,
   validateWorkflowDecision,
   validateWorkflowPlan,
   type WorkflowPlan,
@@ -38,6 +40,11 @@ function plan(): WorkflowPlan {
   };
 }
 
+function required<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("Missing test fixture entry");
+  return value;
+}
+
 function identity(value: unknown): string {
   const result = workflowPlanIdentity(value);
   if (!result.ok) throw new Error(JSON.stringify(result.issues));
@@ -66,27 +73,71 @@ describe("workflow plan", () => {
   test("rejects missing, truncated, or unavailable acceptance sources", () => {
     for (const status of ["unavailable", "truncated"] as const) {
       const value = plan();
-      value.sources[0]!.status = status;
+      required(value.sources[0]).status = status;
       expect(validateWorkflowPlan(value).ok).toBe(false);
+      expect(validatePlanningInputs({ task: value.task, sources: value.sources }).ok).toBe(false);
     }
     const value = plan();
     value.task.acceptance[0].source.ref = "unknown";
     expect(validateWorkflowPlan(value).ok).toBe(false);
   });
 
+  test("external task refs must identify manifest entries when used for planning", () => {
+    const value = plan();
+    const { task, sources } = value;
+    const source = required(sources[0]);
+    const ref = "audit:decision-17";
+    task.acceptance[0].source = { origin: "decision", ref };
+    source.locator = ref;
+    expect(validateTaskContract(task).ok).toBe(true);
+    expect(validatePlanningInputs({ task, sources }).ok).toBe(false);
+    expect(validateWorkflowPlan(value).ok).toBe(false);
+    source.id = ref;
+    expect(validatePlanningInputs({ task, sources }).ok).toBe(true);
+    expect(validateWorkflowPlan(value).ok).toBe(true);
+  });
+
+  test("host metadata and manifests are validated even before acceptance is proposed", () => {
+    const { task, sources } = plan();
+    const { schema, id, taskClass, text } = task;
+    const candidate = { schema, id, taskClass, text };
+    const source = required(sources[0]);
+    expect(validatePlanningInputs({ task: candidate, sources })).toEqual({
+      ok: true,
+      value: { task: candidate, sources },
+    });
+    for (const bad of [
+      { task: candidate, sources: {} },
+      { task: candidate, sources: [{ ...source, content: "" }] },
+      { task: candidate, sources: [{ ...source, kind: "decision" }] },
+      { task: candidate, sources: [source, source] },
+      { task: { ...candidate, taskClass: "*" }, sources },
+      { task: { ...candidate, extra: true }, sources },
+      { task: { ...candidate, acceptance: [] }, sources },
+      {
+        task: candidate,
+        get sources() {
+          throw new Error("unreadable manifest");
+        },
+      },
+    ]) {
+      expect(validatePlanningInputs(bad).ok).toBe(false);
+    }
+  });
+
   test("rejects duplicates, dangling references, and missing step or check coverage", () => {
     const duplicateSource = plan();
-    duplicateSource.sources.push({ ...duplicateSource.sources[0]! });
+    duplicateSource.sources.push({ ...required(duplicateSource.sources[0]) });
     expect(validateWorkflowPlan(duplicateSource).ok).toBe(false);
     const duplicateAcceptance = plan();
     duplicateAcceptance.task.acceptance.push({ ...duplicateAcceptance.task.acceptance[0] });
     expect(validateWorkflowPlan(duplicateAcceptance).ok).toBe(false);
     for (const kind of ["steps", "checks"] as const) {
       const duplicate = plan();
-      duplicate[kind].push({ ...duplicate[kind][0]! });
+      duplicate[kind].push({ ...required(duplicate[kind][0]) });
       expect(validateWorkflowPlan(duplicate).ok).toBe(false);
       const dangling = plan();
-      dangling[kind][0]!.acceptanceIds.push("unknown");
+      required(dangling[kind][0]).acceptanceIds.push("unknown");
       expect(validateWorkflowPlan(dangling).ok).toBe(false);
       const missing = plan();
       missing[kind] = [];
@@ -99,10 +150,10 @@ describe("workflow plan", () => {
 
   test("enforces schema, source version and content, task validation, and safe revisions", () => {
     const emptyVersion = plan();
-    emptyVersion.sources[0]!.version = "";
+    required(emptyVersion.sources[0]).version = "";
     expect(validateWorkflowPlan(emptyVersion).ok).toBe(false);
     const emptyContent = plan();
-    emptyContent.sources[0]!.content = "";
+    required(emptyContent.sources[0]).content = "";
     expect(validateWorkflowPlan(emptyContent).ok).toBe(false);
     const wildcard = plan();
     wildcard.task.taskClass = "*";
@@ -125,12 +176,12 @@ describe("workflow plan", () => {
 
   test("identity covers revision, source version, content, task, and the entire ordered plan", () => {
     const base = identity(plan());
-    const variants = [plan(), plan(), plan(), plan(), plan()];
-    variants[0]!.revision++;
-    variants[1]!.sources[0]!.version = "2";
-    variants[2]!.sources[0]!.content = "Changed";
-    variants[3]!.task.acceptance[0].text = "Changed";
-    variants[4]!.steps[0]!.description = "Changed";
+    const variants = [plan(), plan(), plan(), plan(), plan()] as const;
+    variants[0].revision++;
+    required(variants[1].sources[0]).version = "2";
+    required(variants[2].sources[0]).content = "Changed";
+    variants[3].task.acceptance[0].text = "Changed";
+    required(variants[4].steps[0]).description = "Changed";
     for (const value of variants) expect(identity(value)).not.toBe(base);
     const ordered = plan();
     ordered.scope = ["first", "second"];

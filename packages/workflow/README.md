@@ -16,6 +16,11 @@ host-provided source. Candidate origin labels are constrained by source kind; a
 model cannot assert a prior user decision. References alone do not establish that
 the source actually supports the proposed text: the user must review it.
 
+In a workflow plan, each acceptance `source.ref` resolves to the `id` of an
+available entry in the supplied sources. For an external decision, policy or
+contract, use its reference as that entry's `id` and put its address in `locator`.
+The constructor and `updateInputs` check these links and the source manifest before generation.
+
 `generate({ model, runId, signal, instructions?, config? })` asks the model for a
 proposal with no tools; it accepts a JSON message or structured response, validates
 the complete protocol plan and provenance, and rejects changes to the supplied task
@@ -26,11 +31,16 @@ as `PlanningResult` with validation issues, the original model/input error, or a
 state/response explanation. Invalid constructor input throws.
 
 The host presents that review to the user. Only an explicit host call to
-`confirm(identity, revision)` can confirm the exact displayed draft. Unresolved
+`confirm(identity, revision, hostDecisionRef)` can confirm the exact displayed draft. Unresolved
 conflicts prevent confirmation. `isEligible(identity, revision)` checks that exact
 confirmation; eligibility means only that the plan is confirmed, **not** that
 network access, installation, credentials, file changes, command execution, review,
 commit, push, release or deployment are authorized.
+
+The returned review carries a validated `WorkflowDecision` in `decision`, with
+the host audit reference, action, plan ID, identity and revision. The host may
+save this record with its review. For current eligibility, consult the session
+so a later revocation or invalidation takes effect.
 
 ```ts
 import { PlanningSession } from "@lorelum/judge-workflow";
@@ -42,7 +52,7 @@ if (!proposal.ok) throw proposal.error;
 
 // Present proposal.value to the user. Only after the user explicitly confirms
 // that exact review may the host call:
-const decision = session.confirm(proposal.value.identity, proposal.value.revision);
+const decision = session.confirm(proposal.value.identity, proposal.value.revision, hostDecisionRef);
 if (!decision.ok) throw decision.error;
 const confirmed = session.isEligible(proposal.value.identity, proposal.value.revision);
 // confirmed does not grant permission to execute any operation.
@@ -71,9 +81,11 @@ generation invalidates any prior confirmation, even when generation fails; a new
 proposal must be reviewed and confirmed again. Use `updateInputs({ task, sources })`
 when requirements or source content, versions or availability change. This preserves
 the old review but invalidates it until a new proposal is generated and confirmed;
-unchanged inputs do not invalidate. Conflicting material must remain visible in the
-proposal and be resolved by the user before confirmation. `revoke()` withdraws a
-confirmation; `invalidate()` marks existing premises invalid. An in-flight response
+unchanged valid inputs preserve confirmation. A rejected input update also
+invalidates the old confirmation and retains the last accepted inputs.
+Conflicting material must be resolved before confirmation. `revoke(hostDecisionRef)`
+withdraws confirmation and `invalidate(hostDecisionRef)` explicitly invalidates the plan.
+Automatic invalidation clears `review().decision`, as does a new draft. An in-flight response
 or reentrant response property cannot overwrite a later input or state change, or
 publish a plan after cancellation. The host is responsible for reporting new
 material and conflicts and supplying genuine user decisions; the model cannot

@@ -67,10 +67,22 @@ export async function runWorkflowPlanning() {
     !session.isEligible(first.value.identity, first.value.revision),
     "old plan must not be eligible",
   );
-  const confirmed = session.confirm(revision.value.identity, revision.value.revision);
+  const confirmed = session.confirm(
+    revision.value.identity,
+    revision.value.revision,
+    "example:confirm-2",
+  );
   assert(
     confirmed.ok && session.isEligible(revision.value.identity, revision.value.revision),
     "revised plan must be explicitly confirmed",
+  );
+  const handoff = confirmed.value.decision;
+  assert(
+    handoff?.action === "confirm" &&
+      handoff.planIdentity === revision.value.identity &&
+      handoff.revision === revision.value.revision &&
+      handoff.hostDecisionRef === "example:confirm-2",
+    "host must receive the decision bound to the displayed revision",
   );
   assert(
     session.review().operationAuthorized === false,
@@ -79,6 +91,7 @@ export async function runWorkflowPlanning() {
   return {
     revision: revision.value.revision,
     acceptanceProposed: revision.value.acceptanceProposed,
+    hostDecisionRef: handoff.hostDecisionRef,
     operationAuthorized: false,
   };
 }

@@ -1,10 +1,12 @@
 import type { WorkflowDecision } from "./generated/workflow-decision.js";
-import type { WorkflowPlan, WorkflowSource } from "./generated/workflow-plan.js";
+import type { WorkflowPlan } from "./generated/workflow-plan.js";
+import type { WorkflowSource } from "./generated/workflow-source.js";
 import { identifyValidated } from "./identity.js";
 import type { IdentityOutcome } from "./measurement.js";
+import taskContractSchema from "./schemas/task-contract.schema.json" with { type: "json" };
 import workflowDecisionSchema from "./schemas/workflow-decision.schema.json" with { type: "json" };
 import workflowPlanSchema from "./schemas/workflow-plan.schema.json" with { type: "json" };
-import { validateTaskContract } from "./task-contract.js";
+import { ANY_TASK_CLASS, type TaskContract, validateTaskContract } from "./task-contract.js";
 import {
   compileSchema,
   failed,
@@ -18,6 +20,28 @@ import {
 
 export type { WorkflowDecision, WorkflowPlan, WorkflowSource };
 
+/** Host task metadata when acceptance criteria are to be proposed. */
+export type CandidateTask = Omit<TaskContract, "acceptance">;
+
+export interface PlanningInputs {
+  readonly task: TaskContract | CandidateTask;
+  readonly sources: readonly WorkflowSource[];
+}
+
+const checkInputs = compileSchema<PlanningInputs>({
+  type: "object",
+  additionalProperties: false,
+  required: ["task", "sources"],
+  properties: {
+    task: {
+      type: taskContractSchema.type,
+      additionalProperties: taskContractSchema.additionalProperties,
+      required: taskContractSchema.required.filter((key) => key !== "acceptance"),
+      properties: taskContractSchema.properties,
+    },
+    sources: workflowPlanSchema.properties.sources,
+  },
+});
 const checkPlan = compileSchema<WorkflowPlan>(workflowPlanSchema);
 const checkDecision = compileSchema<WorkflowDecision>(workflowDecisionSchema);
 
@@ -31,6 +55,56 @@ export function validateWorkflowDecision(input: unknown): ValidationResult<Workf
   }, failed);
 }
 
+/** Checks host premises before a model is called and returns a detached snapshot. */
+export function validatePlanningInputs(input: unknown): ValidationResult<PlanningInputs> {
+  return guarded<ValidationResult<PlanningInputs>>(() => {
+    const value = snapshot(input);
+    if (!checkInputs(value)) return { ok: false, issues: schemaIssues(checkInputs.errors) };
+    const issues: ValidationIssue[] = [];
+    checkPremises(value, issues);
+    return issues.length === 0 ? { ok: true, value } : { ok: false, issues };
+  }, failed);
+}
+
+function checkPremises(
+  { task, sources }: PlanningInputs,
+  issues: ValidationIssue[],
+): Map<string, WorkflowSource> {
+  const byId = new Map<string, WorkflowSource>();
+  sources.forEach((source, index) => {
+    if (byId.has(source.id)) {
+      issues.push({
+        path: `$.sources[${index}].id`,
+        code: "schema",
+        message: `duplicate source id "${source.id}"`,
+      });
+    }
+    byId.set(source.id, source);
+  });
+
+  if ("acceptance" in task) {
+    const contract = validateTaskContract(task);
+    if (!contract.ok) issues.push(...prefixIssues(contract.issues, "$.task"));
+    task.acceptance.forEach((item, index) => {
+      const source = byId.get(item.source.ref);
+      if (source?.status !== "available") {
+        issues.push({
+          path: `$.task.acceptance[${index}].source.ref`,
+          code: "schema",
+          message: source ? "acceptance requires an available source" : "source does not exist",
+        });
+      }
+    });
+  } else if (task.taskClass === ANY_TASK_CLASS) {
+    issues.push({
+      path: "$.task.taskClass",
+      code: "invalid_applicability",
+      message: "a candidate task must specify an individual task class",
+    });
+  }
+  return byId;
+}
+
 /** Validates the plan shape, task semantics, provenance, and complete acceptance coverage. */
 export function validateWorkflowPlan(input: unknown): ValidationResult<WorkflowPlan> {
   return guarded<ValidationResult<WorkflowPlan>>(() => {
@@ -39,23 +113,8 @@ export function validateWorkflowPlan(input: unknown): ValidationResult<WorkflowP
 
     const issues: ValidationIssue[] = [];
     const issue = (path: string, message: string) => issues.push({ path, code: "schema", message });
-    const task = validateTaskContract(value.task);
-    if (!task.ok) issues.push(...prefixIssues(task.issues, "$.task"));
-
-    const sources = new Map<string, WorkflowSource>();
-    value.sources.forEach((source, index) => {
-      if (sources.has(source.id))
-        issue(`$.sources[${index}].id`, `duplicate source id "${source.id}"`);
-      sources.set(source.id, source);
-    });
+    const sources = checkPremises(value, issues);
     const acceptance = new Set(value.task.acceptance.map((item) => item.id));
-    value.task.acceptance.forEach((item, index) => {
-      const source = sources.get(item.source.ref);
-      if (!source) issue(`$.task.acceptance[${index}].source.ref`, "source does not exist");
-      else if (source.status !== "available") {
-        issue(`$.task.acceptance[${index}].source.ref`, "acceptance requires an available source");
-      }
-    });
 
     for (const kind of ["steps", "checks"] as const) {
       const ids = new Set<string>();

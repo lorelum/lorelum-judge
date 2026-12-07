@@ -23,6 +23,11 @@ const sources: WorkflowSource[] = [
 const inputs: PlanningInputs = { task, sources };
 const signal = new AbortController().signal;
 
+function required<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("Missing test fixture value");
+  return value;
+}
+
 type Prompt = {
   id: string;
   revision: number;
@@ -57,7 +62,7 @@ function modelFor(
 ): ModelPort {
   return {
     async generate(request) {
-      const prompt = JSON.parse(request.messages[1]!.content) as Prompt;
+      const prompt = JSON.parse(required(request.messages[1]).content) as Prompt;
       return { kind: "structured", value: change(proposal(prompt), request) as JsonValue };
     },
   };
@@ -89,7 +94,25 @@ describe("planning session", () => {
     expect(result.value.eligible).toBe(false);
     expect(result.value.operationAuthorized).toBe(false);
     expect(session.isEligible(result.value.identity, result.value.revision)).toBe(false);
-    expect(session.confirm(result.value.identity, result.value.revision).ok).toBe(true);
+    expect(result.value.decision).toBeNull();
+    expect(session.confirm(result.value.identity, result.value.revision, "").ok).toBe(false);
+    expect(session.review()?.status).toBe("draft");
+    const confirmed = session.confirm(
+      result.value.identity,
+      result.value.revision,
+      "event:confirm",
+    );
+    if (!confirmed.ok || !confirmed.value.decision) throw new Error("expected host confirmation");
+    expect(confirmed.value.decision).toEqual({
+      schema: "workflow-decision/v1",
+      action: "confirm",
+      planId: "plan1",
+      planIdentity: result.value.identity,
+      revision: result.value.revision,
+      hostDecisionRef: "event:confirm",
+    });
+    confirmed.value.decision.action = "invalidate";
+    expect(session.review()?.decision?.action).toBe("confirm");
     expect(session.isEligible(result.value.identity, result.value.revision)).toBe(true);
     expect(session.review()?.operationAuthorized).toBe(false);
   });
@@ -98,22 +121,36 @@ describe("planning session", () => {
     const session = new PlanningSession("plan1", inputs);
     const first = await generate(session);
     if (!first.ok) throw new Error("expected proposal");
-    session.confirm(first.value.identity, first.value.revision);
-    const second = await generate(session, modelFor(), "Use streaming output");
+    session.confirm(first.value.identity, first.value.revision, "event:confirm");
+    const second = await generate(
+      session,
+      modelFor((plan, request) => {
+        expect(request.stepIndex).toBe(0);
+        return plan;
+      }),
+      "Use streaming output",
+    );
     if (!second.ok) throw new Error("expected revised proposal");
     expect(second.value.revision).toBe(first.value.revision + 1);
+    expect(second.value.decision).toBeNull();
     expect(second.value.identity).not.toBe(first.value.identity);
     expect(session.isEligible(first.value.identity, first.value.revision)).toBe(false);
-    expect(session.confirm(first.value.identity, second.value.revision).ok).toBe(false);
-    expect(session.confirm(second.value.identity, first.value.revision).ok).toBe(false);
-    expect(session.confirm(second.value.identity, second.value.revision).ok).toBe(true);
+    expect(session.confirm(first.value.identity, second.value.revision, "event:confirm").ok).toBe(
+      false,
+    );
+    expect(session.confirm(second.value.identity, first.value.revision, "event:confirm").ok).toBe(
+      false,
+    );
+    expect(session.confirm(second.value.identity, second.value.revision, "event:confirm").ok).toBe(
+      true,
+    );
   });
 
   test("updates to sources preserve the reviewed plan but invalidate confirmation", async () => {
     const session = new PlanningSession("plan1", inputs);
     const first = await generate(session);
     if (!first.ok) throw new Error("expected proposal");
-    session.confirm(first.value.identity, first.value.revision);
+    session.confirm(first.value.identity, first.value.revision, "event:confirm");
     expect(session.updateInputs(inputs).ok).toBe(true);
     expect(session.isEligible(first.value.identity, first.value.revision)).toBe(true);
     const updated = {
@@ -133,7 +170,9 @@ describe("planning session", () => {
     expect(session.updateInputs(updated).ok).toBe(true);
     expect(session.review()?.status).toBe("invalidated");
     expect(session.review()?.plan).toEqual(first.value.plan);
-    expect(session.confirm(first.value.identity, first.value.revision).ok).toBe(false);
+    expect(session.confirm(first.value.identity, first.value.revision, "event:confirm").ok).toBe(
+      false,
+    );
     const revised = await generate(
       session,
       modelFor((plan) => ({
@@ -143,23 +182,74 @@ describe("planning session", () => {
     );
     if (!revised.ok) throw new Error("expected conflicting proposal");
     expect(revised.value.plan.conflicts).toHaveLength(1);
-    expect(session.confirm(revised.value.identity, revised.value.revision).ok).toBe(false);
+    expect(
+      session.confirm(revised.value.identity, revised.value.revision, "event:confirm").ok,
+    ).toBe(false);
   });
 
   test("revocation and premise invalidation block eligibility", async () => {
     const session = new PlanningSession("plan1", inputs);
     const first = await generate(session);
     if (!first.ok) throw new Error("expected proposal");
-    session.confirm(first.value.identity, first.value.revision);
-    expect(session.revoke().ok).toBe(true);
+    session.confirm(first.value.identity, first.value.revision, "event:confirm");
+    expect(session.revoke("event:revoke").ok).toBe(true);
+    expect(session.review()?.decision).toMatchObject({
+      action: "revoke",
+      hostDecisionRef: "event:revoke",
+      planIdentity: first.value.identity,
+    });
     expect(session.isEligible(first.value.identity, first.value.revision)).toBe(false);
-    expect(session.confirm(first.value.identity, first.value.revision).ok).toBe(false);
+    expect(session.confirm(first.value.identity, first.value.revision, "event:confirm").ok).toBe(
+      false,
+    );
     const second = await generate(session);
     if (!second.ok) throw new Error("expected proposal");
-    session.confirm(second.value.identity, second.value.revision);
-    expect(session.invalidate().ok).toBe(true);
+    session.confirm(second.value.identity, second.value.revision, "event:confirm");
+    expect(session.invalidate("event:invalidate").ok).toBe(true);
+    expect(session.review()?.decision).toMatchObject({
+      action: "invalidate",
+      hostDecisionRef: "event:invalidate",
+      planIdentity: second.value.identity,
+    });
     expect(session.review()?.status).toBe("invalidated");
     expect(session.isEligible(second.value.identity, second.value.revision)).toBe(false);
+  });
+
+  test("invalid host task references and malformed sources fail at the input boundary", async () => {
+    const original = required(sources[0]);
+    const externalTask: TaskContract = {
+      ...task,
+      acceptance: [
+        { id: "a1", text: "Print JSON", source: { origin: "decision", ref: "decision-8" } },
+      ],
+    };
+    const decisionSource: WorkflowSource = {
+      ...original,
+      kind: "authority",
+      id: "decision-8",
+      locator: "decisions/8",
+    };
+    const valid = { task: externalTask, sources: [decisionSource] };
+    const session = new PlanningSession("plan1", valid);
+    for (const invalid of [
+      { task: externalTask, sources },
+      { task, sources: [original, original] },
+      { task, sources: [{ ...original, content: "" }] },
+      { task, sources: [{ ...original, kind: "unknown" } as unknown as WorkflowSource] },
+    ]) {
+      const draft = await generate(session);
+      if (!draft.ok) throw new Error("valid host decision should produce a draft");
+      expect(session.confirm(draft.value.identity, draft.value.revision, "event:confirm").ok).toBe(
+        true,
+      );
+      expect(() => new PlanningSession("plan2", invalid)).toThrow();
+      expect(session.updateInputs(invalid)).toMatchObject({ ok: false, error: { kind: "input" } });
+      expect(session.review()).toMatchObject({
+        eligible: false,
+        status: "invalidated",
+        decision: null,
+      });
+    }
   });
 
   test("models propose traceable criteria from host task metadata and revise them only as drafts", async () => {
@@ -173,7 +263,9 @@ describe("planning session", () => {
     if (!first.ok) throw new Error("expected candidate proposal");
     expect(first.value.acceptanceProposed).toBe(true);
     expect(first.value.plan.task.acceptance[0]?.source.ref).toBe("s1");
-    expect(session.confirm(first.value.identity, first.value.revision).ok).toBe(true);
+    expect(session.confirm(first.value.identity, first.value.revision, "event:confirm").ok).toBe(
+      true,
+    );
     const revised = await generate(
       session,
       modelFor((plan) => ({
@@ -186,16 +278,30 @@ describe("planning session", () => {
     expect(revised.value.acceptanceProposed).toBe(true);
     expect(revised.value.plan.task.acceptance[0]?.text).toBe("Print formatted JSON");
     expect(session.isEligible(first.value.identity, first.value.revision)).toBe(false);
-    expect(session.confirm(revised.value.identity, revised.value.revision).ok).toBe(true);
+    expect(
+      session.confirm(revised.value.identity, revised.value.revision, "event:confirm").ok,
+    ).toBe(true);
   });
 
   test("candidate criteria cannot invent sources or mislabel reference material as user instruction", async () => {
     const { schema, id, taskClass, text } = task;
-    const reference: WorkflowSource = { ...sources[0]!, kind: "reference" };
+    const reference: WorkflowSource = { ...required(sources[0]), kind: "reference" };
     const session = new PlanningSession("plan1", {
       task: { schema, id, taskClass, text },
       sources: [reference],
     });
+    const policy = {
+      ...task,
+      acceptance: [{ id: "a1", text: "Print JSON", source: { origin: "policy", ref: "s1" } }],
+    };
+    expect(
+      (
+        await generate(
+          session,
+          modelFor((plan) => ({ ...plan, task: policy })),
+        )
+      ).ok,
+    ).toBe(false);
     expect(
       (
         await generate(
@@ -237,7 +343,7 @@ describe("planning session", () => {
     const session = new PlanningSession("plan1", inputs);
     const first = await generate(session);
     if (!first.ok) throw new Error("expected proposal");
-    session.confirm(first.value.identity, first.value.revision);
+    session.confirm(first.value.identity, first.value.revision, "event:confirm");
     const error = new Error("provider failure");
     expect(
       await generate(session, {
@@ -303,7 +409,7 @@ describe("planning session", () => {
     const session = new PlanningSession("plan1", inputs);
     const model: ModelPort = {
       async generate(request) {
-        const prompt = JSON.parse(request.messages[1]!.content) as Prompt;
+        const prompt = JSON.parse(required(request.messages[1]).content) as Prompt;
         return { kind: "message", content: JSON.stringify(proposal(prompt)) };
       },
     };
@@ -315,13 +421,15 @@ describe("planning session", () => {
   test("review snapshots and caller-owned inputs cannot mutate the session", async () => {
     const mutable = structuredClone(inputs);
     const session = new PlanningSession("plan1", mutable);
-    Object.assign(mutable.sources[0]!, { content: "tampered" });
+    Object.assign(required(mutable.sources[0]), { content: "tampered" });
     const result = await generate(session);
     if (!result.ok) throw new Error("expected proposal");
     expect(result.value.plan.sources[0]?.content).toBe("Print JSON");
-    Object.assign(result.value.plan.sources[0]!, { content: "tampered" });
+    Object.assign(required(result.value.plan.sources[0]), { content: "tampered" });
     expect(session.review()?.plan.sources[0]?.content).toBe("Print JSON");
-    expect(session.confirm(result.value.identity, result.value.revision).ok).toBe(true);
+    expect(session.confirm(result.value.identity, result.value.revision, "event:confirm").ok).toBe(
+      true,
+    );
   });
 
   test("a late model response cannot overwrite changed premises", async () => {
@@ -330,13 +438,13 @@ describe("planning session", () => {
     let proposed: JsonValue = null;
     const model: ModelPort = {
       generate(request) {
-        const prompt = JSON.parse(request.messages[1]!.content) as Prompt;
+        const prompt = JSON.parse(required(request.messages[1]).content) as Prompt;
         proposed = proposal(prompt) as unknown as JsonValue;
         return deferred.promise;
       },
     };
     const pending = generate(session, model);
-    session.updateInputs({ task, sources: [{ ...sources[0]!, version: "2" }] });
+    session.updateInputs({ task, sources: [{ ...required(sources[0]), version: "2" }] });
     deferred.resolve({ kind: "structured", value: proposed });
     const result = await pending;
     expect(result.ok).toBe(false);
@@ -349,7 +457,7 @@ describe("planning session", () => {
       Object.defineProperty(plan, "goal", {
         enumerable: true,
         get() {
-          session.updateInputs({ task, sources: [{ ...sources[0]!, version: "2" }] });
+          session.updateInputs({ task, sources: [{ ...required(sources[0]), version: "2" }] });
           return "Add JSON output";
         },
       });

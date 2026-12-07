@@ -13,3 +13,9 @@
 
 - [x] 验证版本失效、资料冲突与操作授权分离。
 - [x] 运行 frozen install、OpenSpec strict validation、完整 validate 和公开入口 smoke。
+
+## 4. 审查修复
+
+- [x] 校验宿主输入，交付经 protocol 校验的决定记录，迁移公开消费者并验证。
+
+固定提交的隔离审查结果与处理记录见 PR #64 正文。

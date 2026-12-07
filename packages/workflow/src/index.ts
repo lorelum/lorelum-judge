@@ -1,24 +1,20 @@
 import {
+  type CandidateTask,
   type Identity,
   identityOf,
-  snapshot,
+  type PlanningInputs,
   type TaskContract,
   type ValidationIssue,
-  validateTaskContract,
+  validatePlanningInputs,
+  validateWorkflowDecision,
   validateWorkflowPlan,
+  type WorkflowDecision,
   type WorkflowPlan,
-  type WorkflowSource,
   workflowPlanIdentity,
 } from "@lorelum/judge-protocol";
 import type { ModelGenerationConfig, ModelPort, ModelResponse } from "@lorelum/judge-runtime";
 
-/** Metadata supplied by the host when acceptance criteria must be proposed. */
-export type CandidateTask = Pick<TaskContract, "schema" | "id" | "taskClass" | "text">;
-
-export interface PlanningInputs {
-  readonly task: TaskContract | CandidateTask;
-  readonly sources: readonly WorkflowSource[];
-}
+export type { CandidateTask, PlanningInputs } from "@lorelum/judge-protocol";
 
 export type PlanningStatus = "empty" | "draft" | "confirmed" | "revoked" | "invalidated";
 export type PlanningError =
@@ -37,6 +33,8 @@ export interface PlanReview {
   /** True when the model proposed, rather than the host supplied, acceptance criteria. */
   readonly acceptanceProposed: boolean;
   readonly status: PlanningStatus;
+  /** Host decision for this state. Automatic invalidation and new drafts clear it. */
+  readonly decision: WorkflowDecision | null;
   readonly eligible: boolean;
   /** Confirmation never authorizes any operation. */
   readonly operationAuthorized: false;
@@ -58,36 +56,6 @@ function sameData(a: unknown, b: unknown): boolean {
   const left = identityOf("workflow-input/v1", a);
   const right = identityOf("workflow-input/v1", b);
   return left.ok && right.ok && left.identity === right.identity;
-}
-
-function prepareTask(
-  input: TaskContract | CandidateTask,
-): PlanningResult<TaskContract | CandidateTask> {
-  let value: TaskContract | CandidateTask;
-  try {
-    value = snapshot(input) as TaskContract | CandidateTask;
-  } catch (error) {
-    return { ok: false, error: { kind: "input", error } };
-  }
-  if (value && typeof value === "object" && !("acceptance" in value)) {
-    const keys = Object.keys(value);
-    const expected = ["schema", "id", "taskClass", "text"];
-    if (keys.length !== expected.length || expected.some((key) => !keys.includes(key))) {
-      return stateError("Candidate task must contain exactly schema, id, taskClass and text");
-    }
-    const checked = validateTaskContract({
-      ...value,
-      acceptance: [
-        { id: "candidate", text: "candidate", source: { origin: "user", ref: "candidate" } },
-      ],
-    });
-    if (!checked.ok) return { ok: false, error: { kind: "validation", issues: checked.issues } };
-    return { ok: true, value };
-  }
-  const checked = validateTaskContract(value);
-  return checked.ok
-    ? { ok: true, value: checked.value }
-    : { ok: false, error: { kind: "validation", issues: checked.issues } };
 }
 
 function matchesTask(plan: WorkflowPlan, task: TaskContract | CandidateTask): boolean {
@@ -113,50 +81,33 @@ export class PlanningSession {
   #plan: WorkflowPlan | undefined;
   #acceptanceProposed = false;
   #identity: Identity | undefined;
+  #decision: WorkflowDecision | null = null;
   #status: PlanningStatus = "empty";
   #generation = 0;
 
   constructor(id: string, inputs: PlanningInputs) {
     if (!id.trim()) throw new Error("Plan id must not be empty");
-    const task = prepareTask(inputs.task);
-    if (!task.ok) throw new Error(`Invalid task: ${JSON.stringify(task.error)}`);
-    const copiedSources = snapshot(inputs.sources) as WorkflowSource[];
-    const sourceIdentity = identityOf("workflow-sources/v1", copiedSources);
-    if (!sourceIdentity.ok) throw new Error(`Invalid sources: ${sourceIdentity.error.reason}`);
+    const checked = validatePlanningInputs(inputs);
+    if (!checked.ok) throw new Error(`Invalid planning inputs: ${JSON.stringify(checked.issues)}`);
     this.#id = id;
-    this.#inputs = { task: task.value, sources: copiedSources };
+    this.#inputs = checked.value;
   }
 
   #invalidatePremises(): void {
     this.#generation++;
+    this.#decision = null;
     if (this.#plan) this.#status = "invalidated";
   }
 
   /** Replacing premises never changes a plan; it invalidates any existing decision. */
   updateInputs(inputs: PlanningInputs): PlanningResult<null> {
-    const task = prepareTask(inputs.task);
-    if (!task.ok) {
+    const checked = validatePlanningInputs(inputs);
+    if (!checked.ok) {
       this.#invalidatePremises();
-      return task;
+      return { ok: false, error: { kind: "input", error: checked.issues } };
     }
-    let copiedSources: WorkflowSource[];
-    try {
-      copiedSources = snapshot(inputs.sources) as WorkflowSource[];
-    } catch (error) {
-      this.#invalidatePremises();
-      return { ok: false, error: { kind: "input", error } };
-    }
-    const sources = identityOf("workflow-sources/v1", copiedSources);
-    if (!sources.ok) {
-      this.#invalidatePremises();
-      return {
-        ok: false,
-        error: { kind: "response", message: `Invalid sources: ${sources.error.reason}` },
-      };
-    }
-    const next = { task: task.value, sources: copiedSources };
-    if (!sameData(this.#inputs, next)) {
-      this.#inputs = next;
+    if (!sameData(this.#inputs, checked.value)) {
+      this.#inputs = checked.value;
       this.#invalidatePremises();
     }
     return { ok: true, value: null };
@@ -164,8 +115,8 @@ export class PlanningSession {
 
   /** Generate a proposal only. Calling this invalidates any prior confirmation even on failure. */
   async generate(options: GeneratePlanOptions): Promise<PlanningResult<PlanReview>> {
-    const generation = ++this.#generation;
-    if (this.#plan) this.#status = "invalidated";
+    this.#invalidatePremises();
+    const generation = this.#generation;
     if (options.signal.aborted) return stateError("Planning request was aborted");
     const revision = (this.#plan?.revision ?? 0) + 1;
     const inputs = structuredClone(this.#inputs);
@@ -174,7 +125,8 @@ export class PlanningSession {
     try {
       response = await options.model.generate({
         runId: options.runId,
-        stepIndex: revision - 1,
+        // Each standalone planning request is a single step; revision belongs to the plan.
+        stepIndex: 0,
         signal: options.signal,
         tools: [],
         ...(options.config === undefined ? {} : { config: options.config }),
@@ -253,30 +205,53 @@ export class PlanningSession {
   }
 
   /** Explicit host decision, bound to the complete displayed plan and revision. */
-  confirm(identity: Identity, revision: number): PlanningResult<PlanReview> {
+  confirm(
+    identity: Identity,
+    revision: number,
+    hostDecisionRef: string,
+  ): PlanningResult<PlanReview> {
     if (!this.#plan || !this.#identity || this.#status !== "draft")
       return stateError("Only a current draft can be confirmed");
     if (identity !== this.#identity || revision !== this.#plan.revision)
       return stateError("Plan identity or revision does not match");
     if (this.#plan.conflicts.length > 0)
       return stateError("Unresolved conflicts require a user decision before confirmation");
-    this.#generation++;
-    this.#status = "confirmed";
-    return { ok: true, value: this.review() as PlanReview };
+    return this.#recordDecision("confirm", "confirmed", hostDecisionRef);
   }
 
-  revoke(): PlanningResult<PlanReview> {
+  revoke(hostDecisionRef: string): PlanningResult<PlanReview> {
     if (!this.#plan || this.#status !== "confirmed")
       return stateError("No current confirmation to revoke");
-    this.#generation++;
-    this.#status = "revoked";
-    return { ok: true, value: this.review() as PlanReview };
+    return this.#recordDecision("revoke", "revoked", hostDecisionRef);
   }
 
-  invalidate(): PlanningResult<PlanReview> {
+  invalidate(hostDecisionRef: string): PlanningResult<PlanReview> {
     if (!this.#plan) return stateError("No plan to invalidate");
+    return this.#recordDecision("invalidate", "invalidated", hostDecisionRef);
+  }
+
+  #recordDecision(
+    action: WorkflowDecision["action"],
+    status: "confirmed" | "revoked" | "invalidated",
+    hostDecisionRef: string,
+  ): PlanningResult<PlanReview> {
+    if (typeof hostDecisionRef !== "string" || !hostDecisionRef.trim())
+      return {
+        ok: false,
+        error: { kind: "input", error: "A host decision reference is required" },
+      };
+    const record = validateWorkflowDecision({
+      schema: "workflow-decision/v1",
+      planId: this.#id,
+      revision: this.#plan?.revision,
+      planIdentity: this.#identity,
+      action,
+      hostDecisionRef,
+    });
+    if (!record.ok) return { ok: false, error: { kind: "validation", issues: record.issues } };
     this.#generation++;
-    this.#status = "invalidated";
+    this.#decision = record.value;
+    this.#status = status;
     return { ok: true, value: this.review() as PlanReview };
   }
 
@@ -289,6 +264,7 @@ export class PlanningSession {
       revision: this.#plan.revision,
       acceptanceProposed: this.#acceptanceProposed,
       status: this.#status,
+      decision: this.#decision ? { ...this.#decision } : null,
       eligible: this.#status === "confirmed",
       operationAuthorized: false,
     };
