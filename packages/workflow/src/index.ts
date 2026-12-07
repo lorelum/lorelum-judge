@@ -123,10 +123,17 @@ export class PlanningSession {
     const revision = (this.#plan?.revision ?? 0) + 1;
     const inputs = structuredClone(this.#inputs);
     const previous = this.#plan ? structuredClone(this.#plan) : null;
-    const resolved = options.resolvedConflictsOf;
+    let resolved: Identity | undefined;
+    let instructions: string;
+    try {
+      resolved = options.resolvedConflictsOf;
+      instructions = options.instructions ?? "";
+    } catch (error) {
+      return { ok: false, error: { kind: "input", error } };
+    }
     if (
       resolved !== undefined &&
-      (resolved !== this.#identity || !previous?.conflicts.length || !options.instructions?.trim())
+      (resolved !== this.#identity || !previous?.conflicts.length || !instructions.trim())
     ) {
       return stateError(
         "Conflict resolution requires the displayed conflicting plan and the user's instructions",
@@ -155,7 +162,7 @@ export class PlanningSession {
               task: inputs.task,
               sources: inputs.sources,
               previousPlan: previous,
-              instructions: options.instructions ?? "",
+              instructions,
             }),
           },
         ],

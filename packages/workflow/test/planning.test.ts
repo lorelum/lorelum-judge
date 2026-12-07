@@ -196,12 +196,17 @@ describe("planning session", () => {
     expect(
       (await session.generate({ ...options, resolvedConflictsOf: first.value.identity })).ok,
     ).toBe(false);
+    let reads = 0;
     const resolved = await session.generate({
       ...options,
       resolvedConflictsOf: revised.value.identity,
+      get instructions() {
+        return ++reads === 1 ? options.instructions : "";
+      },
     });
     if (!resolved.ok)
       throw new Error("expected a revised draft after explicit conflict resolution");
+    expect(resolved.value.plan.steps[0]?.description).toBe(options.instructions);
     expect(resolved.value.plan.conflicts).toEqual([]);
     expect(resolved.value.eligible).toBe(false);
     expect(
