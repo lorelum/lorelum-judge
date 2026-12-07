@@ -55,6 +55,30 @@ describe("planning inputs", () => {
     }
   });
 
+  test("uses protocol snapshot issues for unreadable inputs", () => {
+    const input = {
+      task: candidate,
+      sources: [
+        {
+          ...source,
+          get content() {
+            throw new Error("unreadable content");
+          },
+        },
+      ],
+    };
+    expect(validatePlanningInputs(input)).toEqual({
+      ok: false,
+      issues: [
+        {
+          path: "$.sources[0].content",
+          code: "schema",
+          message: "input could not be read: unreadable content",
+        },
+      ],
+    });
+  });
+
   test("validates candidate fields and requires available material to propose acceptance", () => {
     for (const bad of [
       null,

@@ -44,11 +44,11 @@ export function validateWorkflowSource(input: unknown): ValidationResult<Workflo
   }, failed);
 }
 
-/** Indexes validated records and checks that acceptance references identify available sources. */
-export function indexWorkflowSources(
-  sources: readonly WorkflowSource[],
-  acceptance?: TaskContract["acceptance"],
-): { byId: ReadonlyMap<string, WorkflowSource>; issues: ValidationIssue[] } {
+/** Indexes validated source records and reports duplicate IDs. */
+export function indexWorkflowSources(sources: readonly WorkflowSource[]): {
+  byId: ReadonlyMap<string, WorkflowSource>;
+  issues: ValidationIssue[];
+} {
   const issues: ValidationIssue[] = [];
   const byId = new Map<string, WorkflowSource>();
   sources.forEach((source, index) => {
@@ -61,8 +61,16 @@ export function indexWorkflowSources(
     }
     byId.set(source.id, source);
   });
+  return { byId, issues };
+}
 
-  acceptance?.forEach((item, index) => {
+/** Checks that each acceptance reference identifies an available source in the manifest. */
+export function acceptanceSourceIssues(
+  acceptance: TaskContract["acceptance"],
+  byId: ReadonlyMap<string, WorkflowSource>,
+): ValidationIssue[] {
+  const issues: ValidationIssue[] = [];
+  acceptance.forEach((item, index) => {
     const source = byId.get(item.source.ref);
     if (source?.status !== "available") {
       issues.push({
@@ -72,7 +80,7 @@ export function indexWorkflowSources(
       });
     }
   });
-  return { byId, issues };
+  return issues;
 }
 
 /** Validates the plan shape, task semantics, provenance, and complete acceptance coverage. */
@@ -81,7 +89,8 @@ export function validateWorkflowPlan(input: unknown): ValidationResult<WorkflowP
     const value = snapshot(input);
     if (!checkPlan(value)) return { ok: false, issues: schemaIssues(checkPlan.errors) };
 
-    const { byId: sources, issues } = indexWorkflowSources(value.sources, value.task.acceptance);
+    const { byId: sources, issues: duplicates } = indexWorkflowSources(value.sources);
+    const issues = duplicates.concat(acceptanceSourceIssues(value.task.acceptance, sources));
     const issue = (path: string, message: string) => issues.push({ path, code: "schema", message });
     const contract = validateTaskContract(value.task);
     if (!contract.ok) issues.push(...prefixIssues(contract.issues, "$.task"));

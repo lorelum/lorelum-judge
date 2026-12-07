@@ -45,19 +45,12 @@ export function buildRequest(
   id: string,
   revision: RevisionPlan,
   inputs: PlanningInputs,
-  draft: Draft | null,
-  options: Pick<GeneratePlanOptions, "runId" | "signal" | "config">,
-  instructions: string,
+  options: Pick<GeneratePlanOptions, "runId" | "signal" | "config"> & {
+    readonly instructions: string;
+  },
 ): ModelRequest {
-  const { runId, signal, config } = options;
-  const { decision } = revision;
-  // Old steps and criteria may quote withdrawn sources, even if the manifest itself is redacted.
-  const previousPlan =
-    draft &&
-    isDeepStrictEqual(draft.reviewedTask, inputs.task) &&
-    isDeepStrictEqual(draft.plan.sources, inputs.sources)
-      ? draft.plan
-      : undefined;
+  const { runId, signal, config, instructions } = options;
+  const { resolvedBy } = revision;
   return {
     runId,
     stepIndex: 0,
@@ -73,16 +66,11 @@ export function buildRequest(
           revision: revision.revision,
           task: inputs.task,
           sources: inputs.sources,
-          previousPlan,
+          ...revision.context,
           knownConflicts: revision.carried,
-          selectedConflicts:
-            !previousPlan && decision
-              ? draft?.plan.conflicts.filter((c) => decision.conflictIds?.includes(c.id))
-              : undefined,
-          resolution:
-            decision?.action === "resolve"
-              ? { planIdentity: decision.planIdentity, conflictIds: decision.conflictIds }
-              : undefined,
+          resolution: resolvedBy
+            ? { planIdentity: resolvedBy.planIdentity, conflictIds: resolvedBy.conflictIds }
+            : undefined,
           instructions,
         }),
       },
@@ -124,5 +112,13 @@ export function acceptProposal(
   if (revision.carried.length) plan.conflicts = [...revision.carried, ...plan.conflicts];
   const identity = workflowPlanIdentity(plan);
   if (!identity.ok) return responseError("Invalid merged workflow plan", identity.issues);
-  return { ok: true, value: { plan, identity: identity.identity, reviewedTask: inputs.task } };
+  return {
+    ok: true,
+    value: {
+      plan,
+      identity: identity.identity,
+      reviewedTask: inputs.task,
+      resolvedBy: revision.resolvedBy,
+    },
+  };
 }

@@ -1,36 +1,38 @@
-import { validateWorkflowDecision, type WorkflowDecision } from "@lorelum/judge-protocol";
-import type { Draft, PlanningStatus, PlanReview } from "./planning-types.js";
+import { type ValidationResult, validateWorkflowDecision } from "@lorelum/judge-protocol";
+import type { CurrentDecision, Draft, PlanningStatus, PlanReview } from "./planning-types.js";
 
 export interface DraftState {
   readonly draft: Draft;
-  readonly decision: WorkflowDecision | null | "stale";
+  readonly decision: CurrentDecision | null;
+  readonly stale: boolean;
 }
 
 const statusByAction = {
   confirm: "confirmed",
   revoke: "revoked",
   invalidate: "invalidated",
-  resolve: "draft",
 } as const;
 
-export function statusOf({ decision }: DraftState): PlanningStatus {
-  if (decision === "stale") return "invalidated";
+export function statusOf({ decision, stale }: DraftState): PlanningStatus {
+  if (stale) return "invalidated";
   return decision ? statusByAction[decision.action] : "draft";
 }
 
 export function decide(
   draft: Draft,
-  action: "confirm" | "revoke" | "invalidate",
+  action: CurrentDecision["action"],
   hostDecisionRef: string,
-) {
-  return validateWorkflowDecision({
+): ValidationResult<CurrentDecision> {
+  const value: CurrentDecision = {
     schema: "workflow-decision/v1",
     planId: draft.plan.id,
     revision: draft.plan.revision,
     planIdentity: draft.identity,
     action,
     hostDecisionRef,
-  });
+  };
+  const checked = validateWorkflowDecision(value);
+  return checked.ok ? { ok: true, value } : checked;
 }
 
 export function reviewOf(state: DraftState): PlanReview {
@@ -42,7 +44,8 @@ export function reviewOf(state: DraftState): PlanReview {
     revision: draft.plan.revision,
     acceptanceProposed: !("acceptance" in draft.reviewedTask),
     status,
-    decision: decision === "stale" ? null : structuredClone(decision),
+    resolvedBy: structuredClone(draft.resolvedBy),
+    decision: structuredClone(decision),
     eligible: status === "confirmed",
     operationAuthorized: false,
   };

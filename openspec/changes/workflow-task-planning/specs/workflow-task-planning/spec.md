@@ -26,7 +26,7 @@
 #### Scenario: 交接宿主决定
 
 - **WHEN** 宿主提供审计事件引用并显式确认、撤销、标记计划失效或裁决冲突
-- **THEN** 系统 SHALL 在 `PlanReview.decision` 交付统一 `WorkflowDecision`。仅 `resolve` 包含非空且互异的冲突 ID，记录绑定被审阅的父版；随后确认绑定新草稿的身份。自动失效清空决定，普通修订返回无决定的新草稿。
+- **THEN** 系统 SHALL 在 `PlanReview.resolvedBy` 交付产生当前草稿的父版 `resolve` 决定，在 `PlanReview.decision` 交付绑定当前版本的最新确认、撤销或显式失效决定。两项使用 `WorkflowDecision` 记录。确认新版保留父版裁决，自动失效保留两条记录并撤销资格，普通修订生成的新草稿两项均为空。
 
 #### Scenario: 调整时保留已知冲突
 

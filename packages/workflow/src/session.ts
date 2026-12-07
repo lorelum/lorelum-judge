@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { Identity, WorkflowDecision } from "@lorelum/judge-protocol";
+import type { Identity } from "@lorelum/judge-protocol";
 import { planRevision } from "./conflicts.js";
 import { type PlanningInputs, validatePlanningInputs } from "./inputs.js";
 import { callModel } from "./model.js";
@@ -28,7 +28,7 @@ export class PlanningSession {
   }
 
   #invalidatePremises(): number {
-    if (this.#state) this.#state = { draft: this.#state.draft, decision: "stale" };
+    if (this.#state) this.#state = { ...this.#state, stale: true };
     return ++this.#generation;
   }
 
@@ -53,31 +53,24 @@ export class PlanningSession {
     if (signal.aborted) return stateError("Planning request was aborted");
     const revision = planRevision(draft, inputs, resolution, instructions);
     if (!revision.ok) return revision;
-    const request = buildRequest(
-      this.#id,
-      revision.value,
-      inputs,
-      draft,
-      { signal, runId, ...(config === undefined ? {} : { config }) },
+    const request = buildRequest(this.#id, revision.value, inputs, {
+      signal,
+      runId,
       instructions,
-    );
+      ...(config === undefined ? {} : { config }),
+    });
     const response = await callModel(model, request);
     if (!response.ok) return response;
     const proposal = acceptProposal(response.value, this.#id, revision.value, inputs);
     if (!proposal.ok) return proposal;
-    return this.#commit(token, request.signal, proposal.value, revision.value.decision);
+    return this.#commit(token, request.signal, proposal.value);
   }
 
-  #commit(
-    token: number,
-    signal: AbortSignal,
-    draft: Draft,
-    decision: WorkflowDecision | null,
-  ): PlanningResult<PlanReview> {
+  #commit(token: number, signal: AbortSignal, draft: Draft): PlanningResult<PlanReview> {
     if (signal.aborted) return stateError("Planning request was aborted");
     if (token !== this.#generation)
       return stateError("Planning inputs or session state changed during generation");
-    return this.#publish({ draft, decision });
+    return this.#publish({ draft, decision: null, stale: false });
   }
 
   #publish(state: DraftState): PlanningResult<PlanReview> {
@@ -121,7 +114,7 @@ export class PlanningSession {
     const record = decide(draft, action, hostDecisionRef);
     if (!record.ok) return { ok: false, error: { kind: "input", issues: record.issues } };
     this.#generation++;
-    return this.#publish({ draft, decision: record.value });
+    return this.#publish({ draft, decision: record.value, stale: false });
   }
 
   review(): PlanReview | null {

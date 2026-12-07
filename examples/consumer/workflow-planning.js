@@ -96,12 +96,14 @@ export async function runWorkflowPlanning() {
     },
   });
   assert(resolved.ok && !resolved.value.eligible, "resolution must produce a new draft");
-  const resolution = resolved.value.decision;
+  const resolution = resolved.value.resolvedBy;
   assert(
     resolved.value.status === "draft" &&
+      resolved.value.decision === null &&
       resolution?.action === "resolve" &&
       resolution.planIdentity === revision.value.identity &&
       resolution.revision === revision.value.revision &&
+      resolution.hostDecisionRef === "example:choose-json" &&
       resolution.conflictIds.includes(conflict.id),
     "the draft must record the resolution of the reviewed parent",
   );
@@ -122,6 +124,13 @@ export async function runWorkflowPlanning() {
       handoff.hostDecisionRef === "example:confirm-3",
     "host must receive the decision bound to the displayed revision",
   );
+  const parentResolution = confirmed.value.resolvedBy;
+  assert(
+    parentResolution?.planIdentity === revision.value.identity &&
+      parentResolution.revision === revision.value.revision &&
+      parentResolution.hostDecisionRef === resolution.hostDecisionRef,
+    "confirming the child must preserve the parent's resolution",
+  );
   assert(
     session.review().operationAuthorized === false,
     "plan confirmation must not authorize operations",
@@ -130,6 +139,7 @@ export async function runWorkflowPlanning() {
     revision: resolved.value.revision,
     acceptanceProposed: resolved.value.acceptanceProposed,
     hostDecisionRef: handoff.hostDecisionRef,
+    resolutionHostDecisionRef: parentResolution.hostDecisionRef,
     operationAuthorized: confirmed.value.operationAuthorized,
   };
 }

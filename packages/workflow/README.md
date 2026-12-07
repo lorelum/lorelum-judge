@@ -48,9 +48,9 @@ in `generate`'s `resolution` option. Set `planId`, `revision` and `planIdentity`
 from the displayed parent, select its `conflictIds`, supply the host event in
 `hostDecisionRef`, and pass the user's `instructions` separately. A change to
 the host task or a selected conflict's source requires a new review. Remaining
-conflicts block confirmation. The child draft exposes the resolve record in
-`PlanReview.decision`. Confirming that child replaces it with a confirm record
-bound to the child's own identity. The host keeps audit references locally.
+conflicts block confirmation. `PlanReview.resolvedBy` records the parent decision
+that produced this draft. Confirming the child sets `PlanReview.decision` for
+the child's own identity and preserves `resolvedBy`.
 
 `isEligible(identity, revision)` checks that exact confirmation. Eligibility means only that the plan is confirmed, **not** that
 network access, installation, credentials, file changes, command execution, review,
@@ -104,8 +104,9 @@ unchanged valid inputs preserve confirmation. A rejected input update also
 invalidates the old confirmation and retains the last accepted inputs.
 Conflicting material must be resolved before confirmation. `revoke(hostDecisionRef)`
 withdraws confirmation and `invalidate(hostDecisionRef)` explicitly invalidates the plan.
-Automatic invalidation clears `review().decision`. A new draft exposes the resolution
-that produced it, or `null` for ordinary revisions. An in-flight response
+Automatic invalidation preserves both audit records and sets the status to
+`invalidated`. Eligibility becomes false. An ordinary new draft starts with both
+records null. An in-flight response
 or reentrant response property cannot overwrite a later input or state change, or
 publish a plan after cancellation. The host is responsible for reporting new
 material and conflicts and supplying genuine user decisions; the model cannot

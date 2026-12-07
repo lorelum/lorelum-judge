@@ -21,10 +21,16 @@ export type PlanningResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: PlanningError };
 
+export type ResolutionDecision = WorkflowDecision & { action: "resolve" };
+export type CurrentDecision = WorkflowDecision & {
+  action: Exclude<WorkflowDecision["action"], "resolve">;
+};
+
 export interface Draft {
   readonly plan: WorkflowPlan;
   readonly identity: Identity;
   readonly reviewedTask: PlanningInputs["task"];
+  readonly resolvedBy: ResolutionDecision | null;
 }
 
 export interface PlanReview {
@@ -33,8 +39,8 @@ export interface PlanReview {
   readonly revision: number;
   readonly acceptanceProposed: boolean;
   readonly status: PlanningStatus;
-  /** The latest host decision. A resolve decision targets the reviewed parent revision. */
-  readonly decision: WorkflowDecision | null;
+  readonly resolvedBy: ResolutionDecision | null;
+  readonly decision: CurrentDecision | null;
   readonly eligible: boolean;
   readonly operationAuthorized: false;
 }
