@@ -387,6 +387,35 @@ describe("planning session", () => {
     expect(next.value.plan.conflicts).toEqual([shape]);
   });
 
+  test("a carried conflict retains withdrawn evidence only in the host review", async () => {
+    const quote = "withdrawn guide text";
+    const conflict = { ...format, description: quote };
+    const session = new PlanningSession("plan1", {
+      task,
+      sources: [...sources, { ...guide, content: quote }],
+    });
+    const first = await generate(session, withConflicts(conflict));
+    if (!first.ok) throw new Error("expected a conflicting draft");
+    expect(
+      session.updateInputs({
+        task,
+        sources: [...sources, { ...guide, content: "", status: "unavailable" }],
+      }).ok,
+    ).toBe(true);
+    const safe = modelFor((plan, request) => {
+      expect(JSON.stringify(request.messages)).not.toContain(quote);
+      return plan;
+    });
+    for (let round = 0; round < 2; round++) {
+      const next = await generate(session, safe);
+      if (!next.ok) throw new Error("expected a revised draft");
+      expect(next.value.plan.conflicts).toEqual([conflict]);
+      expect(session.confirm(next.value.identity, next.value.revision, "event:confirm").ok).toBe(
+        false,
+      );
+    }
+  });
+
   test("a changed source stales only resolutions of conflicts citing it", async () => {
     const { session, options } = await conflictingDraft();
     const updated = { task, sources: [...sources, { ...guide, version: "2" }] };

@@ -67,7 +67,6 @@ export function buildRequest(
           task: inputs.task,
           sources: inputs.sources,
           ...revision.context,
-          knownConflicts: revision.carried,
           resolution: resolvedBy
             ? { planIdentity: resolvedBy.planIdentity, conflictIds: resolvedBy.conflictIds }
             : undefined,
@@ -119,6 +118,7 @@ export function acceptProposal(
       identity: identity.identity,
       reviewedTask: inputs.task,
       resolvedBy: revision.resolvedBy,
+      withheldDescriptions: revision.withheldDescriptions,
     },
   };
 }

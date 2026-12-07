@@ -63,7 +63,7 @@ export class PlanningSession {
     if (!response.ok) return response;
     const proposal = acceptProposal(response.value, this.#id, revision.value, inputs);
     if (!proposal.ok) return proposal;
-    return this.#commit(token, request.signal, proposal.value);
+    return this.#commit(token, signal, proposal.value);
   }
 
   #commit(token: number, signal: AbortSignal, draft: Draft): PlanningResult<PlanReview> {

@@ -31,6 +31,7 @@ export interface Draft {
   readonly identity: Identity;
   readonly reviewedTask: PlanningInputs["task"];
   readonly resolvedBy: ResolutionDecision | null;
+  readonly withheldDescriptions: ReadonlySet<string>;
 }
 
 export interface PlanReview {

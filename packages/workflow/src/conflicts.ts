@@ -13,14 +13,19 @@ import {
   stateError,
 } from "./planning-types.js";
 
+type Conflict = WorkflowPlan["conflicts"][number];
+type ModelConflict = Pick<Conflict, "id" | "sourceIds"> & Partial<Pick<Conflict, "description">>;
+
 export interface RevisionPlan {
   readonly revision: number;
   readonly carried: WorkflowPlan["conflicts"];
   readonly knownIds: ReadonlySet<string>;
   readonly resolvedBy: ResolutionDecision | null;
+  readonly withheldDescriptions: ReadonlySet<string>;
   readonly context: {
     readonly previousPlan?: WorkflowPlan;
-    readonly selectedConflicts?: WorkflowPlan["conflicts"];
+    readonly knownConflicts: readonly ModelConflict[];
+    readonly selectedConflicts?: readonly ModelConflict[];
   };
 }
 
@@ -38,6 +43,9 @@ export function planRevision(
   const knownIds = new Set(conflicts.map((conflict) => conflict.id));
   const sources = new Map(inputs.sources.map((source) => [source.id, source]));
   const sameTask = draft !== null && isDeepStrictEqual(draft.reviewedTask, inputs.task);
+  const reviewedSources = new Map(draft?.plan.sources.map((source) => [source.id, source]));
+  const changedEvidence = (conflict: Conflict) =>
+    conflict.sourceIds.some((id) => !isDeepStrictEqual(reviewedSources.get(id), sources.get(id)));
   let resolvedBy: ResolutionDecision | null = null;
   let selected: Set<string> | undefined;
   if (resolution !== undefined) {
@@ -73,29 +81,44 @@ export function planRevision(
         );
     }
     if (!sameTask) return stateError("Review the updated task before resolving the plan");
-    const reviewedSources = new Map(draft.plan.sources.map((source) => [source.id, source]));
     for (const conflict of conflicts) {
-      if (
-        selected.has(conflict.id) &&
-        conflict.sourceIds.some(
-          (id) => !isDeepStrictEqual(reviewedSources.get(id), sources.get(id)),
-        )
-      )
+      if (selected.has(conflict.id) && changedEvidence(conflict))
         return stateError("Review the updated conflict sources before resolving the plan");
     }
   }
   const carried = conflicts.filter(
     (conflict) => !selected?.has(conflict.id) && conflict.sourceIds.every((id) => sources.has(id)),
   );
-  // Old steps and criteria may quote withdrawn sources, even if the manifest itself is redacted.
-  const context =
-    sameTask && isDeepStrictEqual(draft.plan.sources, inputs.sources)
-      ? { previousPlan: draft.plan }
-      : selected
-        ? { selectedConflicts: conflicts.filter((conflict) => selected.has(conflict.id)) }
-        : {};
+  // A carried description can quote earlier evidence. Preserve it for host review,
+  // but keep it out of every subsequent model request once its basis changes.
+  const withheld = new Set(
+    conflicts
+      .filter((c) => !sameTask || changedEvidence(c) || draft?.withheldDescriptions.has(c.id))
+      .map((c) => c.id),
+  );
+  const forModel = (c: Conflict): ModelConflict =>
+    withheld.has(c.id) ? { id: c.id, sourceIds: c.sourceIds } : c;
+  const previousPlan =
+    sameTask && withheld.size === 0 && isDeepStrictEqual(draft.plan.sources, inputs.sources)
+      ? draft.plan
+      : undefined;
+  const context = {
+    ...(previousPlan ? { previousPlan } : {}),
+    knownConflicts: carried.map(forModel),
+    ...(!previousPlan && selected
+      ? { selectedConflicts: conflicts.filter((c) => selected.has(c.id)).map(forModel) }
+      : {}),
+  };
+  const withheldDescriptions = new Set(carried.filter((c) => withheld.has(c.id)).map((c) => c.id));
   return {
     ok: true,
-    value: { revision: (draft?.plan.revision ?? 0) + 1, carried, knownIds, resolvedBy, context },
+    value: {
+      revision: (draft?.plan.revision ?? 0) + 1,
+      carried,
+      knownIds,
+      resolvedBy,
+      context,
+      withheldDescriptions,
+    },
   };
 }
