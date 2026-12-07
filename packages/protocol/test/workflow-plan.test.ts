@@ -107,6 +107,14 @@ describe("workflow plan", () => {
       value: { task: candidate, sources },
     });
     for (const bad of [
+      { task: candidate, sources: [] },
+      {
+        task: candidate,
+        sources: [
+          { ...source, status: "truncated" },
+          { ...source, id: "s2", status: "unavailable" },
+        ],
+      },
       { task: candidate, sources: {} },
       { task: candidate, sources: [{ ...source, content: "" }] },
       { task: candidate, sources: [{ ...source, kind: "decision" }] },

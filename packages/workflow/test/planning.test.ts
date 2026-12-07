@@ -185,6 +185,29 @@ describe("planning session", () => {
     expect(
       session.confirm(revised.value.identity, revised.value.revision, "event:confirm").ok,
     ).toBe(false);
+    expect((await generate(session, modelFor(), "Shorten the steps")).ok).toBe(false);
+    expect(session.review()?.plan.conflicts).toEqual(revised.value.plan.conflicts);
+    const options = {
+      model: modelFor(),
+      runId: "resolution",
+      signal,
+      instructions: "Use the JSON requirement from s1",
+    };
+    expect(
+      (await session.generate({ ...options, resolvedConflictsOf: first.value.identity })).ok,
+    ).toBe(false);
+    const resolved = await session.generate({
+      ...options,
+      resolvedConflictsOf: revised.value.identity,
+    });
+    if (!resolved.ok)
+      throw new Error("expected a revised draft after explicit conflict resolution");
+    expect(resolved.value.plan.conflicts).toEqual([]);
+    expect(resolved.value.eligible).toBe(false);
+    expect(
+      session.confirm(resolved.value.identity, resolved.value.revision, "event:resolved-confirm")
+        .ok,
+    ).toBe(true);
   });
 
   test("revocation and premise invalidation block eligibility", async () => {
@@ -403,6 +426,27 @@ describe("planning session", () => {
         )
       ).ok,
     ).toBe(false);
+  });
+
+  test("unreadable model envelopes return response errors", async () => {
+    const session = new PlanningSession("plan1", inputs);
+    for (const key of ["kind", "value"]) {
+      const response = Object.defineProperty({ kind: "structured", value: null }, key, {
+        get() {
+          throw new Error("adapter could not decode the response");
+        },
+      }) as ModelResponse;
+      expect(
+        await generate(session, {
+          async generate() {
+            return response;
+          },
+        }),
+      ).toMatchObject({
+        ok: false,
+        error: { kind: "response" },
+      });
+    }
   });
 
   test("accepts valid JSON message proposals", async () => {

@@ -101,6 +101,12 @@ function checkPremises(
       code: "invalid_applicability",
       message: "a candidate task must specify an individual task class",
     });
+  } else if (!sources.some((source) => source.status === "available")) {
+    issues.push({
+      path: "$.sources",
+      code: "schema",
+      message: "proposing acceptance criteria requires an available source",
+    });
   }
   return byId;
 }

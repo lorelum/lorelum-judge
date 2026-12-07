@@ -45,6 +45,8 @@ export interface GeneratePlanOptions {
   readonly runId: string;
   readonly signal: AbortSignal;
   readonly instructions?: string;
+  /** Host resolved all listed conflicts in this exact plan. Supply the user's resolution in instructions. */
+  readonly resolvedConflictsOf?: Identity;
   readonly config?: ModelGenerationConfig;
 }
 
@@ -121,6 +123,15 @@ export class PlanningSession {
     const revision = (this.#plan?.revision ?? 0) + 1;
     const inputs = structuredClone(this.#inputs);
     const previous = this.#plan ? structuredClone(this.#plan) : null;
+    const resolved = options.resolvedConflictsOf;
+    if (
+      resolved !== undefined &&
+      (resolved !== this.#identity || !previous?.conflicts.length || !options.instructions?.trim())
+    ) {
+      return stateError(
+        "Conflict resolution requires the displayed conflicting plan and the user's instructions",
+      );
+    }
     let response: ModelResponse;
     try {
       response = await options.model.generate({
@@ -156,24 +167,29 @@ export class PlanningSession {
       return stateError("Planning inputs or session state changed during generation");
     if (options.signal.aborted) return stateError("Planning request was aborted");
     let value: unknown;
-    if (response.kind === "structured") value = response.value;
-    else if (response.kind === "message") {
-      try {
-        value = JSON.parse(response.content);
-      } catch {
-        return {
-          ok: false,
-          error: { kind: "response", message: "Model response is not valid JSON" },
-        };
+    try {
+      switch (response.kind) {
+        case "structured":
+          value = response.value;
+          break;
+        case "message":
+          value = JSON.parse(response.content);
+          break;
+        default:
+          return {
+            ok: false,
+            error: {
+              kind: "response",
+              message: "Model requested tools in a tool-free planning request",
+            },
+          };
       }
-    } else
+    } catch {
       return {
         ok: false,
-        error: {
-          kind: "response",
-          message: "Model requested tools in a tool-free planning request",
-        },
+        error: { kind: "response", message: "Model response could not be read as a plan" },
       };
+    }
     const validated = validateWorkflowPlan(value);
     if (!validated.ok)
       return { ok: false, error: { kind: "validation", issues: validated.issues } };
@@ -191,6 +207,16 @@ export class PlanningSession {
           message: "Model changed the requested plan identity, revision, task, or sources",
         },
       };
+    }
+    if (
+      resolved === undefined &&
+      previous?.conflicts.some(
+        (known) => !plan.conflicts.some((current) => sameData(known, current)),
+      )
+    ) {
+      return stateError(
+        "Removing a known conflict requires the user's resolution of the displayed plan",
+      );
     }
     const identity = workflowPlanIdentity(plan);
     if (!identity.ok) return { ok: false, error: { kind: "validation", issues: identity.issues } };
