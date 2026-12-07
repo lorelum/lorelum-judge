@@ -1,4 +1,14 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  spyOn,
+  test,
+} from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,6 +18,7 @@ import { setImmediate } from "node:timers/promises";
 import type { ModelPort, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
 import { finalizeExecution } from "../src/execution-finalizer.js";
 import { capturePermissionRecord, captureWorkspaceRecord } from "../src/execution-records.js";
+import * as candidate from "../src/frozen-candidate.js";
 import {
   ControlledExecutionSession,
   closeWorkspaceReview,
@@ -17,6 +28,7 @@ import {
   verificationIdentity,
   workflowCheckEvidenceId,
 } from "../src/index.js";
+import * as workspace from "../src/workspace.js";
 import {
   actionModel,
   confirmedPlan,
@@ -278,6 +290,29 @@ linux("controlled execution", () => {
     ).toBe(true);
   });
 
+  test("excludes failure diff inspection from recorded execution time", async () => {
+    const model = actionModel({ type: "done" });
+    const { session, permission } = fixture;
+    session.authorize(session.propose(permission).identity, model, "decision:diagnostic");
+    const inspect = candidate.collectFailureDiff;
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    const diagnostic = spyOn(candidate, "collectFailureDiff").mockImplementationOnce((...args) => {
+      clock.mockReturnValue(permission.limits.totalTimeMs + 1);
+      return inspect(...args);
+    });
+    try {
+      const result = await implement(model);
+      expect(diagnostic).toHaveBeenCalledTimes(1);
+      expect(result.diff.status).toBe("available");
+      expect(result.status).toBe("failed");
+      expect(result.usage.totalTimeMs).toBe(0);
+      expect(result.records?.execution.usage).toEqual(result.usage);
+    } finally {
+      diagnostic.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
   test("returns the collected diff even when the records cannot be linked", () => {
     const { proposal, workspace, permission } = fixture;
     const captured = captureWorkspaceRecord(workspace);
@@ -296,7 +331,7 @@ linux("controlled execution", () => {
         commands: 0,
         outputBytes: 0,
       },
-      startedAt: performance.now(),
+      cleanupErrors: [],
       observations: [],
       terminal: { status: "failed", reason: "independent verification unavailable" },
       diff,
@@ -442,6 +477,74 @@ linux("execution deadlines", () => {
       },
     };
   }
+
+  test.each([false, true])("settles review before cleanup (rejects: %s)", async (rejectCleanup) => {
+    const { session, permission } = await fixture();
+    const model = actionModel({ type: "done" });
+    const checker = () => ({
+      verdicts: [
+        {
+          schema: "lorelum.judge.verdict/v1",
+          criterionId: "c",
+          verdict: "met",
+          evidenceIds: [workflowCheckEvidenceId("check")],
+        },
+      ],
+    });
+    const configuration: VerificationConfiguration = {
+      checks,
+      review: {
+        input: {
+          definition: llmReview(model).review.input.definition,
+          method: { kind: "program", checker: { id: "checker", version: "1" } },
+        },
+        ports: { checker },
+      },
+    };
+    const proposal = session.propose(
+      { ...permission, verificationIdentity: verificationIdentity(configuration) },
+      configuration,
+    );
+    session.authorize(proposal.identity, model, "decision:cleanup", checker);
+    const close = workspace.closeWorkspaceReview;
+    const clock = spyOn(performance, "now").mockReturnValue(0);
+    const cleanup = spyOn(workspace, "closeWorkspaceReview").mockImplementationOnce(
+      async (review) => {
+        await close(review);
+        clock.mockReturnValue(permission.limits.totalTimeMs + 1);
+        if (rejectCleanup) throw new Error("close rejected");
+      },
+    );
+    try {
+      const result = await session.implement({
+        model,
+        signal: new AbortController().signal,
+        runId: "cleanup",
+        sandbox: {
+          async run() {
+            clock.mockReturnValue(7);
+            return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+          },
+        },
+      });
+      copy = result.workspaceRoot;
+      expect(result.status).toBe("completed");
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(result.evidence?.review?.ok).toBe(true);
+      expect(result.evidence?.stopReason).toBeNull();
+      expect(result.usage.totalTimeMs).toBe(7);
+      expect(result.detailReport?.totalUsage).toEqual(result.usage);
+      expect(result.records?.execution).toMatchObject({ status: "completed", usage: result.usage });
+      if (rejectCleanup) {
+        const diagnostic = "Workspace cleanup failed: close rejected";
+        expect(result.reason).toContain(diagnostic);
+        expect(result.records?.report.unknowns).toContain(diagnostic);
+      }
+    } finally {
+      cleanup.mockRestore();
+      clock.mockRestore();
+    }
+  });
 
   for (const stage of ["implementation", "review"] as const) {
     for (const stop of ["cancelled", "timed_out"] as const) {

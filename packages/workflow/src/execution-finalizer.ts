@@ -26,16 +26,16 @@ export function finalizeExecution(input: {
   terminal: ExecutionTerminal;
   diff: ExecutionDiff;
   comparison?: CandidateComparison;
-  startedAt: number;
+  cleanupErrors: readonly string[];
   usage: ExecutionUsage;
   observations: readonly ExecutionObservation[];
 }): ImplementationResult {
-  const { terminal, diff, usage } = input;
-  const { status, reason } = terminal;
-  usage.totalTimeMs = Math.ceil(performance.now() - input.startedAt);
+  const { terminal, diff, usage, cleanupErrors } = input;
+  const { status } = terminal;
+  const reason = [terminal.reason, ...cleanupErrors].join("; ");
   const evidence =
     status !== "completed" && terminal.evidence
-      ? { ...terminal.evidence, enforcement: "ineligible" as const, stopReason: reason }
+      ? { ...terminal.evidence, enforcement: "ineligible" as const, stopReason: terminal.reason }
       : terminal.evidence;
   const detailReport =
     evidence &&
@@ -69,7 +69,7 @@ export function finalizeExecution(input: {
     "independent checks not completed",
     "review unavailable",
     "gate unavailable",
-    reason,
+    terminal.reason,
   ];
   try {
     const records = createExecutionRecords({
@@ -88,8 +88,11 @@ export function finalizeExecution(input: {
         detailReport?.quality === "pass" || detailReport?.quality === "fail"
           ? detailReport.quality
           : "unknown",
-      unknowns:
-        diff.status === "available" ? unknowns : [...unknowns, `diff unavailable: ${diff.reason}`],
+      unknowns: [
+        ...unknowns,
+        ...cleanupErrors,
+        ...(diff.status === "available" ? [] : [`diff unavailable: ${diff.reason}`]),
+      ],
     });
     return { ...result, records };
   } catch (error) {

@@ -156,3 +156,33 @@ linux("workspace Git index flags", () => {
     }
   });
 });
+
+linux("workspace review lifetime", () => {
+  test("snapshots reviewed bytes after the discovery signal is aborted", async () => {
+    const root = await mkdtemp(join(tmpdir(), "workspace-lifetime-"));
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+      git("init");
+      git("config", "user.email", "test@example.invalid");
+      git("config", "user.name", "Test");
+      await writeFile(join(root, "tracked.txt"), "reviewed\n");
+      git("add", "tracked.txt");
+      git("commit", "-m", "initial");
+      const discovery = new AbortController();
+      const review = await discoverWorkspace(root, [], discovery.signal);
+      try {
+        discovery.abort();
+        const snapshot = await createWorkspaceSnapshot(review, () => {});
+        try {
+          expect(await readFile(join(snapshot.root, "tracked.txt"), "utf8")).toBe("reviewed\n");
+        } finally {
+          await snapshot.remove();
+        }
+      } finally {
+        await closeWorkspaceReview(review);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -19,6 +19,7 @@ const empty = Buffer.alloc(0);
 const loneSurrogate = /[\uD800-\uDFFF]/u;
 
 type Operation = "F" | "D" | "V";
+type SignalScope = "startup" | "lifetime";
 type FileReply = { data: Buffer; mode: number };
 
 class EntryError extends Error {}
@@ -32,23 +33,17 @@ class SourceSession {
   private tail = Promise.resolve();
   private stopped = false;
 
-  constructor(
-    readonly root: string,
-    signal?: AbortSignal,
-  ) {
+  constructor(readonly root: string) {
     this.child = spawn(helper, [root], { stdio: ["pipe", "pipe", "ignore"] });
     this.output = this.child.stdout[Symbol.asyncIterator]();
     const { promise, resolve: closed } = Promise.withResolvers<void>();
     this.closed = promise;
     this.child.once("close", () => {
       this.stopped = true;
-      signal?.removeEventListener("abort", this.stop);
       closed();
     });
     this.child.on("error", this.stop);
     this.child.stdin.on("error", this.stop);
-    signal?.addEventListener("abort", this.stop, { once: true });
-    if (signal?.aborted) this.stop();
   }
 
   readonly stop = (): void => {
@@ -85,7 +80,12 @@ class SourceSession {
     return result!;
   }
 
-  async pin(signal?: AbortSignal): Promise<SafeSourceRoot> {
+  async pin(signal: AbortSignal | undefined, scope: SignalScope): Promise<SafeSourceRoot> {
+    if (signal && scope === "lifetime") {
+      this.child.once("close", () => signal.removeEventListener("abort", this.stop));
+    }
+    signal?.addEventListener("abort", this.stop, { once: true });
+    if (signal?.aborted) this.stop();
     try {
       const hello = await this.take(17);
       signal?.throwIfAborted();
@@ -101,6 +101,8 @@ class SourceSession {
       await this.close();
       signal?.throwIfAborted();
       throw error;
+    } finally {
+      if (scope === "startup") signal?.removeEventListener("abort", this.stop);
     }
   }
 
@@ -181,11 +183,15 @@ function validateRoot(root: string): void {
   }
 }
 
-/** Start one reader for this root's lifetime. Aborting the root signal releases the helper. */
-export async function safeSourceRoot(root: string, signal?: AbortSignal): Promise<SafeSourceRoot> {
+/** By default the signal owns the reader. A startup signal is released once the root is pinned. */
+export async function safeSourceRoot(
+  root: string,
+  signal?: AbortSignal,
+  scope: SignalScope = "lifetime",
+): Promise<SafeSourceRoot> {
   validateRoot(root);
   signal?.throwIfAborted();
-  return new SourceSession(root, signal).pin(signal);
+  return new SourceSession(root).pin(signal, scope);
 }
 
 function sessionFor(root: string, capability: SafeSourceRoot): SourceSession {

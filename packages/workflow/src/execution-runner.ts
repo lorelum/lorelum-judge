@@ -175,13 +175,8 @@ export async function runImplementation(input: {
       budget.guard();
       comparison = await compareCandidate(snapshot.baseline, frozen, budget.guard);
     } finally {
-      try {
-        await frozen?.remove();
-      } finally {
-        await closeWorkspaceReview(input.workspace);
-      }
+      budget.finish();
     }
-    budget.guard();
     terminal =
       evidence.stopReason === null
         ? { status: "completed", reason: "Independent review completed", evidence }
@@ -201,8 +196,19 @@ export async function runImplementation(input: {
       ...(evidence ? { evidence } : {}),
       ...(frozen ? { candidateIdentity: frozen.identity } : {}),
     };
-  } finally {
-    budget.close();
+  }
+  const cleanupErrors: string[] = [];
+  try {
+    await frozen?.remove();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "unknown error";
+    cleanupErrors.push(`Candidate cleanup failed: ${reason}`);
+  }
+  try {
+    await closeWorkspaceReview(input.workspace);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "unknown error";
+    cleanupErrors.push(`Workspace cleanup failed: ${reason}`);
   }
   let diff: ExecutionDiff;
   if (comparison) diff = { status: "available", text: comparison.diff };
@@ -229,6 +235,6 @@ export async function runImplementation(input: {
     ...(comparison ? { comparison } : {}),
     usage: budget.usage,
     observations,
-    startedAt: budget.startedAt,
+    cleanupErrors,
   });
 }

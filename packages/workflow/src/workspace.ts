@@ -166,6 +166,7 @@ async function gitMetadataIdentity(root: string, signal?: AbortSignal): Promise<
  * Discover and hash the real Git working tree. This function does not authorize
  * inclusion, disclosure or execution. Ignored files are included in the review so
  * that the host must explicitly exclude sensitive and unwanted material.
+ * Once discovery succeeds, the review owns the pinned reader until explicitly closed.
  */
 export async function discoverWorkspace(
   root: string,
@@ -177,9 +178,10 @@ export async function discoverWorkspace(
   const absolute = resolve(root);
   if ((await realpath(absolute)) !== absolute)
     throw new Error("Project root must not traverse symbolic links");
-  const rootHandle = await safeSourceRoot(absolute, signal);
+  const rootHandle = await safeSourceRoot(absolute, signal, "startup");
   try {
     const review = await inspectWorkspace(absolute, rootHandle, exclusions, signal);
+    signal?.throwIfAborted();
     sourceRoots.set(review, rootHandle);
     return review;
   } catch (error) {

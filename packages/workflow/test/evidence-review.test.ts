@@ -209,7 +209,7 @@ describe("independent evidence review", () => {
   });
   test("passes actual output and candidate identity to the real judge", async () => {
     const path = "src/résumé.txt";
-    const content = "e\u0301\r\n";
+    const content = `${"字".repeat(40_000)}e\u0301\u1100\u1161\r\n`;
     let seen: ProgramCheckerInput["evidence"] = [];
     const sandbox: SandboxPort = {
       async run(request) {
@@ -243,6 +243,8 @@ describe("independent evidence review", () => {
         },
       },
     });
+    const envelope = seen.find((item) => item.id === workflowCandidateEvidenceId(path));
+    expect(envelope?.text?.length ?? Infinity).toBeLessThan(200_000);
     const view = workflowEvidenceView(seen);
     expect(view.candidate(path)).toEqual({
       evidenceId: workflowCandidateEvidenceId(path),

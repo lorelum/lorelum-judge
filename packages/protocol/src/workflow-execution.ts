@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import canonicalize from "canonicalize";
 import type { WorkflowAuthorization } from "./generated/workflow-authorization.js";
 import type { WorkflowCheckResult } from "./generated/workflow-check-result.js";
 import type { WorkflowCheckSpec } from "./generated/workflow-check-spec.js";
@@ -309,7 +310,8 @@ export function validateWorkflowRecordChain(
       if (!checkIds.has(id))
         issue(issues, "$.authorization.verification.checks", `unknown plan check "${id}"`);
     for (const [i, { spec }] of evidence.value.checks.entries()) {
-      if (!isDeepStrictEqual(configuredChecks.get(spec.id), spec))
+      const approved = configuredChecks.get(spec.id);
+      if (!approved || canonicalize(approved) !== canonicalize(spec))
         issue(
           issues,
           `$.evidence.checks[${i}].spec`,

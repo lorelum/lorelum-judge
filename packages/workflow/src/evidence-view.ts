@@ -32,14 +32,26 @@ export function workflowCheckEvidenceId(id: string): string {
   return `check:${Buffer.from(id).toString("base64url")}`;
 }
 
-// The judge normalizes evidence text to NFC. Escape non-ASCII code units in the JSON envelope
-// so that a checker observes the original path, file content and command output exactly.
+// Preserve exact file bytes after the judge normalizes evidence text to NFC.
+const graphemes = new Intl.Segmenter("und", { granularity: "grapheme" });
 function present(id: string, value: object): EvidenceMaterial {
-  const text = JSON.stringify(value).replace(
-    /[\u0080-\uffff]/g,
-    (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-  return { id, status: "present", text };
+  const json = JSON.stringify(value);
+  if (json === json.normalize("NFC")) return { id, status: "present", text: json };
+  const parts: string[] = [];
+  let offset = 0;
+  for (const { segment, index } of graphemes.segment(json)) {
+    if (segment === segment.normalize("NFC")) continue;
+    parts.push(
+      json.slice(offset, index),
+      segment.replace(
+        /[\u0080-\uffff]/g,
+        (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      ),
+    );
+    offset = index + segment.length;
+  }
+  parts.push(json.slice(offset));
+  return { id, status: "present", text: parts.join("") };
 }
 
 export function candidateMaterial(

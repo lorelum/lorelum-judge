@@ -12,7 +12,7 @@ export class ExecutionBudget {
     commands: 0,
     outputBytes: 0,
   };
-  readonly startedAt = performance.now();
+  readonly #startedAt = performance.now();
   readonly signal: AbortSignal;
   readonly sandbox: SandboxPort;
   readonly #permission: ExecutionPermission;
@@ -79,10 +79,10 @@ export class ExecutionBudget {
   #timeout(message: string): void {
     this.#controller.abort(new DOMException(message, "TimeoutError"));
   }
-  readonly guard = (): void => {
+  readonly guard = (): void => this.#check(performance.now() - this.#startedAt);
+  #check(elapsed: number): void {
     const permission = this.#permission;
-    if (performance.now() - this.startedAt >= permission.limits.totalTimeMs)
-      this.#timeout("Execution time limit exceeded");
+    if (elapsed >= permission.limits.totalTimeMs) this.#timeout("Execution time limit exceeded");
     if (
       this.#external.aborted ||
       Date.now() >= permission.expiresAt ||
@@ -91,7 +91,7 @@ export class ExecutionBudget {
       this.#abort();
     this.signal.throwIfAborted();
     if (this.#budgetFailure) throw this.#budgetFailure;
-  };
+  }
   get remainingOutput(): number {
     return this.#permission.limits.outputBytes - this.usage.outputBytes;
   }
@@ -112,9 +112,12 @@ export class ExecutionBudget {
     }
     this.usage[key] += amount;
   }
-  close(): void {
+  finish(): void {
+    const elapsed = performance.now() - this.#startedAt;
+    this.usage.totalTimeMs = Math.ceil(elapsed);
     clearTimeout(this.#timer);
     this.#unsubscribe();
     this.#external.removeEventListener("abort", this.#abort);
+    this.#check(elapsed);
   }
 }

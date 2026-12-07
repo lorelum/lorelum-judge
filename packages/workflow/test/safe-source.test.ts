@@ -94,10 +94,12 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
     const root = await mkdtemp(join(tmpdir(), "safe-source-cancel-"));
     let pinned: SafeSourceRoot | undefined;
     try {
-      const startup = new AbortController();
-      const opening = safeSourceRoot(root, startup.signal);
-      startup.abort(new Error("cancel startup"));
-      await expect(opening).rejects.toThrow("cancel startup");
+      for (const scope of ["startup", "lifetime"] as const) {
+        const startup = new AbortController();
+        const opening = safeSourceRoot(root, startup.signal, scope);
+        startup.abort(new Error("cancel startup"));
+        await expect(opening).rejects.toThrow("cancel startup");
+      }
 
       await writeFile(join(root, "file"), "contents");
       pinned = await safeSourceRoot(root);
@@ -111,6 +113,20 @@ describe.skipIf(process.platform !== "linux")("openat2 source reader", () => {
       expect((await replies).map((reply) => reply.status)).toEqual(["rejected", "rejected"]);
       await pinned.close();
       await expect(readSafeSource(root, "file", pinned)).rejects.toThrow();
+    } finally {
+      await pinned?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("aborting the root lifetime signal closes an idle pinned reader", async () => {
+    const root = await mkdtemp(join(tmpdir(), "safe-source-lifetime-"));
+    const lifetime = new AbortController();
+    let pinned: SafeSourceRoot | undefined;
+    try {
+      pinned = await safeSourceRoot(root, lifetime.signal);
+      lifetime.abort();
+      await expect(verifySafeSourceRoot(root, pinned)).rejects.toThrow("Closed secure source root");
     } finally {
       await pinned?.close();
       await rm(root, { recursive: true, force: true });

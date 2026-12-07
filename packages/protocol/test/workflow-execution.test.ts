@@ -59,7 +59,7 @@ function id(outcome: { ok: true; identity: string } | { ok: false }): string {
   if (!outcome.ok) throw new Error("invalid test record");
   return outcome.identity;
 }
-function records(decision: "approved" | "denied" = "approved") {
+function records(decision: "approved" | "denied" = "approved", timeoutMs = 100) {
   const workspace = {
     schema: "workflow-workspace/v1",
     sourceIdentity: hash,
@@ -85,7 +85,7 @@ function records(decision: "approved" | "denied" = "approved") {
     cwd: ".",
     version: "1",
     environmentIdentity: hash,
-    timeoutMs: 100,
+    timeoutMs,
     maxOutputBytes: 100,
     readPaths: ["."],
   };
@@ -153,6 +153,12 @@ function checkResult(status: WorkflowCheckResult["status"], exitCode: number | n
 }
 
 describe("workflow execution records", () => {
+  test("validates evidence read back from JSON against the approved numeric limits", () => {
+    const chain = records("approved", -0);
+    const evidence = JSON.parse(JSON.stringify(chain.evidence));
+    expect(validateWorkflowRecordChain({ ...chain, evidence }).ok).toBe(true);
+  });
+
   test("validates linked records and detects changed identities and revisions", () => {
     const r = records();
     expect(validateWorkflowRecordChain(r).ok).toBe(true);
