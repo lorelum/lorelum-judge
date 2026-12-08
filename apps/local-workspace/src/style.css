@@ -167,6 +167,27 @@ body {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.evaluation-report {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.evaluation-report summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--workspace-accent);
+}
+.evaluation-report .result-text {
+  margin-block: 8px;
+  line-height: 1.7;
+}
+.evaluation-report .result-panel {
+  margin: 0;
+  padding: 8px 0 0;
+  border: 0;
+  border-top: 1px solid var(--workspace-line);
+  border-radius: 0;
+}
 .conversation-heading {
   display: flex;
   justify-content: space-between;

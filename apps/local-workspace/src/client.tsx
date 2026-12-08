@@ -8,6 +8,7 @@ import { PromptInput } from "@lorelum/lumen-ui/pro/prompt-input";
 import { LumenProvider } from "@lorelum/lumen-ui/themes";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { readEvaluation } from "./evaluation-reading.js";
 import "./style.css";
 
 type Candidate = {
@@ -337,11 +338,13 @@ function briefFinding(title: string, impact: string): string {
   return heading === effect ? heading : `${heading}：${effect}`;
 }
 
-function analysisMessage(
+function readAnalysis(
   kind: AnalysisKind,
   result: AnalysisResult,
   progress: WorkspaceState["reviewProgress"],
-): string {
+): { summary: string; details?: string } {
+  const report = kind === "evaluation" ? (result.report as CodeEvaluationReport | null) : null;
+  if (report?.result) return readEvaluation(report);
   const recordedIssues = Array.isArray(result.issues) ? result.issues : [];
   const timedOut = recordedIssues.some((issue) => issue?.code === "review_timeout");
   const issues = recordedIssues
@@ -350,11 +353,8 @@ function analysisMessage(
   const status = timedOut
     ? `${analysisLabels[kind]}超时（3 分钟）。`
     : `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
-  const summary: string[] = [];
   if (kind === "evaluation") {
-    const report = result.report as CodeEvaluationReport | null;
-    const findings = report?.result;
-    if (!findings && result.status !== "running") {
+    if (result.status !== "running") {
       const lastModel = progress?.operations?.findLast((call) => call.kind === "model");
       const lastError = progress?.operations?.findLast((call) => call.status === "failed");
       const files = new Set(
@@ -388,62 +388,8 @@ function analysisMessage(
             ? "可以贴出最关心的那段 diff，先审这部分。"
             : "可以稍后重新发送这段代码，再试一次。",
         );
-      return [reason, context.join("")].filter(Boolean).join("\n\n");
+      return { summary: [reason, context.join("")].filter(Boolean).join("\n\n") };
     }
-    const problems = findings?.problems ?? [];
-    const comparison = !!report?.source.comparisons.length;
-    const relevant = comparison
-      ? problems.filter(
-          (item) => item.attribution === "introduced" || item.attribution === "amplified",
-        )
-      : problems;
-    if (findings) {
-      if (relevant.length) {
-        const high = relevant.filter((item) => item.severity === "high").length;
-        summary.push(
-          `${comparison ? "本次改动新增或加重的问题记录" : "已检查范围内的问题记录"}共 ${relevant.length} 项${high ? `，其中 ${high} 项影响较大` : ""}。`,
-        );
-      } else if (comparison) {
-        summary.push("已检查的改动中，暂未确认新增或加重的问题。");
-      } else {
-        summary.push("已检查范围内，没有单独列出的问题。");
-      }
-      if (problems.length > relevant.length)
-        summary.push(`另有 ${problems.length - relevant.length} 项既有或归因待核实的观察。`);
-      const candidates = relevant.length ? relevant : problems;
-      const first =
-        candidates.find((item) => item.severity === "high") ??
-        candidates.find((item) => item.severity === "medium") ??
-        candidates[0];
-      if (first) summary.push(briefFinding(first.title, first.impact));
-      const unmet = findings.verdicts.filter(
-        (item) => item.verdict === "weak" || item.verdict === "unmet",
-      ).length;
-      if (unmet) summary.push(`${unmet} 项标准的判断为薄弱或未满足。`);
-    }
-    if (findings && result.status === "cancelled") summary.unshift("已取消，以下为停止前的结果。");
-    if (result.status === "partial" && report) {
-      const attempt = report.execution?.attempts.at(-1);
-      const limits: string[] = [];
-      if (
-        report.source.omitted.length ||
-        attempt?.evidenceBundle?.items.some(
-          (item) => item.render?.state === "withheld" || item.render?.state === "truncated",
-        )
-      )
-        limits.push("部分材料未进入评价");
-      if (findings?.pending.length) limits.push(`${findings.pending.length} 个疑点待核实`);
-      if (attempt?.issues?.length) limits.push("部分模型判断未通过证据校验");
-      else if (
-        findings?.verdicts.some(
-          (item) => item.verdict === "unknown" || item.verdict === "insufficient",
-        )
-      )
-        limits.push("部分判断缺少证据");
-      if (!limits.length) limits.push("评价有未完成的环节");
-      summary.push(`${limits.join("，")}。`);
-    }
-    if (findings) return summary.join("\n");
   } else {
     const report = result.report as CodeSuggestionReport | null;
     const suggestions = report?.result?.suggestions ?? [];
@@ -451,12 +397,14 @@ function analysisMessage(
       const required = suggestions.filter((item) => item.category === "required").length;
       const first = suggestions.find((item) => item.category === "required") ?? suggestions[0];
       const outcome = `${analysisStatuses[result.status]}。共 ${suggestions.length} 条建议${required ? `，其中 ${required} 条需要处理` : ""}。`;
-      return first ? `${outcome}\n${briefFinding(first.direction, first.impact)}` : outcome;
+      return {
+        summary: first ? `${outcome}\n${briefFinding(first.direction, first.impact)}` : outcome,
+      };
     }
     const firstGap = report?.gaps[0];
     if (firstGap) issues.push(firstGap.message);
   }
-  return [status, ...summary, ...[...new Set(issues)].slice(0, 3)].join("\n\n");
+  return { summary: [status, ...[...new Set(issues)].slice(0, 3)].join("\n\n") };
 }
 
 function reviewDiagnostic(result: AnalysisResult): string {
@@ -524,19 +472,71 @@ function ReviewDiagnostic({ text }: { text: string }) {
   );
 }
 
-function AnalysisDetails({ result }: { result: AnalysisResult }) {
+function ReportDetails({
+  text,
+  title,
+  copyLabel,
+}: {
+  text: string;
+  title: string;
+  copyLabel: string;
+}) {
   const [open, setOpen] = useState(false);
-  if (!result.text) return null;
   return (
     <details className="result-panel" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>查看完整报告与证据</summary>
+      <summary>{title}</summary>
       {open && (
         <>
-          <CopyReportText text={result.text} label="复制完整报告" />
-          <p className="result-text">{result.text}</p>
+          <CopyReportText text={text} label={copyLabel} />
+          <p className="result-text">{text}</p>
         </>
       )}
     </details>
+  );
+}
+
+function AnalysisReply({
+  kind,
+  result,
+  progress,
+}: {
+  kind: AnalysisKind;
+  result: AnalysisResult;
+  progress: ReviewTurn["progress"];
+}) {
+  const { summary, details } = useMemo(
+    () => readAnalysis(kind, result, progress),
+    [kind, result, progress],
+  );
+  return (
+    <>
+      <Message.Content variant="plain" className="message-content">
+        {summary}
+      </Message.Content>
+      {kind === "evaluation" ? (
+        <div className="evaluation-report">
+          {details && (
+            <details>
+              <summary>展开评价依据与检查范围</summary>
+              <p className="result-text">{details}</p>
+            </details>
+          )}
+          <div>
+            <CopyReportText
+              text={details ? `${summary}\n\n${details}` : summary}
+              label="复制评价报告"
+            />
+          </div>
+          {result.text && (
+            <ReportDetails text={result.text} title="查看逐项评价原文" copyLabel="复制评价原文" />
+          )}
+        </div>
+      ) : (
+        result.text && (
+          <ReportDetails text={result.text} title="查看完整报告与证据" copyLabel="复制完整报告" />
+        )
+      )}
+    </>
   );
 }
 
@@ -625,10 +625,7 @@ function ReviewResults({ turn, now }: { turn: ReviewTurn; now: number }) {
         return (
           <Message key={kind} from="assistant" className="chat-message assistant">
             <Message.Header className="message-label">{analysisLabels[kind]}</Message.Header>
-            <Message.Content variant="plain" className="message-content">
-              {analysisMessage(kind, result, turn.progress)}
-            </Message.Content>
-            <AnalysisDetails result={result} />
+            <AnalysisReply kind={kind} result={result} progress={turn.progress} />
             {diagnostic && <ReviewDiagnostic text={diagnostic} />}
           </Message>
         );
