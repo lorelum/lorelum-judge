@@ -515,12 +515,7 @@ function AnalysisReply({
       </Message.Content>
       {kind === "evaluation" ? (
         <div className="evaluation-report">
-          {details && (
-            <details>
-              <summary>展开评价依据与检查范围</summary>
-              <p className="result-text">{details}</p>
-            </details>
-          )}
+          {details && <p className="result-text">{details}</p>}
           <div>
             <CopyReportText
               text={details ? `${summary}\n\n${details}` : summary}
@@ -528,7 +523,11 @@ function AnalysisReply({
             />
           </div>
           {result.text && (
-            <ReportDetails text={result.text} title="查看逐项评价原文" copyLabel="复制评价原文" />
+            <ReportDetails
+              text={result.text}
+              title="查看审查记录（逐项判断与依据）"
+              copyLabel="复制审查记录"
+            />
           )}
         </div>
       ) : (

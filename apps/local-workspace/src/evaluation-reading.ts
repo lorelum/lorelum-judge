@@ -1,13 +1,7 @@
-import type { CodeEvaluationReport, CodeProblem, CodeSourceItem } from "@lorelum/judge-protocol";
+import type { CodeEvaluationReport, CodeProblem } from "@lorelum/judge-protocol";
+import { renderFinding } from "./reading-finding.js";
 
-const attribution = {
-  introduced: "本次改动引入",
-  amplified: "本次改动加重或暴露了原有问题",
-  pre_existing: "改动前已存在",
-  undetermined: "不能确定是否由本次改动引起",
-  not_applicable: "不归因于本次改动",
-} as const;
-
+type Result = NonNullable<CodeEvaluationReport["result"]>;
 const severity = { high: 0, medium: 1, low: 2 } as const;
 const followUp = {
   supported: "已有依据支持这条意见",
@@ -18,168 +12,322 @@ const followUp = {
   persists: "复查时原问题仍存在",
 } as const;
 
-function finding(problem: CodeProblem, comparison: boolean): string {
-  const title = problem.title.trim();
-  const condition = problem.condition.trim();
-  const impact = problem.impact.trim();
-  // Join a dependent “……时。” clause to its recorded consequence, keeping qualifiers like “可能”.
-  const body =
-    condition !== impact && /时[。.]?$/.test(condition)
-      ? `${condition.replace(/[。.]$/, "")}，${impact}`
-      : [...new Set([condition, impact])].filter((part) => part && part !== title).join(" ");
-  return [comparison ? `${attribution[problem.attribution]}：${title}` : title, body]
-    .filter(Boolean)
-    .join("\n");
+const leaf = (path: string) => path.split(/[/\\]/).at(-1) || path;
+
+function namesOf(path: string): string[] {
+  const file = leaf(path);
+  return [path, file, file.replace(/\.[^.]+$/, "")];
 }
 
-function locations(problem: CodeProblem, sources: ReadonlyMap<string, CodeSourceItem>): string {
-  const places = new Set<string>();
-  for (const { itemId, startLine, endLine } of problem.locations) {
-    const source = sources.get(itemId);
-    if (!source) continue;
-    const side = source.side === "old" ? "（修改前）" : source.side === "new" ? "（修改后）" : "";
-    const range = startLine === endLine ? `${startLine}` : `${startLine}–${endLine}`;
-    places.add(`${source.path}:${range}${side}`);
+function mentioned(path: string, words: ReadonlySet<string>): boolean {
+  // Strip one extension only: a mention of “reader” does not identify reader.test.ts.
+  return namesOf(path).some((name) => words.has(name));
+}
+
+function identifiers(text: string): Set<string> {
+  return new Set(text.match(/[\w@/-]+(?:\.[\w@/-]+)*/g) ?? []);
+}
+
+function coverage(report: CodeEvaluationReport, result: Result) {
+  const words = identifiers(
+    [
+      ...result.pending.map((item) => `${item.question} ${item.reason}`),
+      ...result.verdicts
+        .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
+        .map((v) => v.rationale),
+    ].join(" "),
+  );
+  const omitted = [...new Set(report.source.omitted)];
+  const relevant = omitted.filter((path) => mentioned(path, words));
+  const limits: string[] = [];
+  const comparison =
+    report.source.comparisons.length === 1 ? report.source.comparisons[0] : undefined;
+  const names = relevant.length ? relevant : omitted.slice(0, 1);
+  if (names.length) {
+    const labels = names.map((path) => {
+      const name = names.some((other) => other !== path && leaf(other) === leaf(path))
+        ? path
+        : leaf(path);
+      if (!comparison) return name;
+      const versions = report.source.items.filter(
+        (item) => item.path === path && item.role === "target",
+      );
+      const hasOld = versions.some(
+        (s) =>
+          s.side === "old" && (s.version === comparison.base || s.version === comparison.mergeBase),
+      );
+      const hasNew = versions.some((s) => s.side === "new" && s.version === comparison.head);
+      if (
+        !hasNew &&
+        (comparison.addedPaths?.includes(path) ||
+          (hasOld && !comparison.deletedPaths?.includes(path)))
+      )
+        return `${name}（修改后）`;
+      if (
+        !hasOld &&
+        (comparison.deletedPaths?.includes(path) ||
+          (hasNew && !comparison.addedPaths?.includes(path)))
+      )
+        return `${name}（修改前）`;
+      return name;
+    });
+    limits.push(`未取得的材料包括 ${labels.join("、")}。`);
   }
-  return places.size ? `位置：${[...places].join("；")}` : "";
-}
 
-function materialLimit(report: CodeEvaluationReport, sources: ReadonlyMap<string, CodeSourceItem>) {
-  const missing = report.source.omitted[0];
-  if (missing) return `有材料未能取得，例如 ${missing}。`;
+  // A file withheld on one attempt may have been read on another.
   const attempts = report.execution?.attempts;
-  // A different attempt may have inspected the rest of the same file.
-  if (attempts?.length === 1) {
-    for (const entry of attempts[0].evidenceBundle?.items ?? []) {
-      const source = sources.get(entry.id);
-      if (!source || source.role !== "target") continue;
-      if (entry.render?.state === "truncated" || entry.render?.state === "withheld")
-        return `评价时没有看到 ${source.path} 的全部内容。`;
-    }
+  const projection =
+    attempts?.length === 1
+      ? new Map(attempts[0].evidenceBundle?.items.map((item) => [item.id, item.render?.state]))
+      : undefined;
+  const incomplete = report.source.items.filter(
+    (item) =>
+      item.role === "target" &&
+      (!item.complete ||
+        projection?.get(item.id) === "withheld" ||
+        projection?.get(item.id) === "truncated"),
+  );
+  const named = incomplete.filter((item) => mentioned(item.path, words));
+  const partial = named.length ? named : names.length ? [] : incomplete.slice(0, 1);
+  if (partial.length) {
+    const labels = new Set(
+      partial.map(
+        (item) =>
+          `${item.path}${item.side === "old" ? "（修改前）" : item.side === "new" ? "（修改后）" : ""}`,
+      ),
+    );
+    limits.push(`未看到完整内容：${[...labels].join("、")}。`);
   }
-  const fragment = report.source.items.find((item) => item.role === "target" && !item.complete);
-  return fragment ? `这次只取得了 ${fragment.path} 的片段。` : "";
+  return { text: limits.join(""), relevant };
+}
+
+function section(title: string, lines: Iterable<string>): string {
+  const entries = [...new Set(lines)].filter(Boolean);
+  return entries.length ? `${title}\n${entries.map((line) => `• ${line}`).join("\n")}` : "";
 }
 
 /** Reader text for the stored report, independent of the formal renderer and of live session state. */
 export function readEvaluation(report: CodeEvaluationReport): { summary: string; details: string } {
-  const summary: string[] = [];
-  const details: string[] = [];
   const result = report.result;
-  if (report.status === "cancelled") summary.push("评价已取消。");
-  else if (report.status === "failed") {
-    const timedOut = report.issues.some((issue) => issue.code === "timeout");
-    summary.push(timedOut ? "评价超时。" : "评价未完成。");
-  }
-  if (!result) {
-    summary.push("没有形成评价结果，不能据此判断代码有没有问题。");
-    return { summary: summary.join(""), details: "" };
-  }
-  if (summary.length) summary[0] += "以下仅是停止前取得的观察。";
+  const stopped =
+    report.status === "cancelled"
+      ? "评价已取消。"
+      : report.status === "failed"
+        ? report.issues.some((issue) => issue.code === "timeout")
+          ? "评价超时。"
+          : "评价未完成。"
+        : "";
+  if (!result)
+    return { summary: `${stopped}没有形成评价结果，不能据此判断代码有没有问题。`, details: "" };
 
   const comparison = report.source.comparisons.length > 0;
   const sources = new Map(report.source.items.map((item) => [item.id, item]));
-  const isPrimary = (p: CodeProblem) =>
-    !comparison || p.attribution === "introduced" || p.attribution === "amplified";
-  const ordered = [...result.problems].sort(
-    (a, b) =>
-      Number(isPrimary(b)) - Number(isPrimary(a)) || severity[a.severity] - severity[b.severity],
-  );
-  const primary = ordered.find(isPrimary);
-  const independent = new Set(
-    result.summary.filter((s) => !s.problemIds.length).map((s) => s.text.trim()),
-  );
-  for (const p of ordered) {
-    for (const text of [p.title, p.condition, p.impact, p.rationale])
-      independent.delete(text.trim());
+  const changes: CodeProblem[] = [];
+  const other: CodeProblem[] = [];
+  for (const problem of [...result.problems].sort(
+    (a, b) => severity[a.severity] - severity[b.severity],
+  )) {
+    const primary =
+      !comparison || problem.attribution === "introduced" || problem.attribution === "amplified";
+    (primary ? changes : other).push(problem);
   }
+  const scope = coverage(report, result);
+  const unknown = result.verdicts.filter(
+    (v) => v.verdict === "unknown" || v.verdict === "insufficient",
+  );
+  const limited =
+    report.status !== "completed" ||
+    !!scope.text ||
+    result.pending.length > 0 ||
+    unknown.length > 0;
+  const conclusion = limited
+    ? comparison
+      ? "本次审查的证据不足以建议批准这项改动。"
+      : "现有证据不足以对整个评价目标下结论。"
+    : changes.length
+      ? "已审材料中有具体问题，处理建议如下。"
+      : comparison
+        ? "在已检查的改动中，未确认有本次新增或加重的问题。"
+        : "已检查的材料中没有单独列出的具体问题。";
+  const summary = [`结论：${stopped}${conclusion}`];
+  if (stopped) summary[0] += "以下仅是停止前取得的观察。";
+  let freshness = "";
+  if (!report.source.consistent || report.issues.some((issue) => issue.code === "source_changed"))
+    freshness = "来源已变化，结论只对应当时检查的版本。";
+  else if (report.issues.some((issue) => issue.code === "verification_unavailable"))
+    freshness = "未能确认当前版本是否仍与审查时一致。";
 
-  // Pending observations pair the open question with its missing premise. Prefer those to
-  // repeated criterion explanations; do not turn an unknown or insufficient verdict into a finding.
-  const gaps = new Set<string>();
-  const pendingText = new Set<string>();
+  const questions = new Set<string>();
+  const locatedQuestions = new Set<string>();
+  const reviewedScope = new Set<string>();
+  const remainingScope = new Set<string>();
+  const observed = new Set<string>();
+  const concerns = new Set<string>();
+  const used = new Set(
+    result.problems.flatMap((p) =>
+      [p.title, p.condition, p.impact, p.rationale].map((s) => s.trim()),
+    ),
+  );
   for (const pending of result.pending) {
-    const parts = new Set([pending.question.trim(), pending.reason.trim()]);
-    gaps.add([...parts].join(" "));
-    for (const text of parts) pendingText.add(text);
+    const reason = pending.reason.trim();
+    const question = pending.question.trim();
+    used.add(reason);
+    used.add(question);
+    // The scope line already names these files. Keep the question and any further premise.
+    const reasonWords = identifiers(reason);
+    const missing = scope.relevant.filter((path) => mentioned(path, reasonWords));
+    const mentionsMissing = missing.length > 0;
+    const [premise, ...rest] = reason.split(/(?<=[，；。])/);
+    const aliases = new Set(missing.flatMap(namesOf));
+    if (
+      mentionsMissing &&
+      premise &&
+      /^(?:缺少|缺失|未看到|未见|没有看到).+的(?:可见)?实现[，。]?$/.test(premise) &&
+      [...identifiers(premise)].every((word) => aliases.has(word))
+    ) {
+      remainingScope.add([question, rest.join("").trim()].filter(Boolean).join(" "));
+    } else {
+      (mentionsMissing ? locatedQuestions : questions).add(
+        [...new Set([question, reason])].filter(Boolean).join(" "),
+      );
+    }
   }
+  const attributed = new Set(result.problems.map((p) => p.criterionId));
   for (const verdict of result.verdicts) {
     const reason = verdict.rationale?.trim();
-    if (
-      (verdict.verdict === "unknown" || verdict.verdict === "insufficient") &&
-      reason &&
-      !pendingText.has(reason)
-    )
-      gaps.add(reason);
-  }
-  for (const text of pendingText) independent.delete(text);
-  for (const text of gaps) independent.delete(text);
-  const [firstGap, ...remainingGaps] = gaps;
-  if (primary) {
-    summary.push(finding(primary, comparison));
-    details.push(locations(primary, sources));
-  } else {
-    const adverse = result.verdicts.filter((v) => ["unmet", "weak", "worse"].includes(v.verdict));
-    // “Adequate” can record a limited shortcoming, but is not by itself evidence of a defect.
-    const concerns = adverse.length
-      ? adverse
-      : result.verdicts.filter((v) => v.verdict === "adequate");
-    if (comparison) summary.push("在已检查的改动中，未确认有本次新增或加重的问题。");
-    if (concerns.length && !ordered.length) {
-      // A verdict may describe a limitation without establishing a discrete (or newly introduced) defect.
-      const reasons = new Set<string>();
-      for (const verdict of concerns) {
-        const reason =
-          verdict.rationale?.trim() ||
-          result.summary.find((s) => s.criterionIds.includes(verdict.criterionId))?.text.trim();
-        if (reason) {
-          reasons.add(reason);
-          independent.delete(reason);
+    if (!reason || used.has(reason)) continue;
+    if (verdict.verdict === "unknown" || verdict.verdict === "insufficient") {
+      // A shared source list is not proof of a shared doubt. Drop only the repeated
+      // “files were not visible” clause, retaining the substantive uncertainty after it.
+      const words = identifiers(reason);
+      const missing = scope.relevant.filter((p) => mentioned(p, words));
+      const alreadyNamed =
+        missing.length > 0 &&
+        result.pending.some((p) => {
+          const premise = identifiers(p.reason);
+          return (
+            p.criterionId === verdict.criterionId &&
+            missing.every((path) => mentioned(path, premise))
+          );
+        });
+      if (!alreadyNamed) remainingScope.add(reason);
+      else {
+        for (const statement of reason.split(/[；;]/)) {
+          if (
+            /^(?:可见证据|已读材料|已审材料)/.test(statement) &&
+            verdict.evidenceIds.some((id) => sources.has(id))
+          ) {
+            reviewedScope.add(statement);
+            continue;
+          }
+          const [first, ...rest] = statement.split(/(?<=[，。])/);
+          if (
+            first &&
+            /(?:没有显示|未显示|未展示|不可见|没有看到)[。，]?$/.test(first) &&
+            missing.every((path) => mentioned(path, identifiers(first)))
+          ) {
+            if (rest.length) remainingScope.add(rest.join(""));
+          } else remainingScope.add(statement);
         }
       }
-      const [first, ...rest] = reasons;
-      summary.push(
-        first
-          ? `报告没有单独列出具体问题。判断依据：${first}`
-          : "部分要求或标准未得到充分支持，但报告没有单独列出具体问题。",
-      );
-      details.push(...rest);
-    } else if (!ordered.length && !firstGap) {
-      const recorded =
-        independent.values().next().value ||
-        result.verdicts
-          .find((v) => (v.verdict === "met" || v.verdict === "strong") && v.rationale)
-          ?.rationale?.trim();
-      if (recorded) {
-        summary.push(recorded);
-        independent.delete(recorded);
-      } else if (!comparison) summary.push("已检查的材料中没有单独列出的具体问题。");
+    } else if (
+      !attributed.has(verdict.criterionId) &&
+      verdict.evidenceIds.some((id) => sources.has(id))
+    ) {
+      if (["weak", "unmet", "worse"].includes(verdict.verdict)) concerns.add(reason);
+      else {
+        // “Adequate” often combines a concrete observation with a separately recorded open question.
+        const statements = reason.split(/[；;]/);
+        const pending = result.pending.some((item) => item.criterionId === verdict.criterionId);
+        for (const statement of statements) {
+          const gap = /未看到|没有看到|无法确认|未能确认|仍未见/.test(statement);
+          if (gap && pending) {
+            // A rubric label isn't an extra concern. If there are technical identifiers,
+            // check the corresponding question before repeating a known scope limitation.
+            const words = statement.toLowerCase().match(/[a-z][a-z0-9-]+/g);
+            const answeredInQueue =
+              words?.length &&
+              result.pending.some(
+                (item) =>
+                  item.criterionId === verdict.criterionId &&
+                  words.every((word) =>
+                    `${item.question} ${item.reason}`.toLowerCase().includes(word),
+                  ),
+              );
+            if (!answeredInQueue)
+              remainingScope.add(statement.replace(/，属于有限不足[。.]?$/, "。").trim());
+          } else observed.add(statement.trim());
+        }
+      }
     }
+    used.add(reason);
   }
-  if (firstGap) summary.push(`还不能确认：${firstGap}`);
-  const limit = materialLimit(report, sources);
-  if (limit) (firstGap ? details : summary).push(limit);
+  for (const s of result.summary) {
+    const text = s.text.trim();
+    if (
+      !s.problemIds.length &&
+      !s.criterionIds.some((id) => attributed.has(id)) &&
+      s.evidenceIds.some((id) => sources.has(id)) &&
+      !used.has(text)
+    )
+      observed.add(text);
+  }
 
-  for (const problem of ordered) {
-    if (problem !== primary) {
-      const body = [finding(problem, comparison), locations(problem, sources)];
-      details.push(body.filter(Boolean).join("\n"));
+  // When no concrete path was recorded, the first open question explains the scope up front.
+  const firstGap =
+    !scope.text && limited
+      ? (remainingScope.values().next().value ??
+        locatedQuestions.values().next().value ??
+        questions.values().next().value)
+      : undefined;
+  if (firstGap) {
+    remainingScope.delete(firstGap);
+    locatedQuestions.delete(firstGap);
+    questions.delete(firstGap);
+  }
+  const inspected = [...reviewedScope].map((text) => `${text}。`).join("");
+  summary.push(
+    `审查范围：${inspected}${scope.text}${firstGap ? `审查方还需核实：${firstGap} ` : ""}${freshness}本次仅静态阅读，未运行代码或测试。`,
+  );
+  const details: string[] = [];
+  if (changes.length)
+    summary.push(
+      section(
+        comparison ? "本次改动的处理建议" : "发现与处理建议",
+        changes.map((p) => renderFinding(p, sources, comparison)),
+      ),
+    );
+  else if (comparison && limited && other.length)
+    summary.push("在已检查的改动中，未确认有本次新增或加重的问题。");
+  if (concerns.size) summary.push(section("已读材料反映的限制", concerns));
+  if (!changes.length && !concerns.size && !firstGap && !other.length && observed.size) {
+    const first = observed.values().next().value;
+    if (first) {
+      summary.push(`材料中可见：${first}`);
+      observed.delete(first);
     }
   }
-  if (remainingGaps.length) details.push(`其他待核实事项：\n${remainingGaps.join("\n")}`);
-  for (const item of result.followUps) {
-    const origin = sources.get(item.reference)?.path;
-    details.push(`${origin ? `${origin}：` : ""}${followUp[item.outcome]}。${item.rationale}`);
-  }
-  details.push(...independent);
-  if (!report.source.consistent || report.issues.some((issue) => issue.code === "source_changed"))
-    summary.push("来源已变化，以上观察只对应当时检查的版本。");
-  else if (report.issues.some((issue) => issue.code === "verification_unavailable"))
-    summary.push("未能确认当前版本是否仍与审查时一致。");
-  summary.push(
-    report.status === "partial"
-      ? "这次检查不完整，结论只适用于已审阅的材料；没有运行代码或测试。"
-      : "结论只适用于已审阅的材料；没有运行代码或测试。",
+  details.push(section("审查方需补读并核实", [...locatedQuestions, ...questions]));
+  details.push(
+    section(
+      "其他问题（与本次改动的关系见归因）",
+      other.map((p) => renderFinding(p, sources, comparison)),
+    ),
+  );
+  details.push(section("材料中可见（不代表测试已通过）", observed));
+  details.push(section("尚未覆盖，需补审", remainingScope));
+  details.push(
+    section(
+      "既有意见的复查结果",
+      result.followUps.map((item) => {
+        const source = sources.get(item.reference);
+        const reason = item.rationale.trim();
+        const shown =
+          summary.some((text) => text.includes(reason)) ||
+          details.some((text) => text.includes(reason));
+        return `${source ? `${source.path}：` : ""}${followUp[item.outcome]}。${shown ? "" : reason}`;
+      }),
+    ),
   );
   return { summary: summary.join("\n\n"), details: details.filter(Boolean).join("\n\n") };
 }

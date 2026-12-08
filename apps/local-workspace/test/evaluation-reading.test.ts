@@ -96,7 +96,7 @@ function verdict(
   };
 }
 
-test("#272: the answer is a protocol conflict, not a count or a judgment on uninspected ranking code", () => {
+test("historical result leads with the review decision and relevant missing revisions", () => {
   const record = stored({
     problems: [mismatch],
     summary: [
@@ -109,46 +109,88 @@ test("#272: the answer is a protocol conflict, not a count or a judgment on unin
     ],
     verdicts: [
       verdict("maintenance", "weak", "协议状态名不一致会让 runner 出错。"),
-      verdict("behavior", "unknown", "没有看到核心排序逻辑。"),
-      verdict("boundaries", "adequate", "非法 cache root 的路由细节未看到，属于有限不足。"),
+      verdict(
+        "behavior",
+        "unknown",
+        "可见证据主要是规格和协议；query-service、projection、reader 的实现没有显示，无法确认排序顺序。",
+      ),
+      verdict(
+        "boundaries",
+        "adequate",
+        "协议校验五个字段、N/K 和 Profile；非法 cache root 的路由细节仍未看到，属于有限不足。",
+      ),
+      verdict(
+        "security",
+        "adequate",
+        "响应只返回状态和 ID，不回显正文；缓存测试检查输出中不含路径。",
+      ),
+      verdict(
+        "concurrency",
+        "unknown",
+        "测试列出了租约期间 prune 的场景，但未读到 lease 的实现，不能确认并发清理行为。",
+      ),
     ],
     pending: [
       pendingRanking,
       {
         id: "cache-root",
         criterionId: "boundaries",
-        question: "缓存根目录不是绝对路径时，路由会返回什么错误？",
-        reason: "协议只把 EmbeddingError 映射成 runtime_unavailable。",
+        question: "CACHE_ROOT 为相对路径时，路由层会抛出哪类错误？",
+        reason:
+          "协议只把 EmbeddingError 映射成 runtime_unavailable；如果路由抛出普通错误，文档约定就不会成立。",
         evidenceIds: ["protocol"],
       },
       {
         id: "version",
         criterionId: "behavior",
         question: "最终的 SEMANTIC_INDEX_VERSION 是 2 还是 3？",
-        reason: "缺少新版本的 metadata.ts。",
+        reason: "设计写的是 3，可见的旧代码是 2；缺少新 metadata.ts，无法判断旧索引是否会失效。",
         evidenceIds: ["design"],
       },
     ],
   });
+  record.source.omitted = [
+    "src/reader.test.ts",
+    "src/metadata.ts",
+    "src/query-service.ts",
+    "src/projection.ts",
+    "src/reader.ts",
+  ];
+  record.source.items.push({
+    ...source("metadata-old", "src/metadata.ts"),
+    side: "old",
+    version: "base",
+  });
   record.issues.push({ code: "byte_or_file_limit", message: "已取得材料达到数量上限。" });
   const { summary, details } = readEvaluation(record);
-  expect(summary.startsWith(`本次改动引入：${mismatch.title}`)).toBe(true);
+  expect(summary.split("\n")[0]).toContain("证据不足以建议批准");
+  const scope = summary.split("\n\n")[1] ?? "";
+  for (const name of ["query-service.ts", "reader.ts", "projection.ts", "metadata.ts（修改后）"])
+    expect(scope).toContain(name);
+  expect(scope).toContain("规格和协议");
+  expect(scope).not.toContain("reader.test.ts");
+  expect(scope).toContain("未运行代码或测试");
   expect(summary).toContain(
     `status: success 或 status: failure 实现响应解析时，${mismatch.impact}`,
   );
-  expect(summary).toContain(pendingRanking.question);
-  expect(summary).toContain(pendingRanking.reason);
-  expect(summary).toContain("只适用于已审阅的材料；没有运行代码或测试");
-  expect(summary).not.toContain(".md:");
-  expect(details).toContain("design.md:55–63（修改后）");
+  expect(summary).toContain("design.md:55–63");
+  expect(details).toContain("审查方需补读并核实");
+  expect(details.indexOf("SEMANTIC_INDEX_VERSION")).toBeLessThan(details.indexOf("CACHE_ROOT"));
+  expect(details).toContain("无法判断旧索引是否会失效");
+  expect(details).toContain("如果路由抛出普通错误");
   expect(details).toContain("runtime_unavailable");
-  expect(details).toContain("缺少新版本的 metadata.ts");
-  expect(details).not.toContain(mismatch.impact);
+  expect(details).toContain("尚未覆盖，需补审");
+  expect(details).toContain(pendingRanking.question);
+  expect(details).toContain("未读到 lease 的实现");
+  expect(details).toContain("协议校验五个字段、N/K 和 Profile");
+  expect(details).toContain("缓存测试检查输出中不含路径");
   expect(details).not.toContain(pendingRanking.reason);
+  for (const text of [mismatch.title, mismatch.impact, "design.md:55–63"])
+    expect((summary + details).split(text)).toHaveLength(2);
   expect(summary + details).not.toMatch(
     /有限不足|协议状态名不一致会让 runner 出错|byte_or_file_limit|正式投影/,
   );
-  expect(summary).not.toContain("没有看到核心排序逻辑。");
+  expect(summary + details).not.toContain("应由作者补");
   expect(summary + details).not.toContain(mismatch.rationale);
 });
 
@@ -161,6 +203,7 @@ test("expansion retains separate evidence gaps under one criterion and independe
     verdicts: [
       verdict("behavior", "unknown", separateGap),
       verdict("another", "insufficient", pendingRanking.reason),
+      verdict("behavior", "unknown", "reader 的实现没有显示，无法确认超时后是否取消游标。"),
     ],
     summary: [
       { text: independent, problemIds: [], criterionIds: ["security"], evidenceIds: ["protocol"] },
@@ -169,14 +212,13 @@ test("expansion retains separate evidence gaps under one criterion and independe
   });
   record.source.omitted.push("reader.ts", "unread-other.ts");
   const { summary, details } = readEvaluation(record);
-  expect(summary).toContain(pendingRanking.question);
-  expect(summary).toContain(pendingRanking.reason);
+  expect(summary).toContain("未取得的材料包括 reader.ts");
   expect(summary).not.toContain(separateGap);
   expect(details).toContain(separateGap);
-  expect(details).not.toContain(pendingRanking.question);
-  expect(details).not.toContain(pendingRanking.reason);
+  expect(details.split(pendingRanking.question)).toHaveLength(2);
+  expect(details).toContain(pendingRanking.reason);
+  expect(details).toContain("无法确认超时后是否取消游标");
   expect(details).toContain(independent);
-  expect(details).toContain("有材料未能取得，例如 reader.ts");
   expect(details).not.toContain("unread-other.ts");
 });
 
@@ -210,14 +252,15 @@ test("a verdict without a separate finding retains its basis, including uncertai
   const unknown = readEvaluation(
     stored({ verdicts: [verdict("behavior", "unknown", "没有读到查询实现。")] }),
   );
-  expect(unknown.summary).toContain("还不能确认：没有读到查询实现。");
+  expect(unknown.summary).toContain("审查方还需核实：没有读到查询实现。");
   expect(unknown.summary).not.toMatch(/存在不足|存在缺陷/);
 });
 
 test("cancelled and failed runs distinguish no result from retained observations", () => {
   const report = stored({ problems: [mismatch] });
   report.status = "cancelled";
-  expect(readEvaluation(report).summary).toContain("评价已取消。以下仅是停止前取得的观察。");
+  expect(readEvaluation(report).summary).toContain("评价已取消。");
+  expect(readEvaluation(report).summary).toContain("以下仅是停止前取得的观察。");
   expect(readEvaluation(report).summary).toContain(mismatch.impact);
   delete report.result;
   expect(readEvaluation(report).summary).toContain("评价已取消。没有形成评价结果");
@@ -232,6 +275,75 @@ test("without an open question the reader can still see a concrete missing sourc
   report.source.omitted.push("ranking.ts");
   report.source.consistent = false;
   const { summary } = readEvaluation(report);
-  expect(summary).toContain("有材料未能取得，例如 ranking.ts");
+  expect(summary).toContain("未取得的材料包括 ranking.ts");
   expect(summary).toContain("只对应当时检查的版本");
+});
+
+test("unrelated basenames, added and removed files do not imply a missing head revision", () => {
+  const report = stored({
+    pending: [
+      {
+        ...pendingRanking,
+        question: "Which codec does the new decoder use?",
+        reason: "Need packet-codec, old wire.ts and config.ini to compare snapshots.",
+      },
+    ],
+  });
+  report.source.omitted = [
+    "codec.test.ts",
+    "lib/packet-codec.rs",
+    "wire.ts",
+    "config.ini",
+    "other.ini",
+  ];
+  report.source.comparisons = [
+    {
+      kind: "git",
+      source: "project",
+      base: "base",
+      head: "head",
+      addedPaths: ["lib/packet-codec.rs"],
+      deletedPaths: ["wire.ts"],
+    },
+  ];
+  report.source.items.push({
+    ...source("elsewhere", "config.ini"),
+    side: "old",
+    version: "unrelated",
+  });
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain("packet-codec.rs（修改后）");
+  expect(summary).toContain("wire.ts（修改前）");
+  expect(summary).toContain("config.ini");
+  expect(summary).not.toMatch(/other\.ini|config\.ini（修改后）/);
+  expect(details).toContain("Which codec does the new decoder use?");
+});
+
+test("a completed static review retains supported observations, not approval or uncited praise", () => {
+  const report = stored({
+    summary: [
+      {
+        text: "序列化只输出声明的字段。",
+        criterionIds: [],
+        problemIds: [],
+        evidenceIds: ["protocol"],
+      },
+      { text: "所有负载测试都已通过。", criterionIds: [], problemIds: [], evidenceIds: [] },
+    ],
+    followUps: [
+      {
+        id: "follow-up",
+        reference: "protocol",
+        outcome: "conditional",
+        rationale: "只有传入旧格式时才适用。",
+        evidenceIds: ["protocol"],
+      },
+    ],
+  });
+  report.status = "completed";
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain("序列化只输出声明的字段");
+  expect(summary).toContain("未运行代码或测试");
+  expect(summary + details).not.toMatch(/负载测试|建议批准|可以合并/);
+  expect(details).toContain("只有传入旧格式时才适用");
 });

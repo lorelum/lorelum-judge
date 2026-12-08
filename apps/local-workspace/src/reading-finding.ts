@@ -1,0 +1,131 @@
+import type { CodeProblem, CodeSourceItem } from "@lorelum/judge-protocol";
+
+const attribution = {
+  introduced: "本次改动引入",
+  amplified: "本次改动加重或暴露了原有问题",
+  pre_existing: "改动前已存在",
+  undetermined: "不能确定是否由本次改动引起",
+  not_applicable: "不归因于本次改动",
+} as const;
+
+type Citation = { source: CodeSourceItem; place: string; text: string };
+
+// Recognize a narrow, verifiable historical case: an exported discriminated union, matching
+// wire examples and a divergent description of the same field. Never pick a winner by path.
+function contractDirection(problem: CodeProblem, citations: Citation[]): string | undefined {
+  const declaration = /^\s*export\s+type\s+\w+\s*=\s*\|?\s*\{[^{}]*\}(?:\s*\|\s*\{[^{}]*\})+\s*;/m;
+  const contracts = citations.filter(({ text }) => declaration.test(text));
+  const contract = contracts[0];
+  const union = contract?.text.match(declaration)?.[0];
+  if (!union || !contract || contracts.length !== 1 || contract.source.side === "old") return;
+  const fields = new Map<string, Set<string>>();
+  for (const [, field, value] of union.matchAll(
+    /\b(?:readonly\s+)?(\w+)\s*:\s*["']([\w-]+)["']\s*[;,}]/g,
+  )) {
+    if (!field || !value) continue;
+    if (!fields.has(field)) fields.set(field, new Set());
+    fields.get(field)?.add(value);
+  }
+  const directions: string[] = [];
+  for (const [field, values] of fields) {
+    if (values.size < 2) continue;
+    const mentions = new RegExp(`\\b${field}\\b`);
+    if (
+      !mentions.test(
+        [problem.title, problem.rationale, problem.condition, problem.impact].join(" "),
+      )
+    )
+      continue;
+    const examples = new Set<string>();
+    let divergent: Citation | undefined;
+    let ambiguous = false;
+    for (const citation of citations) {
+      if (citation === contract || !mentions.test(citation.text)) continue;
+      const { source, text } = citation;
+      if (
+        source.version !== contract.source.version ||
+        source.side !== contract.source.side ||
+        source.path === contract.source.path
+      ) {
+        ambiguous = true;
+        break;
+      }
+      const wire = new Set(
+        Array.from(text.matchAll(new RegExp(`"${field}"\\s*:\\s*"([\\w-]+)"`, "g")), (m) => m[1]),
+      );
+      const description = new Set(
+        Array.from(
+          text.matchAll(new RegExp(`^\\s*${field}:\\s*([\\w-]+)\\s*$`, "gm")),
+          (m) => m[1],
+        ),
+      );
+      if (wire.size === values.size && [...values].every((v) => wire.has(v)) && !description.size) {
+        examples.add(source.path);
+      } else if (
+        !divergent &&
+        !wire.size &&
+        /\.md$/i.test(source.path) &&
+        description.size === values.size &&
+        [...description].every((v) => v && !values.has(v))
+      ) {
+        divergent = citation;
+      } else {
+        ambiguous = true;
+        break;
+      }
+    }
+    if (examples.size && divergent && !examples.has(divergent.source.path) && !ambiguous) {
+      directions.push(
+        `若保留当前公开类型和响应示例，建议将 ${divergent.place} 的 ${field} 写法对齐为 ${[...values].join(" / ")}。仅凭这处文档差异不能认定运行已失败，也不能据此要求阻塞合并。`,
+      );
+    }
+  }
+  return directions.length === 1 ? directions[0] : undefined;
+}
+
+export function renderFinding(
+  problem: CodeProblem,
+  sources: ReadonlyMap<string, CodeSourceItem>,
+  comparison: boolean,
+): string {
+  const citations: Citation[] = [];
+  for (const { itemId, startLine, endLine } of problem.locations) {
+    const source = sources.get(itemId);
+    if (!source) continue;
+    const range = endLine === startLine ? startLine : `${startLine}–${endLine}`;
+    const place = `${source.path}:${range}${source.side === "old" ? "（修改前）" : ""}`;
+    if (citations.some((c) => c.place === place)) continue;
+    const text =
+      problem.evidenceIds.includes(itemId) &&
+      startLine >= source.startLine &&
+      endLine <= source.endLine
+        ? source.text
+            .split("\n")
+            .slice(startLine - source.startLine, endLine - source.startLine + 1)
+            .join("\n")
+        : "";
+    citations.push({ source, place, text });
+  }
+  const title = problem.title.trim();
+  const parts = new Set([problem.condition.trim(), problem.impact.trim()]);
+  parts.delete(title);
+  const body = [...parts]
+    .filter(Boolean)
+    .join(" ")
+    .replace(/时[。.] /, "时，");
+  const recorded = problem.rationale.match(
+    /(?:^|[。！？]\s*)((?:建议|请先核实|需先确认)[^。！？]+[。！？]?)\s*$/,
+  )?.[1];
+  const action = recorded ?? contractDirection(problem, citations);
+  const places = citations
+    .filter(({ place }) => !action?.includes(place))
+    .map(({ place }) => place);
+  return [
+    comparison ? `${attribution[problem.attribution]}：${title}` : title,
+    body,
+    action,
+    places.length ? `位置：${places.join("；")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
