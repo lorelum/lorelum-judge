@@ -44,9 +44,7 @@ const problem: CodeProblem = {
 
 test("uses cited values and keeps historical guidance conditional", () => {
   const text = renderFinding(problem, sources, true);
-  expect(text).toContain(
-    "若保留当前公开类型和响应示例，建议将 guide.md:10–12 的 mode 写法对齐为 a / b",
-  );
+  expect(text).toContain("按公开类型和响应示例，建议将 guide.md:10–12 的 mode 写法对齐为 a / b");
   expect(text.split("guide.md")).toHaveLength(2);
   expect(text).toContain("改动前已存在");
   expect(text).toContain("可能忽略结果");
@@ -94,6 +92,11 @@ test("requires a recorded conflict about the same response, not unrelated uses o
   expect(renderFinding(problem, requestExample, false)).not.toContain("写法对齐");
   const unrelated = { ...problem, rationale: "公开类型和示例的 mode 一致；调用方的请求编号不符。" };
   expect(renderFinding(unrelated, sources, false)).not.toContain("写法对齐");
+  const distinct = {
+    ...problem,
+    rationale: `${problem.rationale} 此处分别描述 OtherReply 和 PacketReply。`,
+  };
+  expect(renderFinding(distinct, sources, true)).not.toContain("写法对齐");
 });
 
 test("uses original line numbers for CR-only excerpts without reading adjacent text", () => {

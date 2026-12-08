@@ -25,6 +25,12 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
   const contract = contracts[0];
   const union = contract?.text.match(declaration)?.[0];
   if (!union || !contract || contracts.length !== 1 || contract.source.side === "old") return;
+  const namedResponses = new Set(
+    [problem.rationale, ...citations.map((c) => c.text)].flatMap(
+      (text) => text.match(/\b[A-Z]\w*(?:Reply|Response)\b/g) ?? [],
+    ),
+  );
+  if (namedResponses.size !== 1) return;
   const fields = new Map<string, Set<string>>();
   for (const [, field, value] of union.matchAll(
     /\b(?:readonly\s+)?(\w+)\s*:\s*["']([\w-]+)["']\s*[;,}]/g,
@@ -105,7 +111,7 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
     }
     if (examples.size && divergent && !examples.has(divergent.source.path) && !ambiguous) {
       directions.push(
-        `若保留当前公开类型和响应示例，建议将 ${divergent.place} 的 ${field} 写法对齐为 ${[...values].join(" / ")}。`,
+        `如果这些材料描述的是同一响应，按公开类型和响应示例，建议将 ${divergent.place} 的 ${field} 写法对齐为 ${[...values].join(" / ")}。`,
       );
     }
   }

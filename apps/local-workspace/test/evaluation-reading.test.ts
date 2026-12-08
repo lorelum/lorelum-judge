@@ -382,10 +382,40 @@ test("a partial status, a historical omission or an uncited question is not appr
     { ...pendingRanking, question: "What did old.ini contain?", reason: "old.ini was deleted." },
   ];
   expect(readEvaluation(report).summary).not.toContain("批准");
-  result.pending = [{ ...pendingRanking, reason: "new.ini was missing.", evidenceIds: [] }];
+  result.pending = [
+    { ...pendingRanking, reason: "Need the current version of new.ini.", evidenceIds: [] },
+  ];
   expect(readEvaluation(report).summary).not.toContain("批准");
   result.pending = [{ ...pendingRanking, reason: "new.ini was missing.", evidenceIds: ["design"] }];
+  expect(readEvaluation(report).summary).not.toContain("批准");
+  result.pending = [
+    { ...pendingRanking, reason: "Need the current version of new.ini.", evidenceIds: ["design"] },
+  ];
   expect(readEvaluation(report).summary).toContain("证据不足以建议批准");
+});
+
+test("a head citation does not turn a question about the old reader into a head requirement", () => {
+  const report = stored({
+    pending: [
+      {
+        ...pendingRanking,
+        question: "What did the old reader.ts return?",
+        reason:
+          "The current design mentions the old reader.ts but does not specify its return type.",
+        evidenceIds: ["design"],
+      },
+    ],
+  });
+  report.source.omitted = ["src/reader.ts"];
+  report.source.items.push({
+    ...source("reader-base", "src/reader.ts"),
+    side: "old",
+    version: "base",
+  });
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain("reader.ts（修改后）");
+  expect(summary).not.toContain("批准");
+  expect(details).toContain("What did the old reader.ts return?");
 });
 
 test("an adequate verdict can record a second CACHE_ROOT uncertainty under the same criterion", () => {

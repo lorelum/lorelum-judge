@@ -30,10 +30,18 @@ function identifiers(text: string): Set<string> {
 
 function coverage(report: CodeEvaluationReport, result: Result) {
   const unresolved = [
-    ...result.pending.map((p) => ({ text: `${p.question} ${p.reason}`, evidence: p.evidenceIds })),
+    ...result.pending.map((p) => ({
+      text: `${p.question} ${p.reason}`,
+      premise: p.reason,
+      evidence: p.evidenceIds,
+    })),
     ...result.verdicts
       .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
-      .map((v) => ({ text: v.rationale ?? "", evidence: v.evidenceIds })),
+      .map((v) => ({
+        text: v.rationale ?? "",
+        premise: v.rationale ?? "",
+        evidence: v.evidenceIds,
+      })),
   ];
   const words = identifiers(unresolved.map((item) => item.text).join(" "));
   const omitted = [...new Set(report.source.omitted)];
@@ -141,10 +149,16 @@ function coverage(report: CodeEvaluationReport, result: Result) {
       .filter((s) => s.role === "target" && s.side === "new" && s.version === comparison?.head)
       .map((s) => s.id),
   );
-  const uncoveredChange = unresolved.some(({ text, evidence }) => {
+  // The citation can be at head even when the *question* is about the old file. Require
+  // an explicit request for the new version of that file; otherwise report coverage only.
+  const headNames = new Set([...missingHead].flatMap(namesOf));
+  const uncoveredChange = unresolved.some(({ premise, evidence }) => {
     if (!evidence.some((id) => currentEvidence.has(id))) return false;
-    const words = identifiers(text);
-    return [...missingHead].some((path) => mentioned(path, words));
+    const required = premise.matchAll(
+      /(?:(?:缺少|缺失|未取得|未见)\s*(?:新(?:版本)?|当前|修改后)(?:的)?\s*|\b(?:need|missing) (?:the )?(?:new|current|head) (?:version of )?)[`"']?([\w@/-]+(?:\.[\w@/-]+)*)/gi,
+    );
+    for (const [, name] of required) if (name && headNames.has(name)) return true;
+    return false;
   });
   return {
     text: limits.join(""),
