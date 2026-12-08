@@ -13,8 +13,15 @@ type Citation = { source: CodeSourceItem; place: string; text: string };
 // Recognize a narrow, verifiable historical case: an exported discriminated union, matching
 // wire examples and a divergent description of the same field. Never pick a winner by path.
 function contractDirection(problem: CodeProblem, citations: Citation[]): string | undefined {
-  const declaration = /^\s*export\s+type\s+\w+\s*=\s*\|?\s*\{[^{}]*\}(?:\s*\|\s*\{[^{}]*\})+\s*;/m;
-  const contracts = citations.filter(({ text }) => declaration.test(text));
+  // Only connect response examples to a response contract. Identically named fields on a
+  // request, another message or an unspecified object are not evidence of the same API.
+  const response = /响应|回包|\b(?:response|reply|stdout)\b/i;
+  if (!/冲突|不一致|不符|矛盾|mismatch|conflict|disagree/i.test(problem.rationale)) return;
+  const declaration =
+    /^\s*export\s+type\s+\w*(?:Response|Reply)\s*=\s*\|?\s*\{[^{}]*\}(?:\s*\|\s*\{[^{}]*\})+\s*;/m;
+  const contracts = citations.filter(
+    ({ source, text }) => /\.[cm]?tsx?$/i.test(source.path) && declaration.test(text),
+  );
   const contract = contracts[0];
   const union = contract?.text.match(declaration)?.[0];
   if (!union || !contract || contracts.length !== 1 || contract.source.side === "old") return;
@@ -27,12 +34,28 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
     fields.get(field)?.add(value);
   }
   const directions: string[] = [];
+  const claims = problem.rationale.split(/[；;。！？\n]/);
   for (const [field, values] of fields) {
     if (values.size < 2) continue;
     const mentions = new RegExp(`\\b${field}\\b`);
+    // Require the recorded explanation itself to connect each role to its exact quoted
+    // values. Examples that happen to share the same field are not a new finding.
+    const describes = (claim: string, expected: Set<string>) => {
+      const cited = new Set(
+        Array.from(
+          claim.matchAll(new RegExp(`\\b${field}\\s*:\\s*["']?([\\w-]+)`, "g")),
+          (m) => m[1],
+        ),
+      );
+      return cited.size === expected.size && [...expected].every((v) => cited.has(v));
+    };
     if (
-      !mentions.test(
-        [problem.title, problem.rationale, problem.condition, problem.impact].join(" "),
+      !claims.some(
+        (c) =>
+          /类型|type\b/i.test(c) &&
+          /示例|文档|example|guide/i.test(c) &&
+          !/请求|\brequest\b/i.test(c) &&
+          describes(c, values),
       )
     )
       continue;
@@ -43,6 +66,8 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
       if (citation === contract || !mentions.test(citation.text)) continue;
       const { source, text } = citation;
       if (
+        !response.test(text) ||
+        /请求|\brequest\b/i.test(text) ||
         source.version !== contract.source.version ||
         source.side !== contract.source.side ||
         source.path === contract.source.path
@@ -56,7 +81,7 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
       const description = new Set(
         Array.from(
           text.matchAll(new RegExp(`^\\s*${field}:\\s*([\\w-]+)\\s*$`, "gm")),
-          (m) => m[1],
+          (m) => m[1] ?? "",
         ),
       );
       if (wire.size === values.size && [...values].every((v) => wire.has(v)) && !description.size) {
@@ -66,7 +91,11 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
         !wire.size &&
         /\.md$/i.test(source.path) &&
         description.size === values.size &&
-        [...description].every((v) => v && !values.has(v))
+        [...description].every((v) => v && !values.has(v)) &&
+        claims.some(
+          (c) =>
+            response.test(c) && /文档|说明|设计|design|guide/i.test(c) && describes(c, description),
+        )
       ) {
         divergent = citation;
       } else {
@@ -76,7 +105,7 @@ function contractDirection(problem: CodeProblem, citations: Citation[]): string 
     }
     if (examples.size && divergent && !examples.has(divergent.source.path) && !ambiguous) {
       directions.push(
-        `若保留当前公开类型和响应示例，建议将 ${divergent.place} 的 ${field} 写法对齐为 ${[...values].join(" / ")}。仅凭这处文档差异不能认定运行已失败，也不能据此要求阻塞合并。`,
+        `若保留当前公开类型和响应示例，建议将 ${divergent.place} 的 ${field} 写法对齐为 ${[...values].join(" / ")}。`,
       );
     }
   }
@@ -100,7 +129,7 @@ export function renderFinding(
       startLine >= source.startLine &&
       endLine <= source.endLine
         ? source.text
-            .split("\n")
+            .split(/\r\n?|\n/)
             .slice(startLine - source.startLine, endLine - source.startLine + 1)
             .join("\n")
         : "";

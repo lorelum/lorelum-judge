@@ -17,12 +17,12 @@ function item(path: string, text: string): CodeSourceItem {
     provenance: "git",
   };
 }
-const note = item("guide.md", "mode: fast\nmode: slow");
+const note = item("guide.md", "response:\nmode: fast\nmode: slow");
 const type = item(
   "wire.ts",
-  'export type Packet =\n  | {\n readonly mode: "a";\n }\n  | {\n readonly mode: "b";\n };',
+  'export type PacketReply =\n  | {\n readonly mode: "a";\n }\n  | {\n readonly mode: "b";\n };',
 );
-const example = item("sample.md", '{ "mode": "a" }\n{ "mode": "b" }');
+const example = item("sample.md", 'response:\n{ "mode": "a" }\n{ "mode": "b" }');
 const sources = new Map([note, type, example].map((entry) => [entry.id, entry]));
 const problem: CodeProblem = {
   id: "p",
@@ -32,7 +32,8 @@ const problem: CodeProblem = {
   title: "描述不一致",
   condition: "按 mode: fast 或 mode: slow 读取时。",
   impact: "读取方可能忽略结果。",
-  rationale: "说明与接口不符；公开类型和示例使用 mode: a 或 mode: b。",
+  rationale:
+    "设计说明的响应写作 mode: fast 或 mode: slow；公开类型和响应示例使用 mode: a 或 mode: b，二者不符。",
   evidenceIds: [...sources.keys()],
   locations: [...sources.values()].map(({ id, startLine, endLine }) => ({
     itemId: id,
@@ -44,12 +45,12 @@ const problem: CodeProblem = {
 test("uses cited values and keeps historical guidance conditional", () => {
   const text = renderFinding(problem, sources, true);
   expect(text).toContain(
-    "若保留当前公开类型和响应示例，建议将 guide.md:10–11 的 mode 写法对齐为 a / b",
+    "若保留当前公开类型和响应示例，建议将 guide.md:10–12 的 mode 写法对齐为 a / b",
   );
   expect(text.split("guide.md")).toHaveLength(2);
   expect(text).toContain("改动前已存在");
   expect(text).toContain("可能忽略结果");
-  expect(text).toContain("不能据此要求阻塞合并");
+  expect(text).not.toContain("阻塞");
 });
 
 test("uncited declarations and conflicting examples do not establish direction", () => {
@@ -68,7 +69,6 @@ test("additional evidence and duplicate locations do not decide which descriptio
   const extended = {
     ...problem,
     condition: "消费者按说明读取时。",
-    rationale: "接口与示例的 mode 取值相同，设计说明不同。",
     evidenceIds: [...collection.keys()],
     locations: [
       ...problem.locations,
@@ -79,6 +79,37 @@ test("additional evidence and duplicate locations do not decide which descriptio
   expect(renderFinding(extended, collection, false)).toContain("写法对齐");
   collection.set(extra.id, { ...extra, text: 'let mode = "legacy";' });
   expect(renderFinding(extended, collection, false)).not.toContain("写法对齐");
+});
+
+test("requires a recorded conflict about the same response, not unrelated uses of the field", () => {
+  const request = new Map(sources).set(type.id, {
+    ...type,
+    text: type.text.replace("PacketReply", "PacketRequest"),
+  });
+  expect(renderFinding(problem, request, false)).not.toContain("写法对齐");
+  const requestExample = new Map(sources).set(example.id, {
+    ...example,
+    text: example.text.replace("response:", "request:"),
+  });
+  expect(renderFinding(problem, requestExample, false)).not.toContain("写法对齐");
+  const unrelated = { ...problem, rationale: "公开类型和示例的 mode 一致；调用方的请求编号不符。" };
+  expect(renderFinding(unrelated, sources, false)).not.toContain("写法对齐");
+});
+
+test("uses original line numbers for CR-only excerpts without reading adjacent text", () => {
+  const cr = new Map(sources);
+  cr.set(note.id, {
+    ...note,
+    text: `request:\r${note.text.replaceAll("\n", "\r")}\rmode: unrelated`,
+    startLine: 9,
+    endLine: 13,
+  });
+  expect(renderFinding(problem, cr, false)).toContain("建议将 guide.md:10–12");
+  const clipped = {
+    ...problem,
+    locations: problem.locations.map((l) => (l.itemId === note.id ? { ...l, endLine: 11 } : l)),
+  };
+  expect(renderFinding(clipped, cr, false)).not.toContain("写法对齐");
 });
 
 test("keeps the recorded conditional action instead of choosing a side", () => {

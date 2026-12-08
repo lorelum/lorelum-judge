@@ -29,50 +29,81 @@ function identifiers(text: string): Set<string> {
 }
 
 function coverage(report: CodeEvaluationReport, result: Result) {
-  const words = identifiers(
-    [
-      ...result.pending.map((item) => `${item.question} ${item.reason}`),
-      ...result.verdicts
-        .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
-        .map((v) => v.rationale),
-    ].join(" "),
-  );
+  const unresolved = [
+    ...result.pending.map((p) => ({ text: `${p.question} ${p.reason}`, evidence: p.evidenceIds })),
+    ...result.verdicts
+      .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
+      .map((v) => ({ text: v.rationale ?? "", evidence: v.evidenceIds })),
+  ];
+  const words = identifiers(unresolved.map((item) => item.text).join(" "));
   const omitted = [...new Set(report.source.omitted)];
   const relevant = omitted.filter((path) => mentioned(path, words));
   const limits: string[] = [];
   const comparison =
     report.source.comparisons.length === 1 ? report.source.comparisons[0] : undefined;
-  const names = relevant.length ? relevant : omitted.slice(0, 1);
-  if (names.length) {
-    const labels = names.map((path) => {
-      const name = names.some((other) => other !== path && leaf(other) === leaf(path))
-        ? path
-        : leaf(path);
-      if (!comparison) return name;
-      const versions = report.source.items.filter(
-        (item) => item.path === path && item.role === "target",
-      );
-      const hasOld = versions.some(
-        (s) =>
-          s.side === "old" && (s.version === comparison.base || s.version === comparison.mergeBase),
-      );
-      const hasNew = versions.some((s) => s.side === "new" && s.version === comparison.head);
-      if (
-        !hasNew &&
-        (comparison.addedPaths?.includes(path) ||
-          (hasOld && !comparison.deletedPaths?.includes(path)))
-      )
-        return `${name}（修改后）`;
-      if (
-        !hasOld &&
-        (comparison.deletedPaths?.includes(path) ||
-          (hasNew && !comparison.addedPaths?.includes(path)))
-      )
-        return `${name}（修改前）`;
-      return name;
-    });
-    limits.push(`未取得的材料包括 ${labels.join("、")}。`);
+  // Preparation may recover a revision as context after its original target read failed.
+  // Collection is not the same as showing the complete file to the reviewer.
+  const rendered = new Set<string>();
+  for (const attempt of report.execution?.attempts ?? []) {
+    if (attempt.status !== "completed" && attempt.status !== "partial") continue;
+    for (const item of attempt.evidenceBundle?.items ?? []) {
+      if (item.status === "present" && item.render?.state === "rendered") rendered.add(item.id);
+    }
   }
+  const visibleSources = report.source.items.filter((s) => {
+    if ((s.role !== "target" && s.role !== "context") || !s.complete || !rendered.has(s.id))
+      return false;
+    const restriction = report.execution?.shownLines?.[s.id];
+    if (!restriction || !s.endLine) return true;
+    const lines = new Set(restriction);
+    for (let line = s.startLine; line <= s.endLine; line++) if (!lines.has(line)) return false;
+    return true;
+  });
+  const missing = new Set<string>();
+  const priorOmissions = new Set<string>();
+  const missingHead = new Set<string>();
+  const unresolvedPaths = new Set<string>();
+  const names = relevant.length ? relevant : omitted.slice(0, 1);
+  for (const path of names) {
+    const name = names.some((other) => other !== path && leaf(other) === leaf(path))
+      ? path
+      : leaf(path);
+    const versions = report.source.items.filter(
+      (item) => item.path === path && (item.role === "target" || item.role === "context"),
+    );
+    if (!comparison) {
+      if (!versions.length) {
+        missing.add(name);
+        unresolvedPaths.add(path);
+      } else if (!versions.some((item) => visibleSources.includes(item))) priorOmissions.add(name);
+      continue;
+    }
+    const old = versions.filter(
+      (s) =>
+        s.side === "old" && (s.version === comparison.base || s.version === comparison.mergeBase),
+    );
+    const head = versions.filter((s) => s.side === "new" && s.version === comparison.head);
+    const added = comparison.addedPaths?.includes(path);
+    const deleted = comparison.deletedPaths?.includes(path);
+    if (!head.length && (added || (old.length && deleted === false))) {
+      missing.add(`${name}（修改后）`);
+      unresolvedPaths.add(path);
+      missingHead.add(path);
+    } else if (!old.length && (deleted || (head.length && added === false))) {
+      missing.add(`${name}（修改前）`);
+      unresolvedPaths.add(path);
+    } else if (old.length || head.length) {
+      const expected = [...(added ? [] : [old]), ...(deleted ? [] : [head])];
+      if (!expected.every((side) => side.some((item) => visibleSources.includes(item))))
+        priorOmissions.add(name);
+    } else {
+      missing.add(name);
+      unresolvedPaths.add(path);
+    }
+  }
+  if (missing.size) limits.push(`未取得的材料包括 ${[...missing].join("、")}。`);
+  if (priorOmissions.size)
+    limits.push(`采集时曾未取得 ${[...priorOmissions].join("、")}，不能仅据此判断最终覆盖范围。`);
 
   // A file withheld on one attempt may have been read on another.
   const attempts = report.execution?.attempts;
@@ -85,7 +116,10 @@ function coverage(report: CodeEvaluationReport, result: Result) {
       item.role === "target" &&
       (!item.complete ||
         projection?.get(item.id) === "withheld" ||
-        projection?.get(item.id) === "truncated"),
+        projection?.get(item.id) === "truncated") &&
+      !visibleSources.some(
+        (s) => s.path === item.path && s.side === item.side && s.version === item.version,
+      ),
   );
   const named = incomplete.filter((item) => mentioned(item.path, words));
   const partial = named.length ? named : names.length ? [] : incomplete.slice(0, 1);
@@ -98,7 +132,25 @@ function coverage(report: CodeEvaluationReport, result: Result) {
     );
     limits.push(`未看到完整内容：${[...labels].join("、")}。`);
   }
-  return { text: limits.join(""), relevant };
+  for (const item of named) {
+    if (item.side === "new" && item.version === comparison?.head) missingHead.add(item.path);
+  }
+  // A partial run or an unrelated omission is not a recommendation about approval.
+  const currentEvidence = new Set(
+    report.source.items
+      .filter((s) => s.role === "target" && s.side === "new" && s.version === comparison?.head)
+      .map((s) => s.id),
+  );
+  const uncoveredChange = unresolved.some(({ text, evidence }) => {
+    if (!evidence.some((id) => currentEvidence.has(id))) return false;
+    const words = identifiers(text);
+    return [...missingHead].some((path) => mentioned(path, words));
+  });
+  return {
+    text: limits.join(""),
+    relevant: relevant.filter((path) => unresolvedPaths.has(path)),
+    uncoveredChange,
+  };
 }
 
 function section(title: string, lines: Iterable<string>): string {
@@ -140,15 +192,15 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     !!scope.text ||
     result.pending.length > 0 ||
     unknown.length > 0;
-  const conclusion = limited
-    ? comparison
-      ? "本次审查的证据不足以建议批准这项改动。"
-      : "现有证据不足以对整个评价目标下结论。"
-    : changes.length
-      ? "已审材料中有具体问题，处理建议如下。"
-      : comparison
-        ? "在已检查的改动中，未确认有本次新增或加重的问题。"
-        : "已检查的材料中没有单独列出的具体问题。";
+  const conclusion = scope.uncoveredChange
+    ? "待核实的改动尚未审全，本次审查的证据不足以建议批准。"
+    : limited
+      ? "本次审查只形成了局部判断，结论限于已检查的材料。"
+      : changes.length
+        ? "已审材料中有具体问题，处理建议如下。"
+        : comparison
+          ? "在已检查的改动中，未确认有本次新增或加重的问题。"
+          : "已检查的材料中没有单独列出的具体问题。";
   const summary = [`结论：${stopped}${conclusion}`];
   if (stopped) summary[0] += "以下仅是停止前取得的观察。";
   let freshness = "";
@@ -221,10 +273,15 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
             continue;
           }
           const [first, ...rest] = statement.split(/(?<=[，。])/);
+          const aliases = new Set(missing.flatMap(namesOf));
+          const scopeOnly = first
+            ?.replace(/[\w@/-]+(?:\.[\w@/-]+)*/g, (word) => (aliases.has(word) ? "" : word))
+            .replace(/[\s、]/g, "");
           if (
-            first &&
-            /(?:没有显示|未显示|未展示|不可见|没有看到)[。，]?$/.test(first) &&
-            missing.every((path) => mentioned(path, identifiers(first)))
+            scopeOnly &&
+            /^(?:核心)?(?:的(?:最终|实际|可见)?(?:实现|内容))?(?:没有显示|未显示|未展示|不可见|没有看到)[。，]?$/.test(
+              scopeOnly,
+            )
           ) {
             if (rest.length) remainingScope.add(rest.join(""));
           } else remainingScope.add(statement);
@@ -238,38 +295,23 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       else {
         // “Adequate” often combines a concrete observation with a separately recorded open question.
         const statements = reason.split(/[；;]/);
-        const pending = result.pending.some((item) => item.criterionId === verdict.criterionId);
+        const pending = result.pending.filter((item) => item.criterionId === verdict.criterionId);
         for (const statement of statements) {
           const gap = /未看到|没有看到|无法确认|未能确认|仍未见/.test(statement);
-          if (gap && pending) {
-            // A rubric label isn't an extra concern. If there are technical identifiers,
-            // check the corresponding question before repeating a known scope limitation.
-            const words = statement.toLowerCase().match(/[a-z][a-z0-9-]+/g);
-            const answeredInQueue =
-              words?.length &&
-              result.pending.some(
-                (item) =>
-                  item.criterionId === verdict.criterionId &&
-                  words.every((word) =>
-                    `${item.question} ${item.reason}`.toLowerCase().includes(word),
-                  ),
-              );
-            if (!answeredInQueue)
-              remainingScope.add(statement.replace(/，属于有限不足[。.]?$/, "。").trim());
+          if (gap) {
+            const caveat = statement.replace(/，属于有限不足[。.]?$/, "。").trim();
+            if (!pending.some((p) => p.question.trim() === caveat || p.reason.trim() === caveat)) {
+              remainingScope.add(caveat);
+            }
           } else observed.add(statement.trim());
         }
       }
-    }
+    } else continue;
     used.add(reason);
   }
   for (const s of result.summary) {
     const text = s.text.trim();
-    if (
-      !s.problemIds.length &&
-      !s.criterionIds.some((id) => attributed.has(id)) &&
-      s.evidenceIds.some((id) => sources.has(id)) &&
-      !used.has(text)
-    )
+    if (!s.problemIds.length && s.evidenceIds.some((id) => sources.has(id)) && !used.has(text))
       observed.add(text);
   }
 

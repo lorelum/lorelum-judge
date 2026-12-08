@@ -39,7 +39,16 @@ function stored(result: Partial<Result> = {}): CodeEvaluationReport {
       discovered: [],
       omitted: [],
       issues: [],
-      comparisons: [{ source: "PR", kind: "github", base: "base", head: "head" }],
+      comparisons: [
+        {
+          source: "PR",
+          kind: "github",
+          base: "base",
+          head: "head",
+          addedPaths: [],
+          deletedPaths: [],
+        },
+      ],
     },
     preparation: [],
     issues: [],
@@ -201,12 +210,17 @@ test("expansion retains separate evidence gaps under one criterion and independe
     problems: [mismatch],
     pending: [pendingRanking, { ...pendingRanking, id: "repeated" }],
     verdicts: [
-      verdict("behavior", "unknown", separateGap),
+      verdict("performance", "unknown", separateGap),
       verdict("another", "insufficient", pendingRanking.reason),
       verdict("behavior", "unknown", "reader 的实现没有显示，无法确认超时后是否取消游标。"),
     ],
     summary: [
-      { text: independent, problemIds: [], criterionIds: ["security"], evidenceIds: ["protocol"] },
+      {
+        text: independent,
+        problemIds: [],
+        criterionIds: [mismatch.criterionId],
+        evidenceIds: ["protocol"],
+      },
       { text: pendingRanking.reason, problemIds: [], criterionIds: ["behavior"], evidenceIds: [] },
     ],
   });
@@ -346,4 +360,111 @@ test("a completed static review retains supported observations, not approval or 
   expect(summary).toContain("未运行代码或测试");
   expect(summary + details).not.toMatch(/负载测试|建议批准|可以合并/);
   expect(details).toContain("只有传入旧格式时才适用");
+});
+
+test("a partial status, a historical omission or an uncited question is not approval advice", () => {
+  const report = stored({ pending: [] });
+  const result = report.result;
+  if (!result) throw new Error("Missing result fixture");
+  expect(readEvaluation(report).summary).not.toContain("批准");
+  report.source.omitted = ["old.ini", "new.ini"];
+  report.source.comparisons = [
+    {
+      source: "PR",
+      kind: "git",
+      base: "base",
+      head: "head",
+      addedPaths: ["new.ini"],
+      deletedPaths: ["old.ini"],
+    },
+  ];
+  result.pending = [
+    { ...pendingRanking, question: "What did old.ini contain?", reason: "old.ini was deleted." },
+  ];
+  expect(readEvaluation(report).summary).not.toContain("批准");
+  result.pending = [{ ...pendingRanking, reason: "new.ini was missing.", evidenceIds: [] }];
+  expect(readEvaluation(report).summary).not.toContain("批准");
+  result.pending = [{ ...pendingRanking, reason: "new.ini was missing.", evidenceIds: ["design"] }];
+  expect(readEvaluation(report).summary).toContain("证据不足以建议批准");
+});
+
+test("an adequate verdict can record a second CACHE_ROOT uncertainty under the same criterion", () => {
+  const emptyRoot = "仍未看到 CACHE_ROOT 为空时是否拒绝请求。";
+  const relativeRoot = "CACHE_ROOT 为相对路径时返回哪类错误？";
+  const { summary, details } = readEvaluation(
+    stored({
+      pending: [
+        {
+          ...pendingRanking,
+          criterionId: "paths",
+          question: relativeRoot,
+          reason: "记录只包含绝对路径示例。",
+        },
+      ],
+      verdicts: [verdict("paths", "adequate", `可见请求校验。；${emptyRoot}`)],
+    }),
+  );
+  expect(summary + details).toContain(emptyRoot);
+  expect(summary + details).toContain(relativeRoot);
+});
+
+test("preparation can recover the exact omitted revision as context", () => {
+  const path = "src/reader.ts";
+  const report = stored({
+    pending: [
+      {
+        ...pendingRanking,
+        question: "Which format does reader.ts accept?",
+        reason: "Need reader.ts.",
+      },
+    ],
+  });
+  report.source.omitted = [path];
+  report.source.items.push(
+    { ...source("old", path), side: "old", version: "base" },
+    { ...source("recovered", path), role: "context" },
+  );
+  expect(readEvaluation(report).summary).toContain("采集时曾未取得 reader.ts");
+  report.execution = {
+    schema: "lorelum.judge.review-execution/v2",
+    id: "review",
+    inputIdentity: "input",
+    definitionIdentity: "definition",
+    instrumentIdentity: "instrument",
+    sourceIdentity: "snapshot",
+    planIdentity: "plan",
+    plannedCount: 1,
+    instrument: {
+      schema: "lorelum.judge.instrument-profile/v2",
+      method: {
+        kind: "program",
+        checker: { id: "checker" },
+        implementationVersion: "1",
+        resultProtocolVersion: "2",
+        parserVersion: "1",
+        runtime: { name: "test", version: "1" },
+        repetitions: 1,
+      },
+    },
+    attempts: [
+      {
+        id: "first",
+        index: 0,
+        status: "completed",
+        evidenceBundle: {
+          schema: "lorelum.judge.evidence-bundle/v1",
+          items: ["old", "recovered"].map((id) => ({
+            schema: "lorelum.judge.evidence-item/v1",
+            id,
+            status: "present",
+            render: { state: "rendered", originalLength: 1, renderedLength: 1 },
+          })),
+        },
+      },
+    ],
+  };
+  const { summary } = readEvaluation(report);
+  expect(summary).not.toMatch(/未取得|reader\.ts（修改后）|建议批准/);
+  report.source.items.find((s) => s.id === "recovered")!.version = "other";
+  expect(readEvaluation(report).summary).toContain("reader.ts（修改后）");
 });
