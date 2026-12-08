@@ -86,6 +86,35 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       Number(isPrimary(b)) - Number(isPrimary(a)) || severity[a.severity] - severity[b.severity],
   );
   const primary = ordered.find(isPrimary);
+  const independent = new Set(
+    result.summary.filter((s) => !s.problemIds.length).map((s) => s.text.trim()),
+  );
+  for (const p of ordered) {
+    for (const text of [p.title, p.condition, p.impact, p.rationale])
+      independent.delete(text.trim());
+  }
+
+  // Pending observations pair the open question with its missing premise. Prefer those to
+  // repeated criterion explanations; do not turn an unknown or insufficient verdict into a finding.
+  const gaps = new Set<string>();
+  const pendingText = new Set<string>();
+  for (const pending of result.pending) {
+    const parts = new Set([pending.question.trim(), pending.reason.trim()]);
+    gaps.add([...parts].join(" "));
+    for (const text of parts) pendingText.add(text);
+  }
+  for (const verdict of result.verdicts) {
+    const reason = verdict.rationale?.trim();
+    if (
+      (verdict.verdict === "unknown" || verdict.verdict === "insufficient") &&
+      reason &&
+      !pendingText.has(reason)
+    )
+      gaps.add(reason);
+  }
+  for (const text of pendingText) independent.delete(text);
+  for (const text of gaps) independent.delete(text);
+  const [firstGap, ...remainingGaps] = gaps;
   if (primary) {
     summary.push(finding(primary, comparison));
     details.push(locations(primary, sources));
@@ -103,7 +132,10 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
         const reason =
           verdict.rationale?.trim() ||
           result.summary.find((s) => s.criterionIds.includes(verdict.criterionId))?.text.trim();
-        if (reason) reasons.add(reason);
+        if (reason) {
+          reasons.add(reason);
+          independent.delete(reason);
+        }
       }
       const [first, ...rest] = reasons;
       summary.push(
@@ -112,39 +144,21 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
           : "部分要求或标准未得到充分支持，但报告没有单独列出具体问题。",
       );
       details.push(...rest);
-    } else if (!ordered.length) {
+    } else if (!ordered.length && !firstGap) {
       const recorded =
-        result.summary.find((s) => !s.problemIds.length)?.text.trim() ||
+        independent.values().next().value ||
         result.verdicts
           .find((v) => (v.verdict === "met" || v.verdict === "strong") && v.rationale)
           ?.rationale?.trim();
-      if (recorded) summary.push(recorded);
-      else if (!comparison) summary.push("已检查的材料中没有单独列出的具体问题。");
+      if (recorded) {
+        summary.push(recorded);
+        independent.delete(recorded);
+      } else if (!comparison) summary.push("已检查的材料中没有单独列出的具体问题。");
     }
   }
-
-  // Pending observations pair the open question with its missing premise. Prefer those to
-  // repeated criterion explanations; do not turn an unknown or insufficient verdict into a finding.
-  const gaps = new Set<string>();
-  const pendingCriteria = new Set<string>();
-  for (const pending of result.pending) {
-    gaps.add([...new Set([pending.question.trim(), pending.reason.trim()])].join(" "));
-    pendingCriteria.add(pending.criterionId);
-  }
-  for (const verdict of result.verdicts) {
-    if (
-      (verdict.verdict === "unknown" || verdict.verdict === "insufficient") &&
-      !pendingCriteria.has(verdict.criterionId) &&
-      verdict.rationale?.trim()
-    )
-      gaps.add(verdict.rationale.trim());
-  }
-  const [firstGap, ...remainingGaps] = gaps;
   if (firstGap) summary.push(`还不能确认：${firstGap}`);
-  else {
-    const limit = materialLimit(report, sources);
-    if (limit) summary.push(limit);
-  }
+  const limit = materialLimit(report, sources);
+  if (limit) (firstGap ? details : summary).push(limit);
 
   for (const problem of ordered) {
     if (problem !== primary) {
@@ -157,6 +171,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     const origin = sources.get(item.reference)?.path;
     details.push(`${origin ? `${origin}：` : ""}${followUp[item.outcome]}。${item.rationale}`);
   }
+  details.push(...independent);
   if (!report.source.consistent || report.issues.some((issue) => issue.code === "source_changed"))
     summary.push("来源已变化，以上观察只对应当时检查的版本。");
   else if (report.issues.some((issue) => issue.code === "verification_unavailable"))

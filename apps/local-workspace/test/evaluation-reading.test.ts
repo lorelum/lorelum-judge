@@ -146,9 +146,38 @@ test("#272: the answer is a protocol conflict, not a count or a judgment on unin
   expect(details).not.toContain(mismatch.impact);
   expect(details).not.toContain(pendingRanking.reason);
   expect(summary + details).not.toMatch(
-    /有限不足|协议状态名不一致会让 runner 出错|没有看到核心排序逻辑|byte_or_file_limit|正式投影/,
+    /有限不足|协议状态名不一致会让 runner 出错|byte_or_file_limit|正式投影/,
   );
+  expect(summary).not.toContain("没有看到核心排序逻辑。");
   expect(summary + details).not.toContain(mismatch.rationale);
+});
+
+test("expansion retains separate evidence gaps under one criterion and independent conclusions", () => {
+  const separateGap = "还缺少不同索引规模下的查询延迟。";
+  const independent = "已读到的协议只返回状态和 Practice ID，不回显正文。";
+  const record = stored({
+    problems: [mismatch],
+    pending: [pendingRanking, { ...pendingRanking, id: "repeated" }],
+    verdicts: [
+      verdict("behavior", "unknown", separateGap),
+      verdict("another", "insufficient", pendingRanking.reason),
+    ],
+    summary: [
+      { text: independent, problemIds: [], criterionIds: ["security"], evidenceIds: ["protocol"] },
+      { text: pendingRanking.reason, problemIds: [], criterionIds: ["behavior"], evidenceIds: [] },
+    ],
+  });
+  record.source.omitted.push("reader.ts", "unread-other.ts");
+  const { summary, details } = readEvaluation(record);
+  expect(summary).toContain(pendingRanking.question);
+  expect(summary).toContain(pendingRanking.reason);
+  expect(summary).not.toContain(separateGap);
+  expect(details).toContain(separateGap);
+  expect(details).not.toContain(pendingRanking.question);
+  expect(details).not.toContain(pendingRanking.reason);
+  expect(details).toContain(independent);
+  expect(details).toContain("有材料未能取得，例如 reader.ts");
+  expect(details).not.toContain("unread-other.ts");
 });
 
 test("comparison attribution takes precedence over severity and preserves independent problems at one location", () => {

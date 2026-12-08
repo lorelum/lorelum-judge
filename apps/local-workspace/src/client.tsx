@@ -440,7 +440,7 @@ function reviewDiagnostic(result: AnalysisResult): string {
 }
 
 function CopyReportText({ text, label }: { text: string; label: string }) {
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState<{ text: string; message: string } | null>(null);
   return (
     <>
       <Button
@@ -449,15 +449,15 @@ function CopyReportText({ text, label }: { text: string; label: string }) {
         onClick={async () => {
           try {
             await navigator.clipboard.writeText(text);
-            setNotice("已复制");
+            setNotice({ text, message: "已复制" });
           } catch {
-            setNotice("复制失败，可选中文字复制。");
+            setNotice({ text, message: "复制失败，可选中文字复制。" });
           }
         }}
       >
         {label}
       </Button>
-      <span role="status">{notice}</span>
+      <span role="status">{notice?.text === text ? notice.message : ""}</span>
     </>
   );
 }
