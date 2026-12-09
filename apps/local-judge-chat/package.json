@@ -1,0 +1,37 @@
+{
+  "name": "@lorelum/judge-local-chat",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.2",
+  "scripts": {
+    "build": "vite build",
+    "start": "bun run src/main.ts",
+    "prepare:lumen": "bun run scripts/prepare-lumen.ts",
+    "typecheck": "tsc --noEmit",
+    "validate": "biome check . && bun run typecheck && bun test && bun run build"
+  },
+  "dependencies": {
+    "@lorelum/judge": "file:../../packages/judge",
+    "@lorelum/judge-protocol": "file:../../packages/protocol",
+    "@lorelum/judge-runtime": "file:../../packages/runtime",
+    "@lorelum/provider-openai-compatible": "file:../../packages/provider-openai-compatible",
+    "@lorelum/lumen-ui": "file:.lumen-cache/lumen-ui-package",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.14",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/bun": "1.4.2",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "7.0.2",
+    "vite": "8.3.4"
+  },
+  "overrides": {
+    "@lorelum/judge-protocol": "file:../../packages/protocol",
+    "@lorelum/judge-runtime": "file:../../packages/runtime"
+  }
+}

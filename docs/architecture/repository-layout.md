@@ -30,6 +30,13 @@ protocol and runtime. Neither package type may leak SDK types into public
 contracts. The first provider is `@lorelum/provider-openai-compatible`, a
 non-streaming Chat Completions text transport with no judge dependency.
 
+`apps/` contains end-user applications. `apps/local-judge-chat` owns the
+loopback HTTP host and uses LumenUI for its theme, messages, composer and
+controls. The app has a separate installation and build so core validation
+works without access to the private UI repository. The dependency checker
+verifies that the app's `file:` links point to the intended core packages and
+that imports use public entry points. Core packages do not depend on apps.
+
 ## Package Responsibilities
 
 ### Protocol

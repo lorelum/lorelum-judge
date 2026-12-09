@@ -1,0 +1,3 @@
+[test]
+# Optional apps have separate dependency trees and validation commands.
+pathIgnorePatterns = ["**/apps/**"]

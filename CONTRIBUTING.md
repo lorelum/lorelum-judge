@@ -2,7 +2,7 @@
 
 ## 开发环境
 
-仓库使用 Bun 1.4.2 和 Node 22.21.0（`check:dist` 在 Node ESM 下加载构建产物），并在根目录提供唯一验证入口：
+仓库使用 Bun 1.4.2 和 Node 22.21.0（`check:dist` 在 Node ESM 下加载构建产物）。核心包在根目录安装和验证，无需私有仓库凭据：
 
 ```sh
 bun install --frozen-lockfile
@@ -14,6 +14,9 @@ CI 在一次性托管 runner 上允许非特权用户命名空间，并仅在私
 遮蔽 runner 提供的 `/usr/local`，避免其中可写文件进入沙箱工具链。验证以非 root 用户运行，
 不跳过隔离测试。这些 CI 设置不适用于运行不可信任务；本地 Linux 验证仍需满足 adapter 文档中的
 内核和工具链要求。
+
+[本地对话页](apps/local-judge-chat/README.md)独立安装和验证。其独立 CI 检查使用只读
+`LUMEN_UI_READ_TOKEN`，不在 fork PR 上运行，也不是核心合并检查。
 
 ## 协作语言
 
