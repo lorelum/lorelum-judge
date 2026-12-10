@@ -1,25 +1,19 @@
 import { readFile } from "node:fs/promises";
 import { byteIdentity, type WorkflowPlan } from "@lorelum/judge-protocol";
-import { type ModelRequest, type ModelResponse, withAttemptBoundary } from "@lorelum/judge-runtime";
 import { writeAuthorizedFile } from "./controlled-write.js";
-import type {
-  ExecutionObservation,
-  ExecutionPermission,
-  ImplementationOptions,
-} from "./execution.js";
-import type { ExecutionBudget } from "./execution-budget.js";
-import type { ExecutionTrace } from "./execution-events.js";
+import type { ExecutionObservation, ExecutionPermission } from "./execution.js";
+import type { ExecutionDispatch } from "./execution-dispatch.js";
 import { checkedPath } from "./execution-paths.js";
 
 export async function runActions(
   root: string,
   plan: WorkflowPlan,
   permission: ExecutionPermission,
-  options: ImplementationOptions,
-  budget: ExecutionBudget,
+  runId: string,
+  dispatch: ExecutionDispatch,
   observations: ExecutionObservation[],
-  trace?: ExecutionTrace,
 ) {
+  const { budget } = dispatch;
   const { guard, signal } = budget;
   for (;;) {
     const prompt = JSON.stringify({
@@ -29,20 +23,13 @@ export async function runActions(
         "Return JSON action: {type:'read',path}, {type:'write',path,expectedIdentity,content}, {type:'command',index}, or {type:'done'}. Writes require the sha256 identity of the old bytes, or null for a new file. Commands are selected only by index from the host-approved list.",
       commands: permission.commands,
     });
-    guard();
-    const request: ModelRequest = {
-      runId: options.runId,
+    const response = await dispatch.model({
+      runId,
       stepIndex: budget.usage.modelCalls,
       signal,
       tools: [],
       messages: [{ role: "user", content: prompt }],
-    };
-    let response: ModelResponse;
-    if (trace) response = await trace.model(options.model, request);
-    else {
-      budget.charge("modelCalls", 1);
-      response = await withAttemptBoundary(options.model.generate(request), signal);
-    }
+    });
     guard();
     const raw =
       response.kind === "structured"
@@ -57,7 +44,7 @@ export async function runActions(
     budget.charge("actions", 1);
     const item = action as Record<string, unknown>;
     if (item.type === "done") return;
-    trace?.proposeAction(item);
+    dispatch.proposeAction(item);
     if (item.type === "read") {
       if (
         typeof item.path !== "string" ||
@@ -65,9 +52,9 @@ export async function runActions(
         !permission.disclosures.includes("file-content")
       )
         throw new Error("Read or disclosure not authorized");
-      trace?.allowAction();
+      dispatch.allowAction();
       const resolving = checkedPath(root, item.path, false);
-      trace?.startAction();
+      dispatch.startAction();
       const file = await resolving;
       guard();
       const data = await readFile(file);
@@ -78,7 +65,7 @@ export async function runActions(
         identity: byteIdentity(data),
         content: new TextDecoder("utf-8", { fatal: true }).decode(data),
       });
-      trace?.finishAction("completed");
+      dispatch.finishAction("completed");
     } else if (item.type === "write") {
       if (
         typeof item.path !== "string" ||
@@ -87,10 +74,10 @@ export async function runActions(
         !(typeof item.expectedIdentity === "string" || item.expectedIdentity === null)
       )
         throw new Error("Write not authorized");
-      trace?.allowAction();
+      dispatch.allowAction();
       const path = item.path;
       const resolving = checkedPath(root, path, true);
-      trace?.startAction();
+      dispatch.startAction();
       const file = await resolving;
       const content = Buffer.from(item.content, "utf8");
       await writeAuthorizedFile({
@@ -103,7 +90,7 @@ export async function runActions(
       });
       guard();
       observations.push({ type: "write", path: item.path, identity: byteIdentity(content) });
-      trace?.finishAction("completed");
+      dispatch.finishAction("completed");
     } else if (item.type === "command") {
       if (
         typeof item.index !== "number" ||
@@ -113,10 +100,8 @@ export async function runActions(
         throw new Error("Command or disclosure not authorized");
       const command = permission.commands[item.index];
       if (!command) throw new Error("Command not authorized");
-      if (trace) {
-        budget.checkCommandBudget(budget.remainingOutput);
-        trace.allowAction();
-      }
+      budget.checkCommandBudget(budget.remainingOutput);
+      dispatch.allowAction();
       const result = await budget.runCommand(
         {
           ...command,
@@ -126,10 +111,10 @@ export async function runActions(
           maxOutputBytes: budget.remainingOutput,
           signal,
         },
-        trace ? () => trace.startAction() : undefined,
+        () => dispatch.startAction(),
       );
       observations.push({ type: "command", index: item.index, ...result });
-      trace?.finishAction(
+      dispatch.finishAction(
         result.status === "exited"
           ? result.exitCode === 0
             ? "completed"

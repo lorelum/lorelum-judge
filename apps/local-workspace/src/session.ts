@@ -2,18 +2,17 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { release } from "node:os";
+import { isAbsolute } from "node:path";
 import {
   collectCodeSources,
   type EvaluateCodeResult,
   evaluateCode,
-  type GenerateCodeSuggestionsResult,
   generateCodeSuggestions,
   type ProgramChecker,
 } from "@lorelum/judge";
 import type { CodeEvaluationReport, CodeSuggestionReport } from "@lorelum/judge-protocol";
 import {
   codeEvaluationReportIdentity,
-  type Identity,
   identityOf,
   validateWorkflowDecision,
   validateWorkflowSessionEvent,
@@ -27,19 +26,15 @@ import {
   type ModelRequest,
 } from "@lorelum/judge-runtime";
 import {
-  ControlledExecutionSession,
   closeWorkspaceReview,
   discoverWorkspace,
   type ExecutionPermission,
-  type ExecutionProposal,
   type ImplementationResult,
-  type PlanningInputs,
+  type PlanningResult,
   PlanningSession,
   planningModelMessages,
   type VerificationConfiguration,
   verificationIdentity,
-  type WorkspaceCandidateReview,
-  type WorkspaceExclusion,
   workflowCandidateEvidenceId,
   workflowCheckEvidenceId,
   workflowEvidenceView,
@@ -52,21 +47,37 @@ import {
   ProviderTransportError,
 } from "@lorelum/provider-openai-compatible";
 import { createBubblewrapSandbox } from "@lorelum/runtime-bubblewrap";
+import { ExecutionOwnership } from "./execution-ownership.js";
 import { createConfiguredModel, createOfflineModel } from "./model.js";
 import type { TaskRun } from "./task-stop.js";
+import { decodeWorkspaceCommand, type WorkspaceCommand } from "./workspace-actions.js";
+import {
+  type ActionResult,
+  type AnalysisResult,
+  type ChatMessage,
+  type OrdinaryTurn as ChatTurn,
+  type ExecutionResultView,
+  type ExecutionReviewStatus,
+  type ReviewOperation,
+  type ReviewProgress,
+  type ReviewTurn,
+  WorkspaceRejection,
+  type WorkspaceState,
+} from "./workspace-contract.js";
+import {
+  checkedBearerKey,
+  containsSecret,
+  projectWorkspaceState,
+  refuseCredentialDisclosure,
+  secretMask,
+} from "./workspace-projection.js";
 
 type HostModel = {
   readonly endpoint: string;
   readonly apiKey?: string;
   readonly config: ModelGenerationConfig;
 };
-type PendingDisclosure = {
-  readonly identity: Identity;
-  readonly instructions: string;
-  readonly resolution?: WorkflowDecision;
-  readonly request: unknown;
-  readonly recipient: string;
-  readonly mode: string;
+type PendingDisclosure = Omit<NonNullable<WorkspaceState["disclosure"]>, "authorized"> & {
   requestId: string | null;
 };
 type ConfiguredSelection = {
@@ -87,27 +98,13 @@ type ModelSelection =
       readonly config?: never;
       readonly offline: { readonly targetPath: string; readonly replacement: string };
     };
-type ChatMessage = { readonly role: "user" | "assistant"; readonly content: string };
 const CONNECTION_TEST_MESSAGE = "连接检查：请回复“连接成功”。";
 const MAX_ACTION_HISTORY = 200;
-const MAX_PREVIOUS_RESULTS = 8;
-const MAX_CANDIDATE_AGE_MS = 60 * 60 * 1000;
 
-function chatMessages(value: unknown): ChatMessage[] {
-  if (!Array.isArray(value) || value.length === 0)
-    throw new Error("Chat messages must be a nonempty array");
-  const messages: ChatMessage[] = value.map((entry: unknown) => {
-    const message = object(entry);
-    if (
-      (message.role !== "user" && message.role !== "assistant") ||
-      typeof message.content !== "string" ||
-      !message.content.trim() ||
-      Object.keys(message).some((key) => key !== "role" && key !== "content")
-    )
-      throw new Error("Invalid chat message");
-    return { role: message.role, content: message.content };
-  });
-  if (messages.at(-1)?.role !== "user") throw new Error("Chat must end with a user message");
+function chatMessages(messages: readonly ChatMessage[]): readonly ChatMessage[] {
+  if (!messages.length) throw new WorkspaceRejection("Chat messages must be a nonempty array");
+  if (messages.at(-1)?.role !== "user")
+    throw new WorkspaceRejection("Chat must end with a user message");
   return messages;
 }
 
@@ -149,65 +146,16 @@ function chatFailureMessage(error: unknown): string {
   }
 }
 
-type ChatDisclosure = {
-  readonly identity: string;
-  readonly recipient: string;
-  readonly mode: "configured";
-  readonly request: {
-    readonly messages: readonly ChatMessage[];
-    readonly config: ModelGenerationConfig;
-  };
+type ChatDisclosure = Omit<NonNullable<WorkspaceState["chatDisclosure"]>, "authorized"> & {
   requestId: string | null;
 };
-type ExecutionDisclosure = {
-  readonly identity: string;
-  readonly recipient: string;
-  readonly request: { readonly messages: unknown; readonly config: ModelGenerationConfig };
-  readonly decide: (allowed: boolean) => void;
-  readonly expiresAt: number;
-};
-type ReviewState = {
-  status: "idle" | "running" | "completed" | "partial" | "failed" | "cancelled";
-  report: unknown | null;
-  text: string | null;
-  issues: unknown | null;
-};
-const emptyReview = (): ReviewState => ({ status: "idle", report: null, text: null, issues: null });
-const emptyEvaluation = () => ({ ...emptyReview(), identity: null as Identity | null });
-type ReviewOperation = {
-  id: number;
-  kind: "github" | "model";
-  label: string;
-  startedAt: number;
-  durationMs?: number;
-  status: "running" | "completed" | "failed" | "cancelled";
-  httpStatus?: number;
-};
-type ReviewProgress = {
-  startedAt: number;
-  githubRequests: number;
-  githubPending: number;
-  modelRequests: number;
-  modelPending: boolean;
-  operations: ReviewOperation[];
-  endedAt?: number;
-};
-type ReviewTurn = {
-  id: string;
-  userText: string;
-  kind: "evaluation" | "suggestions";
-  progress: ReviewProgress;
-  evaluation: ReviewState | null;
-  suggestions: ReviewState | null;
-};
-type ChatTurn = {
-  id: string;
-  selectionId: string;
-  userText: string;
-  reply: string | null;
-  status: "running" | "completed" | "failed" | "cancelled";
-  progress: ReviewProgress;
-};
+const emptyReview = <T = never>(): AnalysisResult<T> => ({
+  status: "idle",
+  report: null,
+  text: null,
+  issues: null,
+});
+const emptyEvaluation = (): WorkspaceState["evaluation"] => ({ ...emptyReview(), identity: null });
 function newProgress(): ReviewProgress {
   return {
     startedAt: Date.now(),
@@ -239,7 +187,7 @@ type ActiveReview = {
   modelIssue?: { code: string; message: string };
 };
 
-function skippedSuggestions(cancelled: boolean): ReviewState {
+function skippedSuggestions(cancelled: boolean): AnalysisResult<CodeSuggestionReport> {
   return {
     ...emptyReview(),
     status: cancelled ? "cancelled" : "failed",
@@ -254,243 +202,21 @@ function skippedSuggestions(cancelled: boolean): ReviewState {
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("Expected a JSON object");
+    throw new WorkspaceRejection("Expected a JSON object");
   return value as Record<string, unknown>;
 }
-function text(value: unknown, name: string): string {
-  if (typeof value !== "string" || !value.trim())
-    throw new Error(`${name} must be a nonempty string`);
+function pathText(value: string): string {
+  if (!value.length) throw new WorkspaceRejection("A nonempty path is required");
+  if (!value.isWellFormed() || value.includes("\0"))
+    throw new WorkspaceRejection("Invalid path encoding");
+  if (/[\r\n]/.test(value)) throw new WorkspaceRejection("Project paths must not contain CR or LF");
   return value;
 }
-function pathText(value: unknown): string {
-  if (typeof value !== "string" || !value.length) throw new Error("A nonempty path is required");
-  if (!value.isWellFormed() || value.includes("\0")) throw new Error("Invalid path encoding");
-  if (/[\r\n]/.test(value)) throw new Error("Project paths must not contain CR or LF");
-  return value;
-}
-function approvalRequestId(data: Record<string, unknown>): string {
+function approvalRequestId(data: { identity: string; requestId: string }): string {
   const { requestId } = data;
-  if (
-    typeof requestId !== "string" ||
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId) ||
-    requestId === data.identity
-  )
-    throw new Error("Invalid approval request ID");
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(requestId) || requestId === data.identity)
+    throw new WorkspaceRejection("Invalid approval request ID");
   return requestId;
-}
-
-function disclosureSnapshot(pending: PendingDisclosure | ChatDisclosure | undefined) {
-  if (!pending) return null;
-  const { requestId, ...preview } = pending;
-  return { ...preview, authorized: requestId !== null };
-}
-
-const PROTOCOL_FIELDS = [
-  "model",
-  "sessionId",
-  "sequence",
-  "workspace",
-  "diagnostics",
-  "plan",
-  "disclosure",
-  "chat",
-  "chatDisclosure",
-  "execution",
-  "executionDisclosure",
-  "evaluation",
-  "suggestions",
-  "reviewProgress",
-  "reviewTurns",
-  "chatTurns",
-  "userText",
-  "progress",
-  "reply",
-  "conflictIds",
-  "resolution",
-  "hostDecisionRef",
-  "planningRunning",
-  "activeRuns",
-  "planning",
-  "requestId",
-  "operations",
-  "endedAt",
-  "httpStatus",
-  "label",
-  "startedAt",
-  "githubRequests",
-  "githubPending",
-  "modelRequests",
-  "modelPending",
-  "issues",
-  "status",
-  "recipient",
-  "selectionId",
-  "config",
-  "identity",
-  "request",
-  "messages",
-  "role",
-  "content",
-  "authorized",
-  "result",
-  "proposal",
-  "error",
-  "path",
-  "origin",
-  "exclusionReason",
-  "mode",
-  "size",
-  "revision",
-  "eligible",
-  "acceptanceProposed",
-  "goal",
-  "scope",
-  "task",
-  "acceptance",
-  "id",
-  "text",
-  "source",
-  "ref",
-  "steps",
-  "description",
-  "acceptanceIds",
-  "checks",
-  "spec",
-  "nonGoals",
-  "missing",
-  "conflicts",
-  "sourceIds",
-  "root",
-  "gitIdentity",
-  "candidates",
-  "temperature",
-  "topP",
-  "maxTokens",
-  "seed",
-  "permission",
-  "verification",
-  "reason",
-  "workspaceRoot",
-  "evidence",
-  "candidateIdentity",
-  "review",
-  "reviewStatus",
-  "stopReason",
-  "completeness",
-  "report",
-  "diff",
-  "diffUnavailable",
-  "quality",
-  "diffAvailable",
-  "diffRevealed",
-  "actions",
-  "planIdentity",
-  "planRevision",
-  "workspaceIdentity",
-  "readPaths",
-  "commandReadPaths",
-  "writePaths",
-  "writablePaths",
-  "commands",
-  "disclosures",
-  "modelRecipient",
-  "limits",
-  "expiresAt",
-  "isolation",
-  "verificationIdentity",
-  "executable",
-  "args",
-  "cwd",
-  "totalTimeMs",
-  "commandTimeMs",
-  "modelCalls",
-  "outputBytes",
-];
-function checkedBearerKey(raw: string): string {
-  const key = raw.trim();
-  // Canonicalize only HTTP padding. Never let Headers silently strip control
-  // characters or encode a different credential from the one being protected.
-  if (/[^\t -~]/.test(raw) || !/^[!-~]+$/.test(key)) throw new Error("Invalid bearer credential");
-  if (PROTOCOL_FIELDS.some((field) => field.includes(key)) || "[redacted]".includes(key))
-    throw new Error("API key conflicts with the session protocol");
-  return key;
-}
-function secretForms(secret: string, limit: number): string[] {
-  const forms = [secret];
-  let previous = secret;
-  while (previous.length <= limit) {
-    const encoded = JSON.stringify(previous).slice(1, -1);
-    if (encoded === previous || encoded.length > limit) break;
-    forms.push(encoded);
-    previous = encoded;
-  }
-  return forms.reverse();
-}
-function decodesToSecret(value: string, secret: string): boolean {
-  for (;;) {
-    if (value.includes(secret)) return true;
-    const decoded = value
-      .replace(/\\u([0-9a-f]{4})/gi, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16)),
-      )
-      .replace(/\\\\/g, "\\");
-    if (decoded === value) return false;
-    value = decoded;
-  }
-}
-function maskSecret(value: string, secret: string): string {
-  for (const form of secretForms(secret, value.length))
-    value = value.split(form).join("[redacted]");
-  if (decodesToSecret(value, secret)) return "[redacted]";
-  return value;
-}
-function containsSecret(value: unknown, secret: string): boolean {
-  if (typeof value === "string")
-    return (
-      secretForms(secret, value.length).some((form) => value.includes(form)) ||
-      decodesToSecret(value, secret)
-    );
-  if (Array.isArray(value)) return value.some((item) => containsSecret(item, secret));
-  if (value && typeof value === "object")
-    return Object.values(value).some((item) => containsSecret(item, secret));
-  return false;
-}
-function containsSecretKey(value: unknown, secret: string): boolean {
-  if (Array.isArray(value)) return value.some((item) => containsSecretKey(item, secret));
-  if (value && typeof value === "object")
-    return Object.entries(value).some(
-      ([key, item]) => containsSecret(key, secret) || containsSecretKey(item, secret),
-    );
-  return false;
-}
-function redact(value: unknown, secret: string): unknown {
-  if (!secret) return value;
-  if (typeof value === "string") return maskSecret(value, secret);
-  if (Array.isArray(value)) return value.map((item) => redact(item, secret));
-  if (value && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        PROTOCOL_FIELDS.includes(key) ? key : maskSecret(key, secret),
-        redact(item, secret),
-      ]),
-    );
-  return value;
-}
-function json(value: unknown): void {
-  const visit = (item: unknown): void => {
-    if (item === null || typeof item === "string" || typeof item === "boolean") return;
-    if (typeof item === "number" && Number.isFinite(item)) return;
-    if (Array.isArray(item)) {
-      for (const entry of item) visit(entry);
-      return;
-    }
-    if (typeof item === "object" && Object.getPrototypeOf(item) === Object.prototype) {
-      for (const entry of Object.values(item as Record<string, unknown>)) visit(entry);
-      return;
-    }
-    throw new Error("Only JSON values are accepted");
-  };
-  visit(value);
 }
 
 /** In-memory composition root. JSON proposals never become capabilities without a separate decision. */
@@ -498,53 +224,31 @@ export class SessionRouter {
   readonly #id = randomUUID();
   #hostModel: HostModel | undefined;
   readonly #secrets = new Set<string>();
-  readonly #listeners = new Set<(event: unknown) => void>();
+  readonly #listeners = new Set<(event: WorkflowSessionEvent) => void>();
   #sequence = 0;
   #generation = 0;
   readonly #reviewTurns: ReviewTurn[] = [];
   readonly #chatTurns: ChatTurn[] = [];
-  #workspace: WorkspaceCandidateReview | undefined;
+  readonly #resources = new ExecutionOwnership();
   #sandboxAvailable: boolean | null = null;
   #model: ModelSelection | undefined;
   #plan: { session: PlanningSession; workspaceIdentity: string | undefined } | undefined;
   #disclosure: PendingDisclosure | undefined;
   #chatDisclosure: ChatDisclosure | undefined;
-  #executionDisclosure: ExecutionDisclosure | undefined;
   #evaluation = emptyEvaluation();
-  #suggestions: ReviewState = emptyReview();
+  #suggestions: AnalysisResult<CodeSuggestionReport> = emptyReview();
   #review: ActiveReview | undefined;
   #chatModel: ConfiguredSelection | undefined;
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
   #activeChat: { run: TaskRun; actionId: string; controller: AbortController } | undefined;
-  #execution: ControlledExecutionSession | undefined;
-  #proposal: (ExecutionProposal & { transactionId: string }) | undefined;
-  #executionStatus:
-    | "idle"
-    | "proposed"
-    | "authorized"
-    | "running"
-    | "completed"
-    | "failed"
-    | "cancelled"
-    | "timed_out" = "idle";
-  #result: unknown = null;
-  #controller: AbortController | undefined;
-  #planningRun: TaskRun | undefined;
-  #verification: unknown = null;
-  #checker: ProgramChecker | undefined;
+  #planning: { run: TaskRun; controller: AbortController } | undefined;
   #rejectedLifecycleEvents = 0;
   readonly #actions = new Map<
     string,
     { event: WorkflowSessionEvent; path?: string; commandIndex?: number }
   >();
-  readonly #previousResults: unknown[] = [];
   readonly #pendingWork = new Set<Promise<unknown>>();
-  #candidate: { root: string; remove: () => Promise<void>; timer: NodeJS.Timeout } | undefined;
-  readonly #candidateCleanups = new Set<Promise<void>>();
-  #candidateCleanupError: unknown;
   #closed = false;
-  #pendingDiff: string | null = null;
-  #diffRevealed = false;
   readonly #githubToken: string | undefined;
 
   constructor(
@@ -605,20 +309,7 @@ export class SessionRouter {
   }
 
   #safeText(value: string): string {
-    for (const secret of this.#secrets) value = maskSecret(value, secret);
-    return value;
-  }
-  #safe(value: unknown): unknown {
-    if (typeof value === "string") return this.#safeText(value);
-    if (Array.isArray(value)) return value.map((item) => this.#safe(item));
-    if (value && typeof value === "object")
-      return Object.fromEntries(
-        Object.entries(value).map(([key, item]) => {
-          for (const secret of this.#secrets) key = maskSecret(key, secret);
-          return [key, this.#safe(item)];
-        }),
-      );
-    return value;
+    return secretMask(this.#secrets)(value);
   }
   #actionId(kind: string, internalId?: string): string {
     return createHash("sha256")
@@ -694,125 +385,110 @@ export class SessionRouter {
       }
     }
   }
-  subscribe(listener: (event: unknown) => void): () => void {
+  subscribe(listener: (event: WorkflowSessionEvent) => void): () => void {
     this.#listeners.add(listener);
     return () => {
       this.#listeners.delete(listener);
     };
   }
-  snapshot(): unknown {
-    return this.#safe({
-      sessionId: this.#id,
-      sequence: this.#sequence,
-      workspace: this.#workspace ?? null,
-      diagnostics: {
-        rejectedLifecycleEvents: this.#rejectedLifecycleEvents,
-        platform: process.platform,
-        secureDiscovery: this.#workspace ? "passed" : "not_checked",
-        bubblewrap:
-          this.#sandboxAvailable === null
-            ? "not_checked"
-            : this.#sandboxAvailable
-              ? "present"
-              : "unavailable",
-        isolation: "not_checked_until_execution",
-      },
-      model: this.#model
-        ? {
-            ...(this.#model.mode === "configured" ? { selectionId: this.#model.selectionId } : {}),
-            mode: this.#model.mode,
-            recipient: this.#model.recipient,
-            config: this.#model.config ?? null,
-          }
-        : null,
-      planningSessionIdentity: this.#plan?.session.sessionIdentity ?? null,
-      plan: this.#plan?.session.review() ?? null,
-      planningRunning: !!this.#planningRun,
-      activeRuns: {
-        chat: this.#activeChat?.run ?? null,
-        review: this.#review?.run ?? null,
-        planning: this.#planningRun ?? null,
-      },
-      disclosure: disclosureSnapshot(this.#disclosure),
-      chatDisclosure: disclosureSnapshot(this.#chatDisclosure),
-      executionDisclosure: this.#executionDisclosure
-        ? {
-            identity: this.#executionDisclosure.identity,
-            recipient: this.#executionDisclosure.recipient,
-            request: this.#executionDisclosure.request,
-          }
-        : null,
-      chat: {
-        messages:
-          this.#model?.mode === "configured" ? this.#retainedMessages(this.#model.selectionId) : [],
-        status: this.#chatStatus,
-      },
-      evaluation: this.#evaluation,
-      suggestions: this.#suggestions,
-      reviewProgress: this.#reviewTurns.at(-1)?.progress ?? null,
-      reviewTurns: this.#reviewTurns,
-      chatTurns: this.#chatTurns,
-      execution: {
-        status: this.#executionStatus,
-        proposal: this.#proposal
-          ? { identity: this.#proposal.transactionId, permission: this.#proposal.permission }
+  snapshot(): WorkspaceState {
+    return this.#snapshot(this.#secrets);
+  }
+  #snapshot(secrets: ReadonlySet<string>): WorkspaceState {
+    const model = this.#model;
+    const planning = this.#disclosure;
+    const chat = this.#chatDisclosure;
+    return projectWorkspaceState(
+      {
+        sessionId: this.#id,
+        sequence: this.#sequence,
+        workspace: this.#resources.workspace,
+        diagnostics: {
+          rejectedLifecycleEvents: this.#rejectedLifecycleEvents,
+          platform: process.platform,
+          secureDiscovery: this.#resources.workspace ? "passed" : "not_checked",
+          bubblewrap:
+            this.#sandboxAvailable === null
+              ? "not_checked"
+              : this.#sandboxAvailable
+                ? "present"
+                : "unavailable",
+          isolation: "not_checked_until_execution",
+        },
+        model: !model
+          ? null
+          : model.mode === "configured"
+            ? {
+                mode: model.mode,
+                selectionId: model.selectionId,
+                recipient: model.recipient,
+                config: model.config,
+              }
+            : { mode: model.mode, recipient: model.recipient, config: null },
+        planningSessionIdentity: this.#plan?.session.sessionIdentity ?? null,
+        plan: this.#plan?.session.review() ?? null,
+        planningRunning: !!this.#planning,
+        activeRuns: {
+          chat: this.#activeChat?.run ?? null,
+          review: this.#review?.run ?? null,
+          planning: this.#planning?.run ?? null,
+        },
+        disclosure: planning
+          ? {
+              identity: planning.identity,
+              recipient: planning.recipient,
+              mode: planning.mode,
+              request: planning.request,
+              instructions: planning.instructions,
+              ...(planning.resolution ? { resolution: planning.resolution } : {}),
+              authorized: planning.requestId !== null,
+            }
           : null,
-        verification: this.#verification,
-        result: this.#result
-          ? { ...object(this.#result), workspaceRoot: this.#candidate?.root ?? null }
+        chatDisclosure: chat
+          ? {
+              identity: chat.identity,
+              recipient: chat.recipient,
+              mode: chat.mode,
+              request: chat.request,
+              authorized: chat.requestId !== null,
+            }
           : null,
-        diffAvailable: this.#pendingDiff !== null,
-        diffRevealed: this.#diffRevealed,
-        previousResults: this.#previousResults,
-        actions: [...this.#actions.values()],
+        executionDisclosure: this.#resources.disclosure,
+        chat: {
+          messages:
+            this.#model?.mode === "configured"
+              ? this.#retainedMessages(this.#model.selectionId)
+              : [],
+          status: this.#chatStatus,
+        },
+        evaluation: this.#evaluation,
+        suggestions: this.#suggestions,
+        reviewProgress: this.#reviewTurns.at(-1)?.progress ?? null,
+        reviewTurns: this.#reviewTurns,
+        chatTurns: this.#chatTurns,
+        execution: {
+          ...this.#resources.view(),
+          actions: [...this.#actions.values()],
+        },
       },
-    });
+      secrets,
+    );
   }
-  #archiveResult(result: unknown): void {
-    if (this.#previousResults.length === MAX_PREVIOUS_RESULTS) this.#previousResults.shift();
-    this.#previousResults.push(result);
+  #startPlanning(requestId: string) {
+    const operation = {
+      run: { identity: randomUUID(), requestId },
+      controller: new AbortController(),
+    };
+    this.#planning = operation;
+    this.#emit("planning", "started", "started", operation.run.identity);
+    return operation;
   }
-  #removeCopy(remove: () => Promise<void>): void {
-    // Only the workflow's inode-bound disposer can remove a stopped private tree.
-    const cleanup = remove().catch((error: unknown) => {
-      this.#candidateCleanupError ??= error;
-    });
-    this.#candidateCleanups.add(cleanup);
-    void cleanup.then(() => this.#candidateCleanups.delete(cleanup));
-  }
-  #releaseCandidate(): void {
-    if (!this.#candidate) return;
-    const { remove, timer } = this.#candidate;
-    this.#candidate = undefined;
-    clearTimeout(timer);
-    this.#removeCopy(remove);
-  }
-  #clearExecution(reuseSource = false): void {
-    const cancelledPlanning = this.#planningRun;
-    this.#executionDisclosure?.decide(false);
-    this.#controller?.abort();
-    if (this.#execution) {
-      this.#execution.revoke();
-      if (!reuseSource || this.#executionStatus === "running") {
-        // Construction transferred the pinned reader. Only its owning session may close it.
-        void this.#track(this.#execution.close());
-        this.#execution = undefined;
-        this.#workspace = undefined;
-      }
-    }
-    this.#releaseCandidate();
-    if (this.#result !== null) this.#archiveResult(this.#result);
-    this.#proposal = undefined;
-    this.#pendingDiff = null;
-    this.#diffRevealed = false;
-    this.#verification = null;
-    this.#checker = undefined;
-    this.#controller = undefined;
-    this.#planningRun = undefined;
-    this.#executionStatus = "idle";
-    this.#result = null;
-    if (cancelledPlanning)
-      this.#emit("planning", "result", "cancelled", cancelledPlanning.identity);
+  #stopPlanning(): void {
+    const operation = this.#planning;
+    if (!operation) return;
+    this.#planning = undefined;
+    operation.controller.abort();
+    this.#emit("planning", "result", "cancelled", operation.run.identity);
   }
   #retainedMessages(selectionId: string): ChatMessage[] {
     const messages: ChatMessage[] = [];
@@ -841,40 +517,10 @@ export class SessionRouter {
     this.#cancelReview();
     this.#review = undefined;
     this.#invalidateChat();
-    this.#controller?.abort();
-    this.#clearExecution();
+    this.#resources.abandonExecution();
+    this.#stopPlanning();
     this.#disclosure = undefined;
     if (!preserveReviewedPlan) this.#plan?.session.revokeModelDisclosure();
-  }
-  #selectedPathsSource(value: unknown, expectedWorkspace: unknown) {
-    if (value === undefined) return undefined;
-    if (!Array.isArray(value) || value.some((path) => typeof path !== "string"))
-      throw new Error("Invalid selected project paths");
-    const workspace = this.#workspace;
-    if (!value.length) return undefined;
-    if (
-      !workspace ||
-      expectedWorkspace !== workspace.identity ||
-      value.some(
-        (path) =>
-          !workspace.candidates.some(
-            (item) => item.path === path && item.status === "present" && !item.exclusionReason,
-          ),
-      )
-    )
-      throw new Error("Invalid selected project paths");
-    return {
-      id: "project-paths",
-      kind: "reference" as const,
-      locator: "selected-workspace",
-      version: workspace.identity,
-      content: JSON.stringify({
-        paths: workspace.candidates
-          .filter((item) => value.includes(item.path))
-          .map((item) => ({ path: item.path, contentIdentity: item.contentIdentity })),
-      }),
-      status: "available" as const,
-    };
   }
   #selectConfigured(hostModel: HostModel): void {
     const rawKey = hostModel.apiKey;
@@ -888,7 +534,7 @@ export class SessionRouter {
     let recipient = selected.recipient;
     for (;;) {
       if (protectedKeys.some((key) => recipient.includes(key)))
-        throw new Error("Model recipient or configuration cannot be safely displayed");
+        throw new WorkspaceRejection("Model recipient or configuration cannot be safely displayed");
       const decoded = recipient.replace(/(?:%[0-9a-f]{2})+/gi, (part) => {
         try {
           return decodeURIComponent(part);
@@ -902,12 +548,11 @@ export class SessionRouter {
       recipient = decoded;
     }
     if (protectedKeys.some((key) => containsSecret(selected.config, key)))
-      throw new Error("Model recipient or configuration cannot be safely displayed");
+      throw new WorkspaceRejection("Model recipient or configuration cannot be safely displayed");
     const model: ModelPort = {
       generate: async (request) => {
         request.signal.throwIfAborted();
-        if ([...this.#secrets].some((key) => containsSecret(request.messages, key)))
-          throw new Error("Credential disclosure refused");
+        refuseCredentialDisclosure(request, this.#secrets);
         return selected.model.generate(request);
       },
     };
@@ -922,32 +567,6 @@ export class SessionRouter {
       ...selected,
       model,
     };
-  }
-  #previewExecutionCall(
-    identity: string,
-    model: ConfiguredSelection,
-    request: ModelRequest,
-    expiresAt: number,
-  ): Promise<boolean> {
-    if ([...this.#secrets].some((key) => containsSecret(request.messages, key)))
-      throw new Error("Credential disclosure refused");
-    request.signal.throwIfAborted();
-    const { promise, resolve } = Promise.withResolvers<boolean>();
-    const decide = (allowed: boolean) => {
-      request.signal.removeEventListener("abort", abort);
-      this.#executionDisclosure = undefined;
-      resolve(allowed);
-    };
-    const abort = () => decide(false);
-    this.#executionDisclosure = {
-      identity,
-      recipient: model.recipient,
-      request: { messages: request.messages, config: request.config ?? model.config },
-      expiresAt,
-      decide,
-    };
-    request.signal.addEventListener("abort", abort, { once: true });
-    return promise;
   }
   #cancelReview(preserveResult = false): void {
     const review = this.#review;
@@ -985,8 +604,8 @@ export class SessionRouter {
     userText: string,
     turnId: string,
   ): void {
-    if (this.#review || this.#executionStatus === "running" || this.#controller)
-      throw new Error("Another background operation is running");
+    if (this.#review || this.#resources.running || this.#planning)
+      throw new WorkspaceRejection("Another background operation is running");
     const config = selected.config;
     const { model: modelName, ...decoding } = config;
     const method = {
@@ -1086,7 +705,7 @@ export class SessionRouter {
             this.#review !== phase ||
             this.#model !== selected
           )
-            throw new Error("Review cancelled");
+            throw new WorkspaceRejection("Review cancelled");
           progress.modelRequests++;
           progress.modelPending = true;
           const stage =
@@ -1110,7 +729,10 @@ export class SessionRouter {
             if (this.#review === phase && !controller.signal.aborted) {
               if (isModelPortError(error))
                 phase.modelIssue = { code: error.code, message: chatFailureMessage(error) };
-              else if (error instanceof Error && error.message === "Credential disclosure refused")
+              else if (
+                error instanceof WorkspaceRejection &&
+                error.code === "credential_disclosure_refused"
+              )
                 phase.modelIssue = {
                   code: "credential_disclosure_refused",
                   message: "评价或建议材料包含模型凭据，已阻止发送。",
@@ -1131,19 +753,22 @@ export class SessionRouter {
       },
     };
     const ports = { model, method, signal, allowModelDisclosure: true };
-    const emitResult = (state: ReviewState, actionId: string) =>
+    const emitResult = (state: AnalysisResult, actionId: string) =>
       this.#emit(
         "model",
         "result",
         state.status === "cancelled" || state.status === "failed" ? state.status : "completed",
         actionId,
       );
-    const run = async (
+    const settle = async <T extends CodeEvaluationReport | CodeSuggestionReport>(
       phase: ActiveReview,
-      work: () => Promise<EvaluateCodeResult | GenerateCodeSuggestionsResult>,
+      work: () => Promise<
+        Extract<EvaluateCodeResult, { ok: false }> | { ok: true; value: T; text: string }
+      >,
+      publish: (state: AnalysisResult<T>) => void | Promise<void>,
     ) => {
       if (this.#review !== phase || this.#model !== selected || signal.aborted) return;
-      let state: ReviewState;
+      let state: AnalysisResult<T>;
       try {
         const result = await work();
         state = result.ok
@@ -1166,8 +791,23 @@ export class SessionRouter {
       }
       const { modelIssue } = phase;
       if (modelIssue && (state.status === "failed" || state.status === "partial"))
-        state.issues = [...(Array.isArray(state.issues) ? state.issues : []), modelIssue];
-      if (this.#closed || this.#model !== selected) return;
+        state.issues = [...(state.issues ?? []), modelIssue];
+      if (!this.#closed && this.#model === selected) await publish(state);
+    };
+    const runSuggestions = (phase: ActiveReview, evaluation: CodeEvaluationReport) =>
+      settle(
+        phase,
+        () => generateCodeSuggestions({ evaluation }, ports),
+        (state) => {
+          if (signal.aborted || this.#review !== phase) return;
+          progress.endedAt = Date.now();
+          turn.suggestions = this.#suggestions = state;
+          this.#review = undefined;
+          emitResult(state, phase.actionId);
+        },
+      );
+    const publishEvaluation = async (state: AnalysisResult<CodeEvaluationReport>) => {
+      const phase = review;
       if (signal.aborted) {
         // Only attach settled facts to their original record. Its cancelled status and
         // null identity remain final, even if another evaluation now owns the session.
@@ -1185,15 +825,7 @@ export class SessionRouter {
         return;
       }
       if (this.#review !== phase) return;
-      if (phase.kind === "suggestions") {
-        progress.endedAt = Date.now();
-        turn.suggestions = this.#suggestions = state;
-        this.#review = undefined;
-        emitResult(state, phase.actionId);
-        return;
-      }
-
-      const evaluation = state.report as CodeEvaluationReport | null;
+      const evaluation = state.report;
       const identity =
         evaluation?.result &&
         (state.status === "completed" || state.status === "partial") &&
@@ -1218,7 +850,7 @@ export class SessionRouter {
           : undefined;
       this.#review = next;
       if (!next) progress.endedAt = Date.now();
-      let suggestionState: ReviewState | undefined;
+      let suggestionState: AnalysisResult<CodeSuggestionReport> | undefined;
       if (suggestionsActionId) {
         suggestionState = next
           ? { ...emptyReview(), status: "running" }
@@ -1228,7 +860,7 @@ export class SessionRouter {
       emitResult(state, phase.actionId);
       if (next && evaluation && this.#review === next && !controller.signal.aborted) {
         this.#emit("model", "started", "started", next.actionId);
-        await run(next, () => generateCodeSuggestions({ evaluation }, ports));
+        await runSuggestions(next, evaluation);
       } else if (suggestionsActionId && suggestionState && !next) {
         emitResult(suggestionState, suggestionsActionId);
       }
@@ -1236,87 +868,87 @@ export class SessionRouter {
 
     this.#emit("model", "started", "started", review.actionId);
     if ("evaluation" in input) {
-      void this.#track(
-        run(review, () => generateCodeSuggestions({ evaluation: input.evaluation }, ports)),
-      );
+      void this.#track(runSuggestions(review, input.evaluation));
       return;
     }
     const { target, request } = input;
     void this.#track(
-      run(review, async () => {
-        let repositories: string[] | undefined;
-        if (typeof target === "string") {
-          const source = await this.#pullRequestRepositories(target, signal, fetchGitHub);
-          if (!source.repositories)
-            return {
-              ok: false,
-              issues: [{ path: "$.target", code: "github_pr_unavailable", message: source.error }],
-            };
-          repositories = source.repositories;
-        }
-        return evaluateCode(
-          { target, ...(request === undefined ? {} : { request }) },
-          {
-            ...ports,
-            ...(repositories
-              ? {
-                  limits: { evidenceBudget: 112_000 },
-                  sources: {
-                    github: {
-                      repositories,
-                      fetch: fetchGitHub,
-                      ...(this.#githubToken ? { token: this.#githubToken } : {}),
+      settle(
+        review,
+        async () => {
+          let repositories: string[] | undefined;
+          if (typeof target === "string") {
+            const source = await this.#pullRequestRepositories(target, signal, fetchGitHub);
+            if (!source.repositories)
+              return {
+                ok: false,
+                issues: [
+                  { path: "$.target", code: "github_pr_unavailable", message: source.error },
+                ],
+              };
+            repositories = source.repositories;
+          }
+          return evaluateCode(
+            { target, ...(request === undefined ? {} : { request }) },
+            {
+              ...ports,
+              ...(repositories
+                ? {
+                    limits: { evidenceBudget: 112_000 },
+                    sources: {
+                      github: {
+                        repositories,
+                        fetch: fetchGitHub,
+                        ...(this.#githubToken ? { token: this.#githubToken } : {}),
+                      },
                     },
-                  },
-                }
-              : {}),
-          },
-        );
-      }),
+                  }
+                : {}),
+            },
+          );
+        },
+        publishEvaluation,
+      ),
     );
   }
-  #turnId(value: unknown): string {
+  #turnId(value: string | undefined): string {
     if (value === undefined) return randomUUID();
     if (
-      typeof value !== "string" ||
       !/^[a-zA-Z0-9_-]{1,128}$/.test(value) ||
       this.#reviewTurns.some((turn) => turn.id === value) ||
       this.#chatTurns.some((turn) => turn.id === value)
     )
-      throw new Error("Invalid or duplicate turn ID");
+      throw new WorkspaceRejection("Invalid or duplicate turn ID");
     return value;
   }
   #requirePlan(): PlanningSession {
-    if (!this.#plan) throw new Error("Create a planning session first");
+    if (!this.#plan) throw new WorkspaceRejection("Create a planning session first");
     const { session, workspaceIdentity } = this.#plan;
-    if (workspaceIdentity !== undefined && workspaceIdentity !== this.#workspace?.identity)
-      throw new Error("Plan or workspace is not current");
+    if (
+      workspaceIdentity !== undefined &&
+      workspaceIdentity !== this.#resources.workspace?.identity
+    )
+      throw new WorkspaceRejection("Plan or workspace is not current");
     return session;
   }
   #requireModel(): ModelSelection {
-    if (!this.#model) throw new Error("Select a model first");
+    if (!this.#model) throw new WorkspaceRejection("Select a model first");
     return this.#model;
   }
-  #requireConfiguredSelection(selectionId: unknown): ConfiguredSelection {
+  #requireConfiguredSelection(selectionId: string): ConfiguredSelection {
     const model = this.#requireModel();
-    if (model.mode !== "configured") throw new Error("Configured model is required");
-    if (model.selectionId !== selectionId) throw new Error("Model selection does not match");
+    if (model.mode !== "configured") throw new WorkspaceRejection("Configured model is required");
+    if (model.selectionId !== selectionId)
+      throw new WorkspaceRejection("Model selection does not match");
     return model;
   }
-  #unwrap<T>(result: { ok: true; value: T } | { ok: false; error: unknown }): T {
+  #unwrap<T>(result: PlanningResult<T>): T {
     if (!result.ok) {
       const error = result.error;
-      if (
-        error &&
-        typeof error === "object" &&
-        "kind" in error &&
-        error.kind === "model" &&
-        "error" in error &&
-        isModelPortError(error.error)
-      ) {
-        throw new Error("Configured model request failed");
+      if (error.kind === "model" && isModelPortError(error.error)) {
+        throw new WorkspaceRejection("Configured model request failed");
       }
-      throw new Error(`Planning failed: ${JSON.stringify(this.#safe(error))}`);
+      throw new WorkspaceRejection("Planning failed: invalid input or planning state");
     }
     return result.value;
   }
@@ -1325,8 +957,8 @@ export class SessionRouter {
     result: ImplementationResult,
     permission: ExecutionPermission,
     terminalReason: WorkflowSessionEvent["reason"],
-    observedReviewStatus: string,
-  ): unknown {
+    observedReviewStatus: ExecutionReviewStatus,
+  ): ExecutionResultView {
     const reason = (value: string | null | undefined): string | null => {
       if (!value) return null;
       if (terminalReason === "permission_denied" && value === "Model disclosure denied")
@@ -1357,7 +989,7 @@ export class SessionRouter {
       return "error_or_unavailable";
     };
     const source = result.records?.report;
-    const report = {
+    const report: NonNullable<ExecutionResultView["report"]> = {
       candidateIdentity: source?.candidateIdentity ?? null,
       quality: result.detailReport?.quality ?? "unknown",
       checks: result.evidence?.completeness ?? source?.checks ?? "incomplete",
@@ -1374,7 +1006,7 @@ export class SessionRouter {
       const { completeness } = review.value;
       reviewStatus = completeness === "complete" ? "completed" : completeness;
     } else if (review) reviewStatus = "failed";
-    const evidence = result.evidence
+    const evidence: ExecutionResultView["evidence"] = result.evidence
       ? {
           candidateIdentity: result.evidence.candidateIdentity,
           candidateEvidenceAvailable: result.evidence.candidateEvidenceAvailable,
@@ -1402,7 +1034,7 @@ export class SessionRouter {
           usage: result.evidence.usage,
         }
       : null;
-    return this.#safe({
+    return {
       identity,
       status: result.status,
       reason: result.status === "completed" ? null : reason(result.reason),
@@ -1410,7 +1042,7 @@ export class SessionRouter {
       usage: result.usage,
       evidence,
       report,
-    });
+    };
   }
   #track<T>(work: Promise<T>): Promise<T> {
     this.#pendingWork.add(work);
@@ -1420,73 +1052,58 @@ export class SessionRouter {
     this.#closed = true;
     this.#listeners.clear();
     this.#invalidate();
-    if (this.#workspace) {
-      const workspace = this.#workspace;
-      this.#workspace = undefined;
-      await closeWorkspaceReview(workspace);
-    }
     await Promise.allSettled(this.#pendingWork);
-    await Promise.all(this.#candidateCleanups);
-    if (this.#candidateCleanupError) throw this.#candidateCleanupError;
+    await this.#resources.close();
   }
-  dispatch(action: string, payload: unknown): Promise<unknown> {
+  /** Untrusted programmatic entry point; HTTP decodes before calling execute. */
+  dispatch(action: string, payload: unknown): Promise<ActionResult> {
     if (this.#closed) return Promise.reject(new Error("Session is closed"));
-    return this.#track(this.#dispatch(action, payload));
+    const command = decodeWorkspaceCommand(action, payload);
+    if (command) return this.execute(command);
+    const candidateSecret =
+      action === "model.configure" &&
+      payload &&
+      typeof payload === "object" &&
+      "apiKey" in payload &&
+      typeof payload.apiKey === "string"
+        ? payload.apiKey
+        : "";
+    return Promise.resolve(
+      this.rejected(
+        new WorkspaceRejection("Invalid workspace command", "invalid_command"),
+        candidateSecret,
+      ),
+    );
   }
-  async #dispatch(action: string, payload: unknown): Promise<unknown> {
-    let candidateSecret = "";
+  execute(command: WorkspaceCommand): Promise<ActionResult> {
+    if (this.#closed) return Promise.reject(new Error("Session is closed"));
+    return this.#track(this.#dispatch(command));
+  }
+  async #dispatch(command: WorkspaceCommand): Promise<ActionResult> {
+    const { action, payload: data } = command;
+    const candidateSecret = action === "model.configure" ? data.apiKey : "";
     try {
-      if (
-        action === "model.configure" &&
-        payload &&
-        typeof payload === "object" &&
-        "apiKey" in payload &&
-        typeof payload.apiKey === "string"
-      )
-        candidateSecret = payload.apiKey;
-      json(payload);
-      const data = object(payload);
       if (action === "evaluation.start") {
         const selected = this.#requireConfiguredSelection(data.selectionId);
-        if (data.includeSuggestions !== undefined && data.includeSuggestions !== true)
-          throw new Error("includeSuggestions must be true when provided");
         const target = data.target;
-        if (typeof target === "string") {
-          if (
-            !/^https:\/\/github\.com\/(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*\/?$/i.test(
-              target,
-            )
-          )
-            throw new Error("Target must be a GitHub pull request URL or code snippet");
-        } else {
-          const snippet = object(target);
-          if (
-            snippet.kind !== "snippet" ||
-            typeof snippet.text !== "string" ||
-            !snippet.text.trim() ||
-            Object.keys(snippet).some((key) => key !== "kind" && key !== "text")
-          )
-            throw new Error("Target must be a GitHub pull request URL or code snippet");
-        }
         if (
-          data.request !== undefined &&
-          (typeof data.request !== "string" || !data.request.trim())
+          typeof target === "string" &&
+          !/^https:\/\/github\.com\/(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*\/?$/i.test(
+            target,
+          )
         )
-          throw new Error("Request must be nonempty text");
+          throw new WorkspaceRejection("Target must be a GitHub pull request URL or code snippet");
         if ([...this.#secrets].some((key) => containsSecret([target, data.request], key)))
-          throw new Error("Credential disclosure refused");
-        const source = target as string | { kind: "snippet"; text: string };
-        const userText =
-          data.userText === undefined
-            ? typeof source === "string"
-              ? source
-              : source.text
-            : text(data.userText, "userText");
+          throw new WorkspaceRejection(
+            "Credential disclosure refused",
+            "credential_disclosure_refused",
+          );
+        const userText = data.userText ?? (typeof target === "string" ? target : target.text);
         this.#startReview(
           selected,
           {
-            target: source,
-            ...(typeof data.request === "string" ? { request: data.request } : {}),
+            target,
+            ...(data.request === undefined ? {} : { request: data.request }),
             includeSuggestions: data.includeSuggestions === true,
           },
           userText,
@@ -1496,15 +1113,15 @@ export class SessionRouter {
       }
       if (action === "suggestions.start") {
         const selected = this.#requireConfiguredSelection(data.selectionId);
-        const evaluation = this.#evaluation.report as CodeEvaluationReport | null;
+        const evaluation = this.#evaluation.report;
         if (!evaluation || !this.#evaluation.identity)
-          throw new Error("A usable evaluation is required for suggestions");
+          throw new WorkspaceRejection("A usable evaluation is required for suggestions");
         if (data.evaluationIdentity !== this.#evaluation.identity)
-          throw new Error("Evaluation identity does not match the current report");
+          throw new WorkspaceRejection("Evaluation identity does not match the current report");
         this.#startReview(
           selected,
           { evaluation },
-          data.userText === undefined ? "生成修改建议" : text(data.userText, "userText"),
+          data.userText ?? "生成修改建议",
           this.#turnId(data.turnId),
         );
         return { ok: true, state: this.snapshot() };
@@ -1520,7 +1137,7 @@ export class SessionRouter {
           this.#review.controller.signal.aborted ||
           (action !== "review.cancel" && action !== `${this.#review.kind}.cancel`)
         )
-          throw new Error("No matching review to cancel");
+          throw new WorkspaceRejection("No matching review to cancel");
         this.#cancelReview(this.#review.kind === "evaluation");
         return { ok: true, state: this.snapshot() };
       }
@@ -1529,7 +1146,7 @@ export class SessionRouter {
           let root = pathText(data.root);
           if (/^[A-Za-z]:[\\/]/.test(root)) {
             if (process.platform !== "linux" || !/microsoft/i.test(release()))
-              throw new Error("Windows paths require WSL and wslpath");
+              throw new WorkspaceRejection("Windows paths require WSL and wslpath");
             try {
               const output = execFileSync("wslpath", ["-u", root], {
                 timeout: 5000,
@@ -1537,12 +1154,11 @@ export class SessionRouter {
               });
               // wslpath runs on Linux: strip its LF terminator, not path whitespace.
               root = new TextDecoder("utf-8", { fatal: true }).decode(output).replace(/\n$/, "");
-              if (!root.startsWith("/")) throw new Error("invalid path");
+              if (!root.startsWith("/")) throw new WorkspaceRejection("invalid path");
             } catch {
-              throw new Error("Windows path could not be converted by wslpath");
+              throw new WorkspaceRejection("Windows path could not be converted by wslpath");
             }
           }
-          if (!Array.isArray(data.exclusions)) throw new Error("exclusions must be an array");
           const boundToWorkspace = this.#plan?.workspaceIdentity !== undefined;
           this.#invalidate(
             !boundToWorkspace && !this.#disclosure && !!this.#plan?.session.review()?.eligible,
@@ -1550,13 +1166,16 @@ export class SessionRouter {
           if (boundToWorkspace) this.#plan = undefined;
           const generation = this.#generation;
           this.#sandboxAvailable = null;
-          const old = this.#workspace;
-          this.#workspace = undefined;
-          if (old) await closeWorkspaceReview(old);
-          const review = await discoverWorkspace(root, data.exclusions as WorkspaceExclusion[]);
+          this.#resources.replaceWorkspace();
+          if (!isAbsolute(root)) throw new WorkspaceRejection("Project root must be absolute");
+          const review = await discoverWorkspace(root, data.exclusions).catch(() => {
+            throw new WorkspaceRejection(
+              "Workspace discovery failed: check the Git project root, index and exclusions",
+            );
+          });
           if (generation !== this.#generation) {
             await closeWorkspaceReview(review);
-            throw new Error("Workspace discovery was superseded");
+            throw new WorkspaceRejection("Workspace discovery was superseded");
           }
           const sandboxAvailable =
             process.platform === "linux" &&
@@ -1566,17 +1185,16 @@ export class SessionRouter {
             ));
           if (generation !== this.#generation) {
             await closeWorkspaceReview(review);
-            throw new Error("Workspace discovery was superseded");
+            throw new WorkspaceRejection("Workspace discovery was superseded");
           }
           this.#sandboxAvailable = sandboxAvailable;
-          this.#workspace = review;
+          this.#resources.replaceWorkspace(review);
           this.#emit("workspace", "result", "completed");
           break;
         }
         case "model.offline": {
           const targetPath = pathText(data.targetPath);
-          if (typeof data.replacement !== "string") throw new Error("replacement must be a string");
-          const checkDescription = text(data.checkDescription, "checkDescription");
+          const { checkDescription } = data;
           const model = createOfflineModel({
             targetPath,
             replacement: data.replacement,
@@ -1593,9 +1211,7 @@ export class SessionRouter {
           break;
         }
         case "model.configure": {
-          const endpoint = text(data.endpoint, "endpoint");
-          const model = text(data.model, "model");
-          if (typeof data.apiKey !== "string") throw new Error("apiKey must be a string");
+          const { endpoint, model } = data;
           this.#selectConfigured({
             endpoint,
             ...(data.apiKey ? { apiKey: data.apiKey } : {}),
@@ -1605,19 +1221,26 @@ export class SessionRouter {
           break;
         }
         case "model.configured": {
-          if (!this.#hostModel) throw new Error("No configured model is available from the host");
+          if (!this.#hostModel)
+            throw new WorkspaceRejection("No configured model is available from the host");
           this.#selectConfigured(this.#hostModel);
           this.#emit("model", "result", "completed");
           break;
         }
         case "chat.preview": {
           const model = this.#requireModel();
-          if (model.mode !== "configured") throw new Error("Offline model does not support chat");
+          if (model.mode !== "configured")
+            throw new WorkspaceRejection("Offline model does not support chat");
           const messages = chatMessages(data.messages);
           if ([...this.#secrets].some((key) => containsSecret(messages, key)))
-            throw new Error("Credential disclosure refused");
+            throw new WorkspaceRejection(
+              "Credential disclosure refused",
+              "credential_disclosure_refused",
+            );
           if (messages.length !== 1 || messages[0]?.content !== CONNECTION_TEST_MESSAGE)
-            throw new Error("Chat preview is only available for the fixed connection test");
+            throw new WorkspaceRejection(
+              "Chat preview is only available for the fixed connection test",
+            );
           this.#invalidateChat();
           this.#chatDisclosure = {
             identity: randomUUID(),
@@ -1638,7 +1261,7 @@ export class SessionRouter {
             pending.requestId !== null ||
             this.#chatModel !== this.#model
           )
-            throw new Error("Disclosure preview does not match");
+            throw new WorkspaceRejection("Disclosure preview does not match");
           pending.requestId = approvalRequestId(data);
           this.#emit("model", "authorization", "allowed", pending.identity);
           break;
@@ -1661,7 +1284,7 @@ export class SessionRouter {
               !previewModel ||
               previewModel !== this.#model
             )
-              throw new Error("Explicit authorization of this disclosure is required");
+              throw new WorkspaceRejection("Explicit authorization of this disclosure is required");
             model = previewModel;
             ({ messages, config } = pending.request);
             actionId = pending.identity;
@@ -1670,9 +1293,12 @@ export class SessionRouter {
             const selected = this.#requireConfiguredSelection(data.selectionId);
             messages = chatMessages(data.messages);
             if (data.includeRetainedContext === true && messages.length !== 1)
-              throw new Error("Retained chat context requires a single user message");
+              throw new WorkspaceRejection("Retained chat context requires a single user message");
             if ([...this.#secrets].some((key) => containsSecret(messages, key)))
-              throw new Error("Credential disclosure refused");
+              throw new WorkspaceRejection(
+                "Credential disclosure refused",
+                "credential_disclosure_refused",
+              );
             model = selected;
             config = selected.config;
             actionId = this.#turnId(data.turnId);
@@ -1696,7 +1322,7 @@ export class SessionRouter {
           if (turn) {
             if (this.#chatTurns.length === 40) this.#chatTurns.shift();
             this.#chatTurns.push(turn);
-            if (data.includeRetainedContext === true) {
+            if (action === "chat.send" && data.includeRetainedContext === true) {
               const retained = this.#retainedMessages(model.selectionId);
               retained.push(messages[0]!);
               messages = retained;
@@ -1704,7 +1330,7 @@ export class SessionRouter {
           }
           this.#emit("model", "started", "started", actionId);
           try {
-            if (controller.signal.aborted) throw new Error("Chat was superseded");
+            if (controller.signal.aborted) throw new WorkspaceRejection("Chat was superseded");
             if (turn) {
               turn.progress.modelRequests++;
               turn.progress.modelPending = true;
@@ -1724,8 +1350,9 @@ export class SessionRouter {
               config,
               signal: controller.signal,
             });
-            if (controller.signal.aborted) throw new Error("Chat was superseded");
-            if (response.kind !== "message") throw new Error("Configured model request failed");
+            if (controller.signal.aborted) throw new WorkspaceRejection("Chat was superseded");
+            if (response.kind !== "message")
+              throw new WorkspaceRejection("Configured model request failed");
             if (turn) {
               turn.reply = this.#safeText(response.content);
               finishChatTurn(turn, "completed");
@@ -1734,7 +1361,7 @@ export class SessionRouter {
             this.#activeChat = undefined;
             this.#emit("model", "result", "completed", actionId);
           } catch (error) {
-            if (controller.signal.aborted) throw new Error("Chat was superseded");
+            if (controller.signal.aborted) throw new WorkspaceRejection("Chat was superseded");
             if (turn) {
               turn.reply = chatFailureMessage(error);
               if (
@@ -1750,7 +1377,11 @@ export class SessionRouter {
             this.#emit("model", "result", "failed", actionId, "error");
             return {
               ok: false,
-              error: { kind: "rejected", message: this.#safe(chatFailureMessage(error)) },
+              error: {
+                kind: "rejected",
+                code: "rejected",
+                message: this.#safeText(chatFailureMessage(error)),
+              },
               state: this.snapshot(),
             };
           }
@@ -1763,48 +1394,48 @@ export class SessionRouter {
             pending.identity !== data.identity ||
             (data.requestId !== undefined && pending.requestId !== data.requestId)
           )
-            throw new Error("Disclosure preview does not match");
+            throw new WorkspaceRejection("Disclosure preview does not match");
           this.#invalidateChat();
           this.#emit("model", "authorization", "denied", pending.identity);
           break;
         }
         case "chat.cancel": {
           if (!this.#activeChat || this.#activeChat.run.identity !== data.identity)
-            throw new Error("No matching chat to cancel");
+            throw new WorkspaceRejection("No matching chat to cancel");
           this.#invalidateChat();
           break;
         }
         case "planning.fromPullRequest": {
-          const id = text(data.id, "id");
-          const instruction = text(data.text, "text");
-          const url = text(data.url, "url");
+          const { id, text: instruction, url } = data;
           if (
             !/^https:\/\/github\.com\/(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*\/?$/i.test(
               url,
             )
           )
-            throw new Error("Target must be a public GitHub pull request URL");
+            throw new WorkspaceRejection("Target must be a public GitHub pull request URL");
           if ([...this.#secrets].some((key) => containsSecret(data, key)))
-            throw new Error("Credential disclosure refused");
-          const projectSource = this.#selectedPathsSource(data.paths, data.workspaceIdentity);
-          const materials = data.materials === undefined ? "" : text(data.materials, "materials");
+            throw new WorkspaceRejection(
+              "Credential disclosure refused",
+              "credential_disclosure_refused",
+            );
+          const projectSource = this.#resources.selectedPathsForNewPlan(
+            data.paths,
+            data.workspaceIdentity,
+          );
+          const materials = data.materials ?? "";
           this.#invalidate();
           this.#plan = undefined;
           this.#evaluation = emptyEvaluation();
           this.#suggestions = emptyReview();
           const generation = this.#generation;
-          const controller = new AbortController();
-          this.#controller = controller;
-          const run = { identity: randomUUID(), requestId: id };
-          this.#planningRun = run;
-          this.#emit("planning", "started", "started", run.identity);
+          const { run, controller } = this.#startPlanning(id);
           let readError: string | undefined;
           try {
             const access = this.#githubToken
               ? await this.#pullRequestRepositories(url, controller.signal)
               : undefined;
             if (generation !== this.#generation || controller.signal.aborted)
-              throw new Error("Pull request planning was superseded");
+              throw new WorkspaceRejection("Pull request planning was superseded");
             if (access && !access.repositories) {
               readError = access.error;
             } else {
@@ -1819,7 +1450,7 @@ export class SessionRouter {
               );
               await source.verify();
               if (generation !== this.#generation || controller.signal.aborted)
-                throw new Error("Pull request planning was superseded");
+                throw new WorkspaceRejection("Pull request planning was superseded");
               const snapshot = source.snapshot;
               if (
                 !snapshot.consistent ||
@@ -1827,11 +1458,12 @@ export class SessionRouter {
                   (issue) => issue.fatal || issue.code === "verification_unavailable",
                 )
               )
-                throw new Error("Pull request source could not be read and verified");
+                throw new WorkspaceRejection("Pull request source could not be read and verified");
               if (!snapshot.items.some((item) => item.role === "target"))
-                throw new Error("Pull request has no readable changed code");
+                throw new WorkspaceRejection("Pull request has no readable changed code");
               const identity = identityOf(snapshot.schema, snapshot);
-              if (!identity.ok) throw new Error("Pull request source identity unavailable");
+              if (!identity.ok)
+                throw new WorkspaceRejection("Pull request source identity unavailable");
               const plan = new PlanningSession(id, {
                 task: {
                   schema: "lorelum.judge.task-contract/v1",
@@ -1879,9 +1511,8 @@ export class SessionRouter {
               this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
             }
           } finally {
-            if (this.#planningRun === run) {
-              this.#planningRun = undefined;
-              this.#controller = undefined;
+            if (this.#planning?.run === run) {
+              this.#planning = undefined;
               if (this.#plan) this.#emit("planning", "result", "created", run.identity);
               else this.#emit("planning", "result", "failed", run.identity, "error");
             }
@@ -1889,35 +1520,38 @@ export class SessionRouter {
           if (readError !== undefined)
             return {
               ok: false,
-              error: { kind: "rejected", message: this.#safe(readError) },
+              error: { kind: "rejected", code: "rejected", message: this.#safeText(readError) },
               state: this.snapshot(),
             };
           break;
         }
         case "planning.fromEvaluation": {
-          const id = text(data.id, "id");
-          const instruction = text(data.text, "text");
+          const { id, text: instruction } = data;
           if (/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*/i.test(instruction))
-            throw new Error(
+            throw new WorkspaceRejection(
               "A pull request must be read as the planning source, not paired with a previous evaluation",
             );
-          const report = this.#evaluation.report as CodeEvaluationReport | null;
+          const report = this.#evaluation.report;
           if (!report || !this.#evaluation.identity)
-            throw new Error("A usable evaluation is required for planning");
+            throw new WorkspaceRejection("A usable evaluation is required for planning");
           if (data.evaluationId !== report.id || data.sourceIdentity !== report.sourceIdentity)
-            throw new Error("Evaluation identity does not match the current planning source");
+            throw new WorkspaceRejection(
+              "Evaluation identity does not match the current planning source",
+            );
           const evaluationIdentity = this.#evaluation.identity;
-          const advice = this.#suggestions.report as CodeSuggestionReport | null;
+          const advice = this.#suggestions.report;
           const linkedAdvice =
             advice &&
             ["completed", "partial"].includes(this.#suggestions.status) &&
             advice.evaluationIdentity === evaluationIdentity
               ? advice
               : null;
-          const projectSource = this.#selectedPathsSource(data.paths, data.workspaceIdentity);
-          const conversation =
-            data.conversation === undefined ? "" : text(data.conversation, "conversation");
-          const materials = data.materials === undefined ? "" : text(data.materials, "materials");
+          const projectSource = this.#resources.selectedPathsForNewPlan(
+            data.paths,
+            data.workspaceIdentity,
+          );
+          const conversation = data.conversation ?? "";
+          const materials = data.materials ?? "";
           const plan = new PlanningSession(id, {
             task: {
               schema: "lorelum.judge.task-contract/v1",
@@ -2003,11 +1637,13 @@ export class SessionRouter {
           break;
         }
         case "planning.create": {
-          const id = text(data.id, "id");
-          const inputs = data.inputs as PlanningInputs;
-          if (inputs?.sources?.some((source) => source.locator === "selected-workspace"))
-            throw new Error("Invalid selected project paths");
-          const projectSource = this.#selectedPathsSource(data.paths, data.workspaceIdentity);
+          const { id, inputs } = data;
+          if (inputs.sources.some((source) => source.locator === "selected-workspace"))
+            throw new WorkspaceRejection("Invalid selected project paths");
+          const projectSource = this.#resources.selectedPathsForNewPlan(
+            data.paths,
+            data.workspaceIdentity,
+          );
           const plan = new PlanningSession(
             id,
             projectSource ? { ...inputs, sources: [...inputs.sources, projectSource] } : inputs,
@@ -2024,14 +1660,12 @@ export class SessionRouter {
             (current?.identity ?? plan.sessionIdentity) !== data.identity ||
             current?.revision !== data.revision
           )
-            throw new Error("Plan identity or revision does not match");
+            throw new WorkspaceRejection("Plan identity or revision does not match");
           const model = this.#requireModel();
-          if (data.instructions !== undefined && typeof data.instructions !== "string")
-            throw new Error("instructions must be a string");
-          const instructions = (data.instructions as string | undefined) ?? "";
+          const instructions = data.instructions ?? "";
           let resolution: WorkflowDecision | undefined;
           if (data.resolution !== undefined) {
-            const { planId, revision, planIdentity, conflictIds } = object(data.resolution);
+            const { planId, revision, planIdentity, conflictIds } = data.resolution;
             const decision = validateWorkflowDecision({
               schema: "workflow-decision/v1",
               action: "resolve",
@@ -2041,7 +1675,7 @@ export class SessionRouter {
               conflictIds,
               hostDecisionRef: `local:resolve:${randomUUID()}`,
             });
-            if (!decision.ok) throw new Error("Invalid conflict resolution");
+            if (!decision.ok) throw new WorkspaceRejection("Invalid conflict resolution");
             resolution = decision.value;
           }
           const preview = plan.previewModelDisclosure(
@@ -2053,13 +1687,13 @@ export class SessionRouter {
           const messages = planningModelMessages(preview.request);
           if (
             [...this.#secrets].some(
-              (key) =>
-                containsSecret(preview.request, key) ||
-                containsSecret(messages, key) ||
-                containsSecretKey(preview.request, key),
+              (key) => containsSecret(preview.request, key) || containsSecret(messages, key),
             )
           )
-            throw new Error("Credential disclosure refused");
+            throw new WorkspaceRejection(
+              "Credential disclosure refused",
+              "credential_disclosure_refused",
+            );
           this.#disclosure = {
             ...preview,
             request: { ...preview.request, messages },
@@ -2079,7 +1713,7 @@ export class SessionRouter {
             pending.identity !== data.identity ||
             (data.requestId !== undefined && pending.requestId !== data.requestId)
           )
-            throw new Error("Disclosure preview does not match");
+            throw new WorkspaceRejection("Disclosure preview does not match");
           this.#disclosure = undefined;
           this.#emit("disclosure", "authorization", "denied");
           break;
@@ -2088,7 +1722,7 @@ export class SessionRouter {
           const pending = this.#disclosure;
           const model = this.#requireModel();
           if (!pending || pending.identity !== data.identity || pending.requestId !== null)
-            throw new Error("Disclosure preview does not match");
+            throw new WorkspaceRejection("Disclosure preview does not match");
           const requestId = approvalRequestId(data);
           this.#unwrap(this.#requirePlan().authorizeModelDisclosure(model.model, pending.identity));
           pending.requestId = requestId;
@@ -2103,18 +1737,14 @@ export class SessionRouter {
             pending.requestId !== data.requestId ||
             pending.identity !== data.identity
           )
-            throw new Error("Explicit authorization of this disclosure is required");
+            throw new WorkspaceRejection("Explicit authorization of this disclosure is required");
           this.#invalidateChat();
-          // An unused execution session owns the pinned source for this same planning session.
-          this.#clearExecution(true);
+          this.#resources.revokeProposalRetainingUnusedSource();
+          this.#stopPlanning();
           const plan = this.#requirePlan();
-          const generation = ++this.#generation;
-          const controller = new AbortController();
-          this.#controller = controller;
-          const run = { identity: randomUUID(), requestId: pending.requestId };
-          this.#planningRun = run;
+          ++this.#generation;
           this.#disclosure = undefined;
-          this.#emit("planning", "started", "started", run.identity);
+          const { run, controller } = this.#startPlanning(pending.requestId);
           try {
             const result = await plan.generate({
               model: model.model,
@@ -2125,46 +1755,39 @@ export class SessionRouter {
               ...(pending.resolution ? { resolution: pending.resolution } : {}),
               ...(model.config ? { config: model.config } : {}),
             });
-            if (generation !== this.#generation || this.#planningRun !== run)
-              throw new Error("Planning was superseded");
+            if (this.#planning?.run !== run)
+              throw new WorkspaceRejection("Planning was superseded");
             if (!result.ok && result.error.kind === "response")
-              throw new Error(
+              throw new WorkspaceRejection(
                 "Model returned an invalid plan proposal. Preview and authorize a new request to retry.",
               );
             this.#unwrap(result);
           } catch (error) {
-            if (this.#planningRun === run) {
-              this.#planningRun = undefined;
-              this.#controller = undefined;
+            if (this.#planning?.run === run) {
+              this.#planning = undefined;
               this.#emit("planning", "result", "failed", run.identity, "error");
             }
             throw error;
           }
-          this.#planningRun = undefined;
-          this.#controller = undefined;
+          this.#planning = undefined;
           this.#invalidateChat();
           this.#emit("planning", "result", "completed", run.identity);
           break;
         }
         case "planning.stop": {
-          const run = this.#planningRun;
-          const controller = this.#controller;
-          if (!run || !controller) throw new Error("No planning operation is running");
-          if (run.identity !== data.identity) throw new Error("No matching planning run to stop");
-          this.#generation++;
-          this.#controller = undefined;
-          this.#planningRun = undefined;
-          controller.abort();
+          if (!this.#planning)
+            throw new WorkspaceRejection("No planning operation is running", "no_active_planning");
+          if (this.#planning.run.identity !== data.identity)
+            throw new WorkspaceRejection("No matching planning run to stop");
           this.#plan?.session.revokeModelDisclosure();
-          this.#emit("planning", "result", "cancelled", run.identity);
+          this.#stopPlanning();
           break;
         }
         case "planning.confirm": {
-          if (!Number.isSafeInteger(data.revision)) throw new Error("revision must be an integer");
           this.#unwrap(
             this.#requirePlan().confirm(
-              text(data.identity, "identity") as Identity,
-              data.revision as number,
+              data.identity,
+              data.revision,
               `local:confirm:${randomUUID()}`,
             ),
           );
@@ -2177,12 +1800,13 @@ export class SessionRouter {
           const plan = this.#requirePlan();
           const review = plan.review();
           if (!review || review.identity !== data.identity || review.revision !== data.revision)
-            throw new Error("Plan identity or revision does not match");
-          this.#clearExecution(true);
+            throw new WorkspaceRejection("Plan identity or revision does not match");
+          this.#resources.revokeProposalRetainingUnusedSource();
           const decisionRef = `local:reject:${randomUUID()}`;
           this.#unwrap(
             review.status === "confirmed" ? plan.revoke(decisionRef) : plan.invalidate(decisionRef),
           );
+          this.#stopPlanning();
           this.#invalidateChat();
           this.#disclosure = undefined;
           this.#emit("planning", "authorization", "denied");
@@ -2196,12 +1820,14 @@ export class SessionRouter {
         case "execution.propose": {
           const plan = this.#requirePlan();
           const model = this.#requireModel();
-          if (!this.#workspace) throw new Error("Discover a workspace first");
-          if (!this.#sandboxAvailable) throw new Error("Linux bubblewrap is unavailable");
-          if (this.#executionStatus === "running" || this.#planningRun)
-            throw new Error("Another background operation is running");
-          this.#clearExecution(true);
-          const permissionData = object(data.permission);
+          if (!this.#resources.workspace)
+            throw new WorkspaceRejection("Discover a workspace first");
+          if (!this.#sandboxAvailable)
+            throw new WorkspaceRejection("Linux bubblewrap is unavailable");
+          if (this.#resources.running || this.#planning)
+            throw new WorkspaceRejection("Another background operation is running");
+          this.#resources.revokeProposalRetainingUnusedSource();
+          let { permission } = data;
           const permissionKeys = [
             "planIdentity",
             "planRevision",
@@ -2218,32 +1844,30 @@ export class SessionRouter {
             "isolation",
             "verificationIdentity",
           ];
-          if (Object.keys(permissionData).some((key) => !permissionKeys.includes(key)))
-            throw new Error("Unsupported permission or resource limit");
-          if (data.verification === undefined)
-            throw new Error("Independent verification is required");
-          let permission = data.permission as ExecutionPermission;
-          if (!permission || permission.modelRecipient !== model.recipient)
-            throw new Error("Model recipient does not match selected model");
-          let verification: VerificationConfiguration | undefined;
-          if (data.verification !== undefined) {
-            const v = object(data.verification);
-            if (!Array.isArray(v.checks)) throw new Error("checks must be an array");
+          if (Object.keys(permission).some((key) => !permissionKeys.includes(key)))
+            throw new WorkspaceRejection("Unsupported permission or resource limit");
+          if (permission.modelRecipient !== model.recipient)
+            throw new WorkspaceRejection("Model recipient does not match selected model");
+          let verification: VerificationConfiguration;
+          {
+            const v = data.verification;
             if (model.offline) {
               if (v.review !== undefined)
-                throw new Error("Offline review uses only the fixed local checker");
+                throw new WorkspaceRejection("Offline review uses only the fixed local checker");
               const offline = model.offline;
               if (
                 permission.readPaths.length !== 1 ||
                 permission.readPaths[0] !== offline.targetPath ||
                 !permission.disclosures.includes("file-content")
               )
-                throw new Error(
+                throw new WorkspaceRejection(
                   "Offline review requires file-content disclosure for exactly the selected file",
                 );
               if (v.checks.length !== 1)
-                throw new Error("Offline review requires exactly one independent check");
-              const checkId = text(object(v.checks[0]).id, "check id");
+                throw new WorkspaceRejection(
+                  "Offline review requires exactly one independent check",
+                );
+              const checkId = v.checks[0]!.id;
               const fileEvidenceId = workflowCandidateEvidenceId(offline.targetPath);
               const checkEvidenceId = workflowCheckEvidenceId(checkId);
               const definition = {
@@ -2300,9 +1924,8 @@ export class SessionRouter {
                   ],
                 };
               };
-              this.#checker = checker;
               verification = {
-                checks: v.checks as VerificationConfiguration["checks"],
+                checks: v.checks,
                 review: {
                   input: {
                     definition,
@@ -2316,7 +1939,8 @@ export class SessionRouter {
               };
             } else {
               const config = model.config;
-              if (!config || !this.#hostModel) throw new Error("Configured model is unavailable");
+              if (!config || !this.#hostModel)
+                throw new WorkspaceRejection("Configured model is unavailable");
               const { model: modelName, ...decoding } = config;
               const method = {
                 kind: "llm" as const,
@@ -2330,10 +1954,8 @@ export class SessionRouter {
               };
               const planned = plan.review()?.plan;
               if (!planned || v.checks.length === 0)
-                throw new Error("At least one approved check is required");
-              const criteria = v.checks.map((raw, index) => {
-                const check = object(raw);
-                const id = text(check.id, "check id");
+                throw new WorkspaceRejection("At least one approved check is required");
+              const criteria = v.checks.map(({ id }, index) => {
                 return {
                   schema: "lorelum.judge.criterion/v1",
                   id: `check-criterion-${index + 1}`,
@@ -2359,30 +1981,24 @@ export class SessionRouter {
                   appliesTo: [planned.task.taskClass],
                 })),
               };
-              const review = v.review === undefined ? {} : object(v.review);
-              const input = review.input === undefined ? {} : object(review.input);
+              const review = v.review;
+              const input = review?.input ?? {};
               if (input.method !== undefined) {
                 const requested = identityOf("local-review-method/v1", input.method);
                 const actual = identityOf("local-review-method/v1", method);
                 if (!requested.ok || !actual.ok || requested.identity !== actual.identity)
-                  throw new Error("Review method differs from the host model");
+                  throw new WorkspaceRejection("Review method differs from the host model");
               }
               verification = {
-                checks: v.checks as VerificationConfiguration["checks"],
+                checks: v.checks,
                 review: {
                   input: {
                     ...input,
                     definition: input.definition ?? definition,
                     method,
-                  } as VerificationConfiguration["review"]["input"],
+                  },
                   ports: { model: model.model },
-                  ...(review.gate === undefined
-                    ? {}
-                    : {
-                        gate: review.gate as NonNullable<
-                          VerificationConfiguration["review"]["gate"]
-                        >,
-                      }),
+                  ...(review?.gate === undefined ? {} : { gate: review.gate }),
                 },
               };
             }
@@ -2391,79 +2007,53 @@ export class SessionRouter {
               permission.verificationIdentity !== undefined &&
               permission.verificationIdentity !== identity
             )
-              throw new Error("Verification identity does not match configuration");
+              throw new WorkspaceRejection("Verification identity does not match configuration");
             permission = { ...permission, verificationIdentity: identity };
           }
-          this.#execution ??= new ControlledExecutionSession(plan, this.#workspace);
-          this.#proposal = {
-            ...this.#execution.propose(permission, verification),
-            // Identical permission content can be proposed and authorized again.
-            transactionId: randomUUID(),
-          };
-          this.#verification = verification
-            ? {
-                checks: verification.checks,
-                review: {
-                  input: verification.review.input,
-                  ...(verification.review.gate === undefined
-                    ? {}
-                    : { gate: verification.review.gate }),
-                },
-              }
-            : null;
-          this.#executionStatus = "proposed";
+          this.#resources.propose(plan, permission, verification);
           this.#emit("execution", "proposed", "proposed");
           break;
         }
         case "execution.authorize": {
-          if (!this.#execution || !this.#proposal || this.#executionStatus !== "proposed")
-            throw new Error("No execution proposal");
-          if (data.identity !== this.#proposal.transactionId)
-            throw new Error("Permission identity mismatch");
-          this.#execution.authorize(
-            this.#proposal.identity,
-            this.#requireModel().model,
-            text(data.decisionRef, "decisionRef"),
-            this.#checker,
-          );
-          this.#executionStatus = "authorized";
+          this.#resources.authorize(data.identity, this.#requireModel().model, data.decisionRef);
           this.#emit("execution", "authorization", "allowed");
           break;
         }
         case "execution.run": {
           if (this.#review?.controller.signal.aborted === false)
-            throw new Error("Another background operation is running");
-          if (!this.#execution || !this.#proposal || this.#executionStatus !== "authorized")
-            throw new Error("Execution has not been authorized");
-          if (data.identity !== this.#proposal.transactionId)
-            throw new Error("Permission identity mismatch");
-          const execution = this.#execution;
-          const permission = this.#proposal.permission;
+            throw new WorkspaceRejection("Another background operation is running");
+          const run = this.#resources.start(data.identity);
+          const permission = run.receipt.proposal.permission;
+          const { controller } = run;
           const model = this.#requireModel();
-          const generation = this.#generation;
-          const controller = new AbortController();
-          this.#controller = controller;
-          this.#executionStatus = "running";
           this.#emit("execution", "started", "started");
           const runId = randomUUID();
           let terminalReason: WorkflowSessionEvent["reason"] = null;
           let terminalStatus: string | undefined;
-          let observedReviewStatus = "unavailable";
+          let observedReviewStatus: ExecutionReviewStatus = "unavailable";
           try {
-            const result = await execution.implement({
+            const result = await run.source.session.implement({
               model: model.model,
               sandbox: createBubblewrapSandbox(),
               runId,
               signal: controller.signal,
               ...(model.mode === "configured"
                 ? {
-                    authorizeModelCall: (id: string, request: ModelRequest) =>
-                      this.#previewExecutionCall(
-                        this.#actionId("model", `${runId}:${id}`),
-                        model,
-                        request,
-                        permission.expiresAt,
-                      ),
+                    authorizeModelCall: (id: string, request: ModelRequest) => {
+                      refuseCredentialDisclosure(request, this.#secrets);
+                      return this.#resources.requestDisclosure(
+                        run,
+                        {
+                          identity: this.#actionId("model", `${runId}:${id}`),
+                          recipient: model.recipient,
+                          request: {
+                            messages: request.messages,
+                            config: request.config ?? model.config,
+                          },
+                        },
+                        request.signal,
+                      );
+                    },
                   }
                 : {}),
               onEvent: (event) => {
@@ -2505,50 +2095,13 @@ export class SessionRouter {
                 );
               },
             });
-            const current = generation === this.#generation && this.#execution === execution;
-            if (result.removeWorkspace) {
-              const remaining = Math.min(MAX_CANDIDATE_AGE_MS, permission.expiresAt - Date.now());
-              if (current && result.workspaceRoot && remaining > 0) {
-                this.#candidate = {
-                  root: result.workspaceRoot,
-                  remove: result.removeWorkspace,
-                  timer: setTimeout(() => this.#releaseCandidate(), remaining),
-                };
-                this.#candidate.timer.unref();
-              } else this.#removeCopy(result.removeWorkspace);
-            }
-            const projected = this.#projectResult(
-              runId,
-              result,
-              permission,
-              terminalReason,
-              observedReviewStatus,
+            this.#resources.finish(run, result, () =>
+              this.#projectResult(runId, result, permission, terminalReason, observedReviewStatus),
             );
-            if (current) {
-              this.#pendingDiff = result.diff.status === "available" ? result.diff.text : null;
-              this.#controller = undefined;
-              this.#executionStatus = result.status;
-              this.#result = projected;
-              this.#workspace = undefined;
-              this.#execution = undefined;
-            } else this.#archiveResult(projected);
             if (terminalStatus)
               this.#emit("terminal", "terminal", terminalStatus, undefined, terminalReason);
           } catch (error) {
-            if (this.#execution === execution) {
-              this.#releaseCandidate();
-              this.#controller = undefined;
-              void this.#track(execution.close());
-              this.#workspace = undefined;
-              this.#execution = undefined;
-              this.#executionStatus = controller.signal.aborted ? "cancelled" : "failed";
-              this.#result = {
-                identity: runId,
-                status: this.#executionStatus,
-                report: null,
-                evidence: null,
-              };
-            }
+            this.#resources.fail(run, runId);
             this.#emit(
               "terminal",
               "terminal",
@@ -2562,167 +2115,47 @@ export class SessionRouter {
         }
         case "execution.disclosure.allow":
         case "execution.disclosure.deny": {
-          const pending = this.#executionDisclosure;
-          if (!pending || pending.identity !== data.identity || this.#executionStatus !== "running")
-            throw new Error("Disclosure preview does not match");
-          if (Date.now() >= pending.expiresAt) {
-            pending.decide(false);
-            throw new Error("Disclosure preview does not match");
-          }
-          const allowed = action === "execution.disclosure.allow";
-          pending.decide(allowed);
+          this.#resources.decideDisclosure(data.identity, action === "execution.disclosure.allow");
           break;
         }
         case "execution.cancel": {
-          if (
-            !this.#execution ||
-            !this.#proposal ||
-            this.#executionStatus === "cancelled" ||
-            this.#controller?.signal.aborted
-          )
-            throw new Error("No execution to cancel");
-          if (data.identity !== this.#proposal.transactionId)
-            throw new Error("Permission identity mismatch");
-          this.#executionDisclosure?.decide(false);
-          this.#controller?.abort();
-          this.#execution.revoke();
-          const running = this.#executionStatus === "running";
-          if (!running) this.#executionStatus = "cancelled";
+          const status = this.#resources.cancel(data.identity);
           this.#emit("execution", "authorization", "denied");
-          if (!running) this.#emit("terminal", "terminal", "cancelled", undefined, "revoked");
+          if (status === "cancelled")
+            this.#emit("terminal", "terminal", "cancelled", undefined, "revoked");
           break;
         }
         case "report.reveal": {
-          if (
-            data.allowFullCandidateDiff !== true ||
-            this.#pendingDiff === null ||
-            !this.#result ||
-            typeof this.#result !== "object"
-          )
-            throw new Error("Explicit local diff approval is required");
-          const result = this.#result as Record<string, unknown>;
-          if (typeof data.identity !== "string" || data.identity !== result.identity)
-            throw new Error("Report identity mismatch");
-          const report = object(result.report);
-          this.#result = {
-            ...result,
-            report: { ...report, diff: this.#safe(this.#pendingDiff), diffUnavailable: null },
-          };
-          this.#diffRevealed = true;
+          this.#resources.reveal(data.identity, data.allowFullCandidateDiff === true);
           this.#emit("disclosure", "authorization", "allowed");
           break;
         }
         default:
-          throw new Error("Unknown action");
+          action satisfies never;
       }
-      if (this.#candidateCleanups.size) await Promise.all(this.#candidateCleanups);
+      const cleanup = this.#resources.pendingCleanup();
+      if (cleanup) await cleanup;
       return { ok: true, state: this.snapshot() };
     } catch (error) {
-      const message = error instanceof Error ? error.message : "";
-      const safe = [
-        "Windows paths require WSL and wslpath",
-        "Windows path could not be converted by wslpath",
-        "Target must be a GitHub pull request URL or code snippet",
-        "Target must be a public GitHub pull request URL",
-        "Pull request planning was superseded",
-        "Pull request source could not be read and verified",
-        "Pull request has no readable changed code",
-        "Pull request source identity unavailable",
-        "A pull request must be read as the planning source, not paired with a previous evaluation",
-        "Request must be nonempty text",
-        "Configured model is required",
-        "Model selection does not match",
-        "includeSuggestions must be true when provided",
-        "Another background operation is running",
-        "A usable evaluation is required for suggestions",
-        "Evaluation identity does not match the current report",
-        "A usable evaluation is required for planning",
-        "Evaluation identity does not match the current planning source",
-        "Invalid selected project paths",
-        "No matching review to cancel",
-        "No matching chat to cancel",
-        "No matching planning run to stop",
-        "Configured model request failed",
-        "Invalid bearer credential",
-        "API key conflicts with the session protocol",
-        "Secure source reading requires Linux openat2",
-        "Project root must be absolute",
-        "A nonempty path is required",
-        "Invalid path encoding",
-        "Excluded path does not exactly match a Git candidate",
-        "Project paths must not contain CR or LF",
-        "Unsupported Git path (including CR or LF)",
-        "Project root must not traverse symbolic links",
-        "Expected Git project root",
-        "Invalid exclusion",
-        "Unmerged Git index entries are unsupported",
-        "Git index contains assume-unchanged or skip-worktree entries",
-        "Project root changed during discovery",
-        "Git metadata changed during discovery",
-        "No configured model is available from the host",
-        "Create a planning session first",
-        "Linux bubblewrap is unavailable",
-        "Select a model first",
-        "Discover a workspace first",
-        "Disclosure preview does not match",
-        "Invalid approval request ID",
-        "Explicit authorization of this disclosure is required",
-        "No execution proposal",
-        "Execution has not been authorized",
-        "No execution to cancel",
-        "Unknown action",
-        "Workspace discovery was superseded",
-        "Planning was superseded",
-        "No planning operation is running",
-        "Model returned an invalid plan proposal. Preview and authorize a new request to retry.",
-        "Invalid conflict resolution",
-        "Invalid or duplicate turn ID",
-        "Plan identity or revision does not match",
-        "Offline model does not support chat",
-        "Chat preview is only available for the fixed connection test",
-        "Chat messages must be a nonempty array",
-        "Invalid chat message",
-        "Chat must end with a user message",
-        "Credential disclosure refused",
-        "Chat was superseded",
-        "Only JSON values are accepted",
-        "Expected a JSON object",
-        "Offline review requires file-content disclosure for exactly the selected file",
-        "Offline review requires exactly one independent check",
-        "Verification identity does not match configuration",
-        "Unsupported permission or resource limit",
-        "Unsupported or missing limits",
-        "All supported limits must be positive safe integers",
-        "Invalid or expired permission",
-        "Independent verification is required",
-        "At least one approved check is required",
-        "Offline review uses only the fixed local checker",
-        "Review method differs from the host model",
-        "Explicit local diff approval is required",
-        "Report identity mismatch",
-        "Permission identity mismatch",
-        "Plan or workspace is not current",
-        "Plan is no longer eligible",
-        "A real user decision reference is required",
-        "Model recipient does not match selected model",
-      ];
-      const rejected = redact(
-        {
-          ok: false,
-          error: {
-            kind: "rejected",
-            message: this.#safeText(
-              safe.includes(message)
-                ? message
-                : "Action rejected: invalid input, unavailable prerequisite, or authorization mismatch",
-            ),
-          },
-          state: this.snapshot(),
-        },
-        candidateSecret,
-      );
-      const normalized = candidateSecret.trim();
-      return normalized === candidateSecret ? rejected : redact(rejected, normalized);
+      return this.rejected(error, candidateSecret);
     }
+  }
+  rejected(error: unknown, candidateSecret = ""): ActionResult {
+    const secrets = candidateSecret ? new Set(this.#secrets).add(candidateSecret) : this.#secrets;
+    if (candidateSecret.trim()) secrets.add(candidateSecret.trim());
+    const known = error instanceof WorkspaceRejection;
+    return {
+      ok: false,
+      error: {
+        kind: "rejected",
+        code: known ? error.code : "unavailable",
+        message: secretMask(secrets)(
+          known
+            ? error.message
+            : "Action rejected: invalid input, unavailable prerequisite, or authorization mismatch",
+        ),
+      },
+      state: this.#snapshot(secrets),
+    };
   }
 }

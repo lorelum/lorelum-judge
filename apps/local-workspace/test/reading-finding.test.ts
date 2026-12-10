@@ -42,79 +42,32 @@ const problem: CodeProblem = {
   })),
 };
 
-test("uses cited values and keeps historical guidance conditional", () => {
-  const text = renderFinding(problem, sources, true);
-  expect(text).toContain(
-    "按公开类型和响应示例，建议将 guide.md:10–12（修改后） 的 mode 写法对齐为 a / b",
-  );
-  expect(text.split("guide.md")).toHaveLength(2);
-  expect(text).toContain("改动前已存在");
-  expect(text).toContain("可能忽略结果");
-  expect(text).not.toContain("阻塞");
-});
-
-test("uncited declarations and conflicting examples do not establish direction", () => {
-  const clipped = {
-    ...problem,
-    locations: problem.locations.map((l) => (l.itemId === type.id ? { ...l, startLine: 11 } : l)),
-  };
-  expect(renderFinding(clipped, sources, true)).not.toContain("写法对齐");
-  const changed = new Map(sources).set(example.id, { ...example, text: '{ "mode": "c" }' });
-  expect(renderFinding(problem, changed, true)).not.toContain("写法对齐");
-});
-
-test("additional evidence and duplicate locations do not decide which description to align", () => {
-  const extra = item("cache.rs", "const SIZE: usize = 4;");
-  const collection = new Map(sources).set(extra.id, extra);
-  const extended = {
-    ...problem,
-    condition: "消费者按说明读取时。",
-    evidenceIds: [...collection.keys()],
-    locations: [
-      ...problem.locations,
-      ...problem.locations,
-      { itemId: extra.id, startLine: 10, endLine: 10 },
-    ],
-  };
-  expect(renderFinding(extended, collection, false)).toContain("写法对齐");
-  collection.set(extra.id, { ...extra, text: 'let mode = "legacy";' });
-  expect(renderFinding(extended, collection, false)).not.toContain("写法对齐");
-});
-
-test("requires a recorded conflict about the same response, not unrelated uses of the field", () => {
-  const request = new Map(sources).set(type.id, {
+test("the same finding gives the same author advice after a type rename or example rewrite", () => {
+  const renamedType = new Map(sources).set(type.id, {
     ...type,
-    text: type.text.replace("PacketReply", "PacketRequest"),
+    text: type.text.replace("PacketReply", "PacketMessage"),
   });
-  expect(renderFinding(problem, request, false)).not.toContain("写法对齐");
-  const requestExample = new Map(sources).set(example.id, {
+  const rewrittenExample = new Map(sources).set(example.id, {
     ...example,
-    text: example.text.replace("response:", "request:"),
+    text: "response:\n- mode: a\n- mode: b",
   });
-  expect(renderFinding(problem, requestExample, false)).not.toContain("写法对齐");
-  const unrelated = { ...problem, rationale: "公开类型和示例的 mode 一致；调用方的请求编号不符。" };
-  expect(renderFinding(unrelated, sources, false)).not.toContain("写法对齐");
-  const distinct = {
-    ...problem,
-    rationale: `${problem.rationale} 此处分别描述 OtherReply 和 PacketReply。`,
-  };
-  expect(renderFinding(distinct, sources, true)).not.toContain("写法对齐");
-});
-
-test("uses original line numbers for CR-only excerpts without reading adjacent text", () => {
-  const cr = new Map(sources);
-  cr.set(note.id, {
-    ...note,
-    text: `request:\r${note.text.replaceAll("\n", "\r")}\rmode: unrelated`,
-    startLine: 9,
-    endLine: 13,
-  });
-  expect(renderFinding(problem, cr, false)).toContain("建议将 guide.md:10–12");
-  const clipped = {
-    ...problem,
-    locations: problem.locations.map((l) => (l.itemId === note.id ? { ...l, endLine: 11 } : l)),
-  };
-  expect(renderFinding(clipped, cr, false)).not.toContain("写法对齐");
+  const places =
+    "位置：guide.md:10–12（修改后）；wire.ts:10–16（修改后）；sample.md:10–12（修改后）";
+  const action = "若设计说明仍是规范，请先和调用方确认兼容范围。";
+  for (const rationale of [problem.rationale, `${problem.rationale}${action}`]) {
+    const finding = { ...problem, rationale };
+    const original = renderFinding(finding, sources, true);
+    expect(original).toBe(
+      [
+        `改动前已存在：${problem.title}`,
+        `${problem.condition} ${problem.impact}`,
+        rationale,
+        places,
+      ].join("\n"),
+    );
+    expect(renderFinding(finding, renamedType, true)).toBe(original);
+    expect(renderFinding(finding, rewrittenExample, true)).toBe(original);
+  }
 });
 
 test("keeps the recorded conditional action instead of choosing a side", () => {

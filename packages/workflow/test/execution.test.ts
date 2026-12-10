@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { validateWorkflowRecordChain } from "@lorelum/judge-protocol";
-import type { ModelPort, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
+import type { ModelPort, ModelRequest, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
 import { runEvidenceReview } from "../src/evidence-review.js";
 import { finalizeExecution } from "../src/execution-finalizer.js";
 import { capturePermissionRecord, captureWorkspaceRecord } from "../src/execution-records.js";
@@ -611,8 +611,8 @@ linux("execution deadlines", () => {
       maxOutputBytes: 100,
     },
   ];
-  async function fixture() {
-    const { plan, proposal } = await confirmedPlan();
+  async function fixture(confirmed?: Pick<ExecutionFixture, "plan" | "proposal">) {
+    const { plan, proposal } = confirmed ?? (await confirmedPlan());
     const workspace = await discoverWorkspace(root, []);
     const permission: ExecutionPermission = {
       planIdentity: proposal.identity,
@@ -677,21 +677,137 @@ linux("execution deadlines", () => {
     };
   }
 
+  const passingVerdict = {
+    schema: "lorelum.judge.verdict/v1",
+    criterionId: "c",
+    verdict: "met",
+    evidenceIds: [workflowCheckEvidenceId("check")],
+  };
+  const passingResponse = {
+    kind: "message" as const,
+    content: JSON.stringify({ verdicts: [passingVerdict] }),
+  };
+
+  test.each(["disclosure", "provider"] as const)(
+    "passive observation preserves dispatch, usage and results across a Judge timeout during %s",
+    async (pending) => {
+      const confirmed = await confirmedPlan();
+      const expiresAt = Date.now() + 60000;
+      const elapsed = spyOn(performance, "now").mockReturnValue(0);
+      async function run(onEvent?: (event: ExecutionLifecycleEvent) => void) {
+        const { session, permission } = await fixture(confirmed);
+        const calls: Record<string, unknown>[] = [];
+        const late = Promise.withResolvers<void>();
+        let attemptSignal: AbortSignal | undefined;
+        let sequence = 0;
+        const model: ModelPort = {
+          async generate({ signal, ...request }) {
+            calls.push({ model: request, aborted: signal.aborted });
+            if (request.runId === "implementation")
+              return { kind: "structured", value: { type: "done" } };
+            if (request.stepIndex === 0) {
+              attemptSignal = signal;
+              await late.promise;
+            }
+            return passingResponse;
+          },
+        };
+        const { review } = llmReview(model);
+        const verification = {
+          checks,
+          review: {
+            input: { ...review.input, id: "independent", repetitions: 2, timeoutMs: 50 },
+            ports: {
+              model,
+              clock: { now: () => new Date(0) },
+              nextId: (prefix: string) => `${prefix}-${++sequence}`,
+            },
+          },
+        };
+        const approval = session.propose(
+          {
+            ...permission,
+            expiresAt,
+            limits: { ...permission.limits, modelCalls: 3 },
+            verificationIdentity: verificationIdentity(verification),
+          },
+          verification,
+        );
+        session.authorize(approval.identity, model, "decision:compare");
+        const { removeWorkspace, workspaceRoot, ...result } = await session.implement({
+          model,
+          signal: new AbortController().signal,
+          runId: "implementation",
+          ...(onEvent ? { onEvent } : {}),
+          ...(pending === "disclosure"
+            ? {
+                async authorizeModelCall(id: string, { signal, ...request }: ModelRequest) {
+                  calls.push({ approval: id, request });
+                  if (request.runId === "independent" && request.stepIndex === 0) {
+                    attemptSignal = signal;
+                    await late.promise;
+                  }
+                  return true;
+                },
+              }
+            : {}),
+          sandbox: {
+            async run({ root: _root, signal, ...request }) {
+              calls.push({ sandbox: request, aborted: signal.aborted });
+              return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+            },
+          },
+        });
+        try {
+          expect(workspaceRoot).not.toBeNull();
+          expect(attemptSignal?.aborted).toBe(true);
+          const usage = { ...result.usage };
+          late.resolve();
+          await setImmediate();
+          expect(result.usage).toEqual(usage);
+          expect(result.usage.modelCalls).toBe(pending === "disclosure" ? 2 : 3);
+          expect(calls.filter((call) => "model" in call)).toHaveLength(usage.modelCalls);
+          expect(calls.filter((call) => "sandbox" in call)).toHaveLength(1);
+          expect(result.evidence?.review).toMatchObject({
+            ok: true,
+            value: {
+              completeness: "partial",
+              execution: {
+                attempts: [
+                  { status: "failed", failure: { code: "timeout" } },
+                  { status: "completed" },
+                ],
+              },
+            },
+          });
+          expect(result.status).toBe("failed");
+          return { calls, result };
+        } finally {
+          await removeWorkspace?.();
+        }
+      }
+      try {
+        const unobserved = await run();
+        const events: ExecutionLifecycleEvent[] = [];
+        const observed = await run((event) => events.push(event));
+        const starts = events.filter(
+          (event) => event.kind === "model" && event.stage === "started",
+        );
+        expect(starts).toHaveLength(unobserved.result.usage.modelCalls);
+        expect(observed).toEqual(unobserved);
+      } finally {
+        elapsed.mockRestore();
+      }
+    },
+  );
+
   test("preserves a partial independent review and fails the execution", async () => {
     const { session, permission } = await fixture();
     let calls = 0;
     const model: ModelPort = {
       async generate() {
         if (++calls === 1) return { kind: "structured", value: { type: "done" } };
-        if (calls === 2) {
-          const verdict = {
-            schema: "lorelum.judge.verdict/v1",
-            criterionId: "c",
-            verdict: "met",
-            evidenceIds: [workflowCheckEvidenceId("check")],
-          };
-          return { kind: "message", content: JSON.stringify({ verdicts: [verdict] }) };
-        }
+        if (calls === 2) return passingResponse;
         throw new Error("provider unavailable");
       },
     };
@@ -732,16 +848,7 @@ linux("execution deadlines", () => {
   test.each([false, true])("settles review before cleanup (rejects: %s)", async (rejectCleanup) => {
     const { session, permission } = await fixture();
     const model = actionModel({ type: "done" });
-    const checker = () => ({
-      verdicts: [
-        {
-          schema: "lorelum.judge.verdict/v1",
-          criterionId: "c",
-          verdict: "met",
-          evidenceIds: [workflowCheckEvidenceId("check")],
-        },
-      ],
-    });
+    const checker = () => ({ verdicts: [passingVerdict] });
     const verification: VerificationConfiguration = {
       checks: checks.map((check) => ({
         ...check,

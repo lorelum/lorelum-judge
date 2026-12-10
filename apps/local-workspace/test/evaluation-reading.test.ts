@@ -105,7 +105,7 @@ function verdict(
   };
 }
 
-test("historical result leads with the review decision and relevant missing revisions", () => {
+test("historical results lead with the limits of the review and relevant missing revisions", () => {
   const record = stored({
     problems: [mismatch],
     summary: [
@@ -172,16 +172,15 @@ test("historical result leads with the review decision and relevant missing revi
   });
   record.issues.push({ code: "byte_or_file_limit", message: "已取得材料达到数量上限。" });
   const { summary, details } = readEvaluation(record);
-  expect(summary.split("\n")[0]).toContain("证据不足以建议批准");
+  expect(summary.split("\n")[0]).toContain("结论限于已检查的材料");
+  expect(summary + details).not.toContain("批准");
   const scope = summary.split("\n\n")[1] ?? "";
   for (const name of ["query-service.ts", "reader.ts", "projection.ts", "metadata.ts（修改后）"])
     expect(scope).toContain(name);
   expect(scope).toContain("规格和协议");
   expect(scope).not.toContain("reader.test.ts");
   expect(scope).toContain("未运行代码或测试");
-  expect(summary).toContain(
-    `status: success 或 status: failure 实现响应解析时，${mismatch.impact}`,
-  );
+  expect(summary).toContain(mismatch.condition);
   expect(summary).toContain("design.md:55–63");
   expect(details).toContain("审查方需补读并核实");
   expect(details.indexOf("SEMANTIC_INDEX_VERSION")).toBeLessThan(details.indexOf("CACHE_ROOT"));
@@ -445,36 +444,17 @@ test("opinions and mixed citations stay qualified in both summaries and criterio
   }
 });
 
-test("a partial status, a historical omission or an uncited question is not approval advice", () => {
-  const report = stored({ pending: [] });
-  const result = report.result;
-  if (!result) throw new Error("Missing result fixture");
-  expect(readEvaluation(report).summary).not.toContain("批准");
-  report.source.omitted = ["old.ini", "new.ini"];
-  report.source.comparisons = [
-    {
-      source: "PR",
-      kind: "git",
-      base: "base",
-      head: "head",
-      addedPaths: ["new.ini"],
-      deletedPaths: ["old.ini"],
-    },
-  ];
-  result.pending = [
-    { ...pendingRanking, question: "What did old.ini contain?", reason: "old.ini was deleted." },
-  ];
-  expect(readEvaluation(report).summary).not.toContain("批准");
-  result.pending = [
-    { ...pendingRanking, reason: "Need the current version of new.ini.", evidenceIds: [] },
-  ];
-  expect(readEvaluation(report).summary).not.toContain("批准");
-  result.pending = [{ ...pendingRanking, reason: "new.ini was missing.", evidenceIds: ["design"] }];
-  expect(readEvaluation(report).summary).not.toContain("批准");
-  result.pending = [
-    { ...pendingRanking, reason: "Need the current version of new.ini.", evidenceIds: ["design"] },
-  ];
-  expect(readEvaluation(report).summary).toContain("证据不足以建议批准");
+test("a recorded request for a missing head revision stays a coverage gap", () => {
+  const reason = "Need the current version of new.ini.";
+  const report = stored({
+    pending: [{ ...pendingRanking, question: "Which encoding is used?", reason }],
+  });
+  report.source.omitted = ["new.ini"];
+  report.source.comparisons[0]!.addedPaths = ["new.ini"];
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain("new.ini（修改后）");
+  expect(details).toContain(reason);
+  expect(summary + details).not.toContain("批准");
 });
 
 test("a head citation does not turn a question about the old reader into a head requirement", () => {

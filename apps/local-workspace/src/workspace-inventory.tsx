@@ -27,7 +27,7 @@ export function WorkspaceInventory({
   setReadPaths,
   setWritePaths,
 }: {
-  candidates: InventoryPath[];
+  candidates: readonly InventoryPath[];
   readPaths: string;
   writePaths: string;
   setReadPaths: (paths: string) => void;

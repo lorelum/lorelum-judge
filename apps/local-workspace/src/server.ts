@@ -1,10 +1,12 @@
 import { readFile, realpath } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { decodeWorkspaceCommand, type WorkspaceCommand } from "./workspace-actions.js";
+import type { ActionResult, WorkflowEvent, WorkspaceState } from "./workspace-contract.js";
 
 export interface WorkspaceSession {
-  dispatch(action: string, payload: unknown): Promise<unknown>;
-  snapshot(): unknown;
-  subscribe(listener: (event: unknown) => void): () => void;
+  execute(command: WorkspaceCommand): Promise<ActionResult>;
+  snapshot(): WorkspaceState;
+  subscribe(listener: (event: WorkflowEvent) => void): () => void;
 }
 
 export interface WorkspaceServerOptions {
@@ -216,8 +218,10 @@ export function createWorkspaceServer(options: WorkspaceServerOptions) {
           } catch (error) {
             return denied(error instanceof RangeError ? 413 : 400);
           }
+          const command = decodeWorkspaceCommand(actionMatch[1]!, payload);
+          if (!command) return denied(400);
           try {
-            return json({ result: await options.session.dispatch(actionMatch[1]!, payload) });
+            return json({ result: await options.session.execute(command) });
           } catch {
             return json({ error: "Action failed" }, 500);
           }

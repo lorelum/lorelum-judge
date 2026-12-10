@@ -337,7 +337,7 @@ function bindReview(
   }
   if (checker !== undefined || ports.checker !== undefined || ports.model !== model)
     throw new Error("Review configuration or disclosure not authorized");
-  return { kind: "llm", ...data, model };
+  return { kind: "llm", ...data };
 }
 
 /** Host-owned, single-use permission. Serialized proposals are never capabilities. */

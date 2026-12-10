@@ -43,22 +43,15 @@ function evidenceKind(ids: readonly string[], sources: Sources) {
   return kind;
 }
 
-function coverage(report: CodeEvaluationReport, result: Result, sources: Sources) {
-  const unresolved = [
-    ...result.pending.map((p) => ({
-      text: `${p.question} ${p.reason}`,
-      premise: p.reason,
-      evidence: p.evidenceIds,
-    })),
-    ...result.verdicts
-      .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
-      .map((v) => ({
-        text: v.rationale ?? "",
-        premise: v.rationale ?? "",
-        evidence: v.evidenceIds,
-      })),
-  ];
-  const words = identifiers(unresolved.map((item) => item.text).join(" "));
+function coverage(report: CodeEvaluationReport, result: Result) {
+  const words = identifiers(
+    [
+      ...result.pending.map((p) => `${p.question} ${p.reason}`),
+      ...result.verdicts
+        .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
+        .map((v) => v.rationale),
+    ].join(" "),
+  );
   const omitted = [...new Set(report.source.omitted)];
   const relevant = omitted.filter((path) => mentioned(path, words));
   const limits: string[] = [];
@@ -84,7 +77,6 @@ function coverage(report: CodeEvaluationReport, result: Result, sources: Sources
   });
   const missing = new Set<string>();
   const priorOmissions = new Set<string>();
-  const missingHead = new Set<string>();
   const unresolvedPaths = new Set<string>();
   const names = relevant.length ? relevant : omitted;
   for (const path of names) {
@@ -113,7 +105,6 @@ function coverage(report: CodeEvaluationReport, result: Result, sources: Sources
     if (!head.length && (added || (old.length && deleted === false))) {
       missing.add(`${name}（修改后）`);
       unresolvedPaths.add(path);
-      missingHead.add(path);
     } else if (!old.length && (deleted || (head.length && added === false))) {
       missing.add(`${name}（修改前）`);
       unresolvedPaths.add(path);
@@ -161,34 +152,9 @@ function coverage(report: CodeEvaluationReport, result: Result, sources: Sources
     );
     limits.push(`未看到完整内容：${[...labels].join("、")}。`);
   }
-  for (const item of named) {
-    if (item.side === "new" && item.version === comparison?.head) missingHead.add(item.path);
-  }
-  // A partial run or an unrelated omission is not a recommendation about approval.
-  const currentEvidence = new Set(
-    report.source.items
-      .filter((s) => s.role === "target" && s.side === "new" && s.version === comparison?.head)
-      .map((s) => s.id),
-  );
-  // The citation can be at head even when the *question* is about the old file. Require
-  // an explicit request for the new version of that file; otherwise report coverage only.
-  const headNames = new Set([...missingHead].flatMap(namesOf));
-  const uncoveredChange = unresolved.some(({ premise, evidence }) => {
-    if (
-      !evidence.some((id) => currentEvidence.has(id)) ||
-      evidenceKind(evidence, sources) !== "material"
-    )
-      return false;
-    const required = premise.matchAll(
-      /(?:(?:缺少|缺失|未取得|未见)\s*(?:新(?:版本)?|当前|修改后)(?:的)?\s*|\b(?:need|missing) (?:the )?(?:new|current|head) (?:version of )?)[`"']?([\w@/-]+(?:\.[\w@/-]+)*)/gi,
-    );
-    for (const [, name] of required) if (name && headNames.has(name)) return true;
-    return false;
-  });
   return {
     text: limits.join(""),
     relevant: relevant.filter((path) => unresolvedPaths.has(path)),
-    uncoveredChange,
   };
 }
 
@@ -222,7 +188,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       !comparison || problem.attribution === "introduced" || problem.attribution === "amplified";
     (primary ? changes : other).push(problem);
   }
-  const scope = coverage(report, result, sources);
+  const scope = coverage(report, result);
   const unknown = result.verdicts.filter(
     (v) => v.verdict === "unknown" || v.verdict === "insufficient",
   );
@@ -231,15 +197,13 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     !!scope.text ||
     result.pending.length > 0 ||
     unknown.length > 0;
-  const conclusion = scope.uncoveredChange
-    ? "待核实的改动尚未审全，本次审查的证据不足以建议批准。"
-    : limited
-      ? "本次审查只形成了局部判断，结论限于已检查的材料。"
-      : changes.length
-        ? "已审材料中有具体问题，处理建议如下。"
-        : comparison
-          ? "在已检查的改动中，未确认有本次新增或加重的问题。"
-          : "已检查的材料中没有单独列出的具体问题。";
+  const conclusion = limited
+    ? "本次审查只形成了局部判断，结论限于已检查的材料。"
+    : changes.length
+      ? "已审材料中发现了具体问题。"
+      : comparison
+        ? "在已检查的改动中，未确认有本次新增或加重的问题。"
+        : "已检查的材料中没有单独列出的具体问题。";
   const summary = [`结论：${stopped}${conclusion}`];
   if (stopped) summary[0] += "以下仅是停止前取得的观察。";
   let freshness = "";
@@ -376,7 +340,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   if (changes.length)
     summary.push(
       section(
-        comparison ? "本次改动的处理建议" : "发现与处理建议",
+        comparison ? "本次改动的发现" : "审查发现",
         changes.map((p) => renderFinding(p, sources, comparison)),
       ),
     );

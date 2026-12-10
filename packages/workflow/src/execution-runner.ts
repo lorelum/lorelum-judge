@@ -1,6 +1,5 @@
 import type { ProgramChecker, ReviewPorts } from "@lorelum/judge";
 import type { WorkflowAuthorization, WorkflowPlan } from "@lorelum/judge-protocol";
-import type { ModelPort, ModelResponse } from "@lorelum/judge-runtime";
 import { type EvidenceReviewResult, runEvidenceReviewWithDispatch } from "./evidence-review.js";
 import type {
   ExecutionDiff,
@@ -13,7 +12,7 @@ import type {
 } from "./execution.js";
 import { runActions } from "./execution-actions.js";
 import { DisclosureDenied, ExecutionBudget } from "./execution-budget.js";
-import { ExecutionTrace } from "./execution-events.js";
+import { ExecutionDispatch } from "./execution-dispatch.js";
 import { type ExecutionTerminal, finalizeExecution } from "./execution-finalizer.js";
 import type { CapturedWorkspace } from "./execution-records.js";
 import {
@@ -36,16 +35,13 @@ type ReviewData = Pick<VerificationConfiguration, "checks"> &
   Pick<ReviewPorts, "clock" | "nextId">;
 export type ApprovedReview =
   | { readonly kind: "none" }
-  | (ReviewData & { readonly kind: "llm"; readonly model: ModelPort })
+  | (ReviewData & { readonly kind: "llm" })
   | (ReviewData & { readonly kind: "program"; readonly checker: ProgramChecker });
 
 type IndependentReview = Exclude<ApprovedReview, { kind: "none" }>;
 
-function guardedPorts(
-  review: IndependentReview,
-  budget: ExecutionBudget,
-  trace?: ExecutionTrace,
-): ReviewPorts {
+function guardedPorts(review: IndependentReview, dispatch: ExecutionDispatch): ReviewPorts {
+  const { budget } = dispatch;
   const common = {
     ...(review.clock === undefined ? {} : { clock: review.clock }),
     ...(review.nextId === undefined ? {} : { nextId: review.nextId }),
@@ -66,14 +62,7 @@ function guardedPorts(
     ...common,
     model: {
       generate: async (request) => {
-        budget.guard();
-        let response: ModelResponse;
-        if (trace) response = await trace.model(review.model, request);
-        else {
-          budget.charge("modelCalls", 1);
-          // executeReview owns the attempt boundary, including timeout and cancellation.
-          response = await review.model.generate(request);
-        }
+        const response = await dispatch.model(request);
         budget.guard();
         request.signal.throwIfAborted();
         budget.charge("outputBytes", Buffer.byteLength(JSON.stringify(response)));
@@ -86,9 +75,9 @@ function guardedPorts(
 async function verify(
   frozen: IndependentCandidate,
   review: IndependentReview,
-  budget: ExecutionBudget,
-  trace?: ExecutionTrace,
+  dispatch: ExecutionDispatch,
 ): Promise<EvidenceReviewResult> {
+  const { budget } = dispatch;
   if (frozen.disclosureError !== null) throw new Error(frozen.disclosureError);
   return runEvidenceReviewWithDispatch(
     {
@@ -97,7 +86,8 @@ async function verify(
       candidateEvidence: frozen.disclosureFiles,
       checks: review.checks,
       signal: budget.signal,
-      ...(trace ? { onEvent: trace.emit, guard: budget.guard } : {}),
+      onEvent: dispatch.emit,
+      guard: budget.guard,
       authorize(stage, check) {
         budget.guard();
         // The approved record already validated command identity, scope and timeout.
@@ -108,7 +98,7 @@ async function verify(
       },
       review: {
         input: review.input,
-        ports: guardedPorts(review, budget, trace),
+        ports: guardedPorts(review, dispatch),
         ...(review.gate === undefined ? {} : { gate: review.gate }),
       },
     },
@@ -141,10 +131,7 @@ export async function runImplementation(input: {
     await closeWorkspaceReview(input.workspace);
     throw error;
   }
-  const trace =
-    options.onEvent || options.authorizeModelCall
-      ? new ExecutionTrace(options.onEvent, budget, options.authorizeModelCall)
-      : undefined;
+  const dispatch = new ExecutionDispatch(budget, options);
   let terminalReason: ExecutionLifecycleEvent["reason"];
   const observations: ExecutionObservation[] = [];
   let snapshot: WorkspaceSnapshot | undefined;
@@ -169,14 +156,14 @@ export async function runImplementation(input: {
           throw new Error("Verification checks do not match the confirmed plan");
       }
       snapshot = await createWorkspaceSnapshot(input.workspace, budget.guard, budget.signal);
-      await runActions(snapshot.root, plan, permission, options, budget, observations, trace);
+      await runActions(snapshot.root, plan, permission, options.runId, dispatch, observations);
       budget.guard();
       if (review.kind === "none") throw new Error("Independent verification was not authorized");
       const disclosurePaths = permission.disclosures.includes("file-content")
         ? new Set(permission.readPaths)
         : undefined;
       frozen = await freezeCandidate(snapshot.root, budget.guard, disclosurePaths);
-      evidence = await verify(frozen, review, budget, trace);
+      evidence = await verify(frozen, review, dispatch);
       budget.guard();
       comparison = await compareCandidate(snapshot.baseline, frozen, budget.guard);
     } finally {
@@ -216,7 +203,7 @@ export async function runImplementation(input: {
       ...(evidence ? { evidence } : {}),
       ...(frozen ? { candidateIdentity: frozen.identity } : {}),
     };
-    trace?.failAction(status);
+    dispatch.failAction(status);
   }
   const cleanupErrors: string[] = [];
   try {
@@ -259,7 +246,7 @@ export async function runImplementation(input: {
     observations,
     cleanupErrors,
   });
-  trace?.emit({
+  dispatch.emit({
     kind: "terminal",
     id: "terminal",
     stage: "result",

@@ -53,9 +53,13 @@ and unlinks symlinks inside the stopped workspace. Repeated calls are safe.
 check, review and termination checkpoints. Events contain metadata, not file
 contents or command output; path and command references may still require
 filtering. The trusted host assigns session identity and sequence and projects
-only data permitted for display. Observer exceptions do not grant authority,
-and authority is rechecked after callbacks before side effects. Events are
-in-memory observations, not a persistent history or proof of model reasoning.
+only data permitted for display. Listening does not authorize a call or change
+how it is metered. `authorizeModelCall`, when supplied, approves each exact
+request before dispatch, including independent review attempts. A host can
+revoke during a callback; authority is rechecked before dispatch. Observer
+exceptions do not change the outcome. Judge owns independent attempt timeouts;
+a timed-out attempt is not a revocation of the execution permission.
+Events are in-memory observations, not a persistent history or proof of model reasoning.
 
 For a program-based judge review, the trusted host must also pass the exact
 `verification.review.ports.checker` function as the fourth `authorize` argument.

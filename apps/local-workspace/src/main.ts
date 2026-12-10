@@ -36,7 +36,7 @@ const session = new SessionRouter({
     : {}),
 });
 if (endpoint && model) {
-  const selected = (await session.dispatch("model.configured", {})) as { ok: boolean };
+  const selected = await session.execute({ action: "model.configured", payload: {} });
   if (!selected.ok) throw new Error("Could not select the host-configured model at startup");
 }
 const server = createWorkspaceServer({

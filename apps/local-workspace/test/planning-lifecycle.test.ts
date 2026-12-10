@@ -6,48 +6,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateWorkflowSessionEvent } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
-import type { ActiveRuns } from "../src/task-stop.js";
+import { call, required, sources, task } from "./session-fixtures.js";
 
-const task = {
-  schema: "lorelum.judge.task-contract/v1",
-  id: "task",
-  taskClass: "code",
-  text: "Update the note",
-};
-const inputs = {
-  task,
-  sources: [
-    {
-      id: "request",
-      kind: "user",
-      locator: "user",
-      version: "1",
-      content: task.text,
-      status: "available",
-    },
-  ],
-};
+const inputs = { task, sources };
 const offline = {
   targetPath: "note.txt",
   replacement: "updated",
   checkDescription: "Check the note",
 };
 const pr = { id: "plan", text: task.text, url: "https://github.com/test/project/pull/1" };
-type State = {
-  planningRunning: boolean;
-  activeRuns: ActiveRuns;
-  workspace: { identity: string } | null;
-  planningSessionIdentity: string | null;
-  plan: { identity: string; revision: number; status: string } | null;
-  disclosure: { identity: string; request: { sources: { locator: string }[] } } | null;
-};
-const call = async (session: SessionRouter, action: string, payload: unknown) =>
-  (await session.dispatch(action, payload)) as {
-    ok: boolean;
-    state: State;
-    error?: { message: string };
-  };
-
 function planningEvents(session: SessionRouter) {
   const events: { status: string; running: boolean }[] = [];
   session.subscribe((event) => {
@@ -55,7 +22,7 @@ function planningEvents(session: SessionRouter) {
     if (checked.ok)
       events.push({
         status: checked.value.status,
-        running: (session.snapshot() as State).planningRunning,
+        running: session.snapshot().planningRunning,
       });
   });
   return events;
@@ -74,19 +41,19 @@ test.each(["A", "B"])(
       for (const expected of [
         {},
         { identity: id },
-        { identity: a.state.planningSessionIdentity },
+        { identity: required(a.state.planningSessionIdentity, "planning session identity") },
       ]) {
-        expect(await call(session, "planning.preview", expected)).toMatchObject({
+        expect(await session.dispatch("planning.preview", expected)).toMatchObject({
           ok: false,
           state: { disclosure: null, plan: null },
         });
       }
       const preview = await call(session, "planning.preview", {
-        identity: b.state.planningSessionIdentity,
+        identity: required(b.state.planningSessionIdentity, "planning session identity"),
       });
       expect(preview.ok).toBe(true);
       const stale = await call(session, "planning.preview", {
-        identity: a.state.planningSessionIdentity,
+        identity: required(a.state.planningSessionIdentity, "planning session identity"),
       });
       expect(stale.ok).toBe(false);
       expect(stale.state.disclosure).toEqual(preview.state.disclosure);
@@ -98,7 +65,7 @@ test.each(["A", "B"])(
 
 test("an ordinary revision can preview only the displayed plan and revision", async () => {
   const session = new SessionRouter();
-  const generate = async (expected: { identity: string | null; revision?: number }) => {
+  const generate = async (expected: { identity: string; revision?: number }) => {
     const preview = await call(session, "planning.preview", expected);
     expect(preview.ok).toBe(true);
     const grant = { identity: preview.state.disclosure!.identity, requestId: crypto.randomUUID() };
@@ -108,28 +75,34 @@ test("an ordinary revision can preview only the displayed plan and revision", as
     const { identity, revision } = generated.state.plan!;
     return { identity, revision };
   };
-  const rejectPreview = async (expected: object) => {
-    const rejected = await call(session, "planning.preview", {
+  const rejectPreview = async (expected: { identity?: string; revision?: number }) => {
+    const rejected = await session.dispatch("planning.preview", {
       ...expected,
       instructions: "Revise plan A",
     });
     expect(rejected).toMatchObject({
       ok: false,
-      error: { message: "Plan identity or revision does not match" },
+      error: expected.identity
+        ? { message: "Plan identity or revision does not match" }
+        : { code: "invalid_command" },
       state: { disclosure: null },
     });
   };
   try {
     await call(session, "model.offline", offline);
     const createdA = await call(session, "planning.create", { id: "A", inputs });
-    const a = await generate({ identity: createdA.state.planningSessionIdentity });
+    const a = await generate({
+      identity: required(createdA.state.planningSessionIdentity, "planning session identity"),
+    });
     const revised = await generate(a);
     await rejectPreview(a);
     await rejectPreview({ identity: revised.identity, revision: a.revision });
 
     const createdB = await call(session, "planning.create", { id: "B", inputs });
     await rejectPreview(a);
-    const b = await generate({ identity: createdB.state.planningSessionIdentity });
+    const b = await generate({
+      identity: required(createdB.state.planningSessionIdentity, "planning session identity"),
+    });
     expect(b.revision).toBe(a.revision);
     await rejectPreview(a);
     await rejectPreview({});
@@ -172,7 +145,7 @@ test.skipIf(process.platform !== "linux")(
       expect(createdA.ok).toBe(true);
       const b = await select("B");
       const stale = await call(session, "planning.preview", {
-        identity: createdA.state.planningSessionIdentity,
+        identity: required(createdA.state.planningSessionIdentity, "planning session identity"),
       });
       expect(stale.ok).toBe(false);
       expect(stale.state.disclosure).toBeNull();
@@ -182,7 +155,7 @@ test.skipIf(process.platform !== "linux")(
       expect(
         (
           await call(session, "planning.preview", {
-            identity: createdB.state.planningSessionIdentity,
+            identity: required(createdB.state.planningSessionIdentity, "planning session identity"),
           })
         ).state.disclosure?.request.sources,
       ).toContainEqual(expect.objectContaining({ locator: "selected-workspace", version: b }));
@@ -246,7 +219,7 @@ test("a PR metadata failure publishes an idle snapshot and the same submission c
     const created = await call(session, "planning.fromPullRequest", pr);
     expect(created.ok).toBe(true);
     const preview = await call(session, "planning.preview", {
-      identity: created.state.planningSessionIdentity,
+      identity: required(created.state.planningSessionIdentity, "planning session identity"),
     });
     expect(preview.state.disclosure?.request.sources).toContainEqual(
       expect.objectContaining({ locator: pr.url }),
@@ -273,17 +246,17 @@ test("stopping PR preparation produces one cancellation even if metadata arrives
     const events = planningEvents(session);
     const preparation = call(session, "planning.fromPullRequest", pr);
     await received.promise;
-    const first = (session.snapshot() as State).activeRuns.planning!;
+    const first = session.snapshot().activeRuns.planning!;
     expect(first.requestId).toBe(pr.id);
     const stopped = await call(session, "planning.stop", { identity: first.identity });
     expect(stopped.ok).toBe(true);
     expect(stopped.state.planningRunning).toBe(false);
     const replacement = call(session, "planning.fromPullRequest", pr);
-    const second = (session.snapshot() as State).activeRuns.planning!;
+    const second = session.snapshot().activeRuns.planning!;
     expect(second.requestId).toBe(first.requestId);
     expect(second.identity).not.toBe(first.identity);
     for (const payload of [{}, { identity: first.identity }]) {
-      const stale = await call(session, "planning.stop", payload);
+      const stale = await session.dispatch("planning.stop", payload);
       expect(stale.ok).toBe(false);
       expect(stale.state.activeRuns.planning).toEqual(second);
     }
@@ -313,7 +286,7 @@ test("a stop received after draft submission cannot cancel the committed plan", 
     await call(session, "model.offline", offline);
     const created = await call(session, "planning.create", { id: "plan", inputs });
     const preview = await call(session, "planning.preview", {
-      identity: created.state.planningSessionIdentity,
+      identity: required(created.state.planningSessionIdentity, "planning session identity"),
     });
     const payload = {
       identity: preview.state.disclosure!.identity,
@@ -322,7 +295,7 @@ test("a stop received after draft submission cannot cancel the committed plan", 
     await call(session, "planning.authorize", payload);
     const events = planningEvents(session);
     const generating = call(session, "planning.generate", payload);
-    const first = (session.snapshot() as State).activeRuns.planning!;
+    const first = session.snapshot().activeRuns.planning!;
     expect(first.requestId).toBe(payload.requestId);
     const result = await generating;
     expect(result.state.plan?.status).toBe("draft");
@@ -341,7 +314,7 @@ test("a stop received after draft submission cannot cancel the committed plan", 
     ).toBe(true);
     const recreated = await call(session, "planning.create", { id: "plan", inputs });
     const next = await call(session, "planning.preview", {
-      identity: recreated.state.planningSessionIdentity,
+      identity: required(recreated.state.planningSessionIdentity, "planning session identity"),
     });
     const nextPayload = {
       identity: next.state.disclosure!.identity,

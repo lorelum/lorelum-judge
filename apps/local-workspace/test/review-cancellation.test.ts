@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { SessionRouter } from "../src/session.js";
-import type { ActiveRuns } from "../src/task-stop.js";
+import { call, nextState, selectedModel } from "./session-fixtures.js";
 
 async function cancelDuringVerification(restart: boolean) {
   const originalFetch = globalThis.fetch;
@@ -118,45 +118,10 @@ async function cancelDuringVerification(restart: boolean) {
       config: { model: "review-model" },
     },
   });
-  type State = {
-    activeRuns: ActiveRuns;
-    model: { selectionId: string };
-    executionDisclosure: { identity: string } | null;
-    suggestions: { status: string; issues: unknown };
-    evaluation: {
-      status: string;
-      identity: string | null;
-      report: {
-        execution?: { attempts: { status: string }[] };
-        result?: { verdicts: { verdict: string }[] };
-      } | null;
-      text: string | null;
-    };
-    reviewTurns: {
-      id: string;
-      evaluation: State["evaluation"] | null;
-      suggestions: State["suggestions"] | null;
-    }[];
-  };
-  const call = async (action: string, payload: unknown) =>
-    (await session.dispatch(action, payload)) as { ok: boolean; state: State };
-  const next = (predicate: (state: State) => boolean): Promise<State> => {
-    const current = session.snapshot() as State;
-    if (predicate(current)) return Promise.resolve(current);
-    const { promise, resolve } = Promise.withResolvers<State>();
-    const unsubscribe = session.subscribe(() => {
-      const state = session.snapshot() as State;
-      if (predicate(state)) {
-        unsubscribe();
-        resolve(state);
-      }
-    });
-    return promise;
-  };
   try {
-    const selected = await call("model.configured", {});
-    const started = await call("evaluation.start", {
-      selectionId: selected.state.model.selectionId,
+    const selected = await call(session, "model.configured", {});
+    const started = await call(session, "evaluation.start", {
+      selectionId: selectedModel(selected.state).selectionId,
       turnId: "original",
       target: "https://github.com/up/project/pull/3",
       includeSuggestions: true,
@@ -167,28 +132,31 @@ async function cancelDuringVerification(restart: boolean) {
     await verificationStarted.promise;
     const originalRun = started.state.activeRuns.review!;
     expect(originalRun.requestId).toBe("original");
-    const cancelled = await call("evaluation.cancel", { identity: originalRun.identity });
+    const cancelled = await call(session, "evaluation.cancel", { identity: originalRun.identity });
     expect(cancelled.state.evaluation.status).toBe("cancelled");
     expect(cancelled.state.suggestions.status).toBe("cancelled");
     expect(cancelled.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
     expect(verificationSignal?.aborted).toBe(true);
     if (restart) {
-      const replacement = await call("evaluation.start", {
-        selectionId: selected.state.model.selectionId,
+      const replacement = await call(session, "evaluation.start", {
+        selectionId: selectedModel(selected.state).selectionId,
         turnId: "replacement",
         target: { kind: "snippet", text: "export const second = 2;" },
       });
       expect(replacement.ok).toBe(true);
       expect(replacement.state.evaluation.status).toBe("running");
       expect(replacement.state.activeRuns.review?.requestId).toBe("replacement");
-      for (const action of ["evaluation.cancel", "review.cancel"]) {
-        const stale = await call(action, { identity: originalRun.identity });
+      for (const action of ["evaluation.cancel", "review.cancel"] as const) {
+        const stale = await call(session, action, { identity: originalRun.identity });
         expect(stale.ok).toBe(false);
         expect(stale.state.activeRuns.review).toEqual(replacement.state.activeRuns.review);
       }
     }
     releaseVerification.resolve();
-    const state = await next((value) => value.reviewTurns[0]?.evaluation?.report != null);
+    const state = await nextState(
+      session,
+      (value) => value.reviewTurns[0]?.evaluation?.report != null,
+    );
     const original = state.reviewTurns[0]!;
     expect(original.id).toBe("original");
     expect(original.evaluation?.status).toBe("cancelled");
@@ -202,7 +170,7 @@ async function cancelDuringVerification(restart: boolean) {
       expect(state.evaluation.report).toBeNull();
       expect(state.suggestions.status).toBe("idle");
       releaseReplacement.resolve();
-      const finished = await next((value) => value.evaluation.status !== "running");
+      const finished = await nextState(session, (value) => value.evaluation.status !== "running");
       expect(["completed", "partial"]).toContain(finished.evaluation.status);
       expect(finished.evaluation.identity).toBeTruthy();
       expect(finished.reviewTurns[1]?.id).toBe("replacement");

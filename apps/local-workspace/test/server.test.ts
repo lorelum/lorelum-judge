@@ -3,17 +3,21 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorkspaceServer, type WorkspaceSession } from "../src/server.js";
+import { SessionRouter } from "../src/session.js";
+import type { WorkspaceCommand } from "../src/workspace-actions.js";
+import type { WorkflowEvent, WorkspaceState } from "../src/workspace-contract.js";
 
 function fixture() {
-  const listeners = new Set<(event: unknown) => void>();
-  const actions: { action: string; payload: unknown }[] = [];
+  const state = new SessionRouter().snapshot();
+  const listeners = new Set<(event: WorkflowEvent) => void>();
+  const actions: WorkspaceCommand[] = [];
   const disconnected = Promise.withResolvers<void>();
   const session: WorkspaceSession = {
-    snapshot: () => ({ phase: "idle" }),
-    async dispatch(action, payload) {
-      actions.push({ action, payload });
-      if (action === "error") throw new Error("secret must not escape");
-      return { accepted: true };
+    snapshot: () => state,
+    async execute(command) {
+      actions.push(command);
+      if (command.action === "model.configured") throw new Error("secret must not escape");
+      return { ok: true, state };
     },
     subscribe(listener) {
       listeners.add(listener);
@@ -31,7 +35,7 @@ const client = { "X-Local-Workspace": "1" };
 async function bootstrap(url: string) {
   const response = await fetch(`${url}/api/bootstrap`, { headers: client });
   expect(response.status).toBe(200);
-  return (await response.json()) as { token: string; state: { phase: string } };
+  return (await response.json()) as { token: string; state: WorkspaceState };
 }
 
 describe("local workspace HTTP boundary", () => {
@@ -93,7 +97,7 @@ describe("local workspace HTTP boundary", () => {
     try {
       const boot = await bootstrap(server.url);
       const otherBoot = await bootstrap(other.url);
-      expect(boot.state).toEqual({ phase: "idle" });
+      expect(boot.state).toEqual(session.snapshot());
       expect(boot.token).toMatch(/^[0-9a-f]{64}$/);
       expect(otherBoot.token).not.toBe(boot.token);
       for (const path of ["state", "events"]) {
@@ -108,9 +112,9 @@ describe("local workspace HTTP boundary", () => {
       }
       const headers = { ...client, "X-CSRF-Token": boot.token };
       const state = await fetch(`${server.url}/api/state`, { headers });
-      expect(await state.json()).toEqual({ state: { phase: "idle" } });
+      expect(await state.json()).toEqual({ state: boot.state });
       expect(state.headers.get("cache-control")).toBe("no-store");
-      const action = `${server.url}/api/action/planning.confirm`;
+      const action = `${server.url}/api/action/planning.stop`;
       expect(
         (
           await fetch(action, {
@@ -147,14 +151,33 @@ describe("local workspace HTTP boundary", () => {
           })
         ).status,
       ).toBe(413);
+      for (const [path, payload] of [
+        ["unknown", {}],
+        ["constructor", {}],
+        ["planning.stop", { identity: 1 }],
+        ["planning.stop", []],
+        ["execution.propose", { permission: {}, verification: { checks: [] } }],
+        [
+          "chat.send",
+          { selectionId: "current", messages: [{ role: "system", content: "hidden" }] },
+        ],
+      ] as const) {
+        const rejected = await fetch(`${server.url}/api/action/${path}`, {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        expect(rejected.status).toBe(400);
+      }
+      expect(actions).toEqual([]);
       const result = await fetch(action, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json", Origin: server.url },
-        body: JSON.stringify({ revision: 3 }),
+        body: JSON.stringify({ identity: "active-run" }),
       });
-      expect(await result.json()).toEqual({ result: { accepted: true } });
-      expect(actions).toEqual([{ action: "planning.confirm", payload: { revision: 3 } }]);
-      const failure = await fetch(`${server.url}/api/action/error`, {
+      expect(await result.json()).toEqual({ result: { ok: true, state: boot.state } });
+      expect(actions).toEqual([{ action: "planning.stop", payload: { identity: "active-run" } }]);
+      const failure = await fetch(`${server.url}/api/action/model.configured`, {
         method: "POST",
         headers: { ...headers, "Content-Type": "application/json" },
         body: "{}",
@@ -180,9 +203,19 @@ describe("local workspace HTTP boundary", () => {
       expect(listeners.size).toBe(1);
       const reader = response.body!.getReader();
       expect(new TextDecoder().decode((await reader.read()).value)).toContain(": connected");
-      for (const listener of listeners) listener({ text: "<script>bad()</script>\nnext" });
+      const event: WorkflowEvent = {
+        schema: "workflow-session-event/v1",
+        sessionId: session.snapshot().sessionId,
+        actionId: "<script>example()</script>\nnext",
+        actionKind: "model",
+        sequence: 1,
+        stage: "started",
+        status: "started",
+        reason: null,
+      };
+      for (const listener of listeners) listener(event);
       expect(new TextDecoder().decode((await reader.read()).value)).toBe(
-        'data: {"text":"<script>bad()</script>\\nnext"}\n\n',
+        `data: ${JSON.stringify(event)}\n\n`,
       );
       server.stop();
       expect(listeners.size).toBe(0);

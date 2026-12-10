@@ -1,9 +1,4 @@
-import {
-  type ModelPort,
-  type ModelRequest,
-  type ModelResponse,
-  withAttemptBoundary,
-} from "@lorelum/judge-runtime";
+import { type ModelRequest, type ModelResponse, withAttemptBoundary } from "@lorelum/judge-runtime";
 import type { ExecutionLifecycleEvent, ImplementationOptions } from "./execution.js";
 import { DisclosureDenied, type ExecutionBudget } from "./execution-budget.js";
 
@@ -15,19 +10,21 @@ function failure(signal: AbortSignal): "failed" | "timed_out" | "cancelled" {
   return signal.reason?.name === "TimeoutError" ? "timed_out" : "cancelled";
 }
 
-/** Coordinates the host's per-call disclosure decision with budget checks and lifecycle events. */
-export class ExecutionTrace {
+/** Dispatches to the approved recipient and meters side effects whether or not a host observes them. */
+export class ExecutionDispatch {
   #sequence = 0;
   #active: { action: Action; allowed: boolean } | undefined;
   constructor(
-    private readonly observe: ImplementationOptions["onEvent"],
-    private readonly budget: ExecutionBudget,
-    private readonly authorizeModelCall: ImplementationOptions["authorizeModelCall"],
+    readonly budget: ExecutionBudget,
+    private readonly options: Pick<
+      ImplementationOptions,
+      "model" | "authorizeModelCall" | "onEvent"
+    >,
   ) {}
   readonly emit = (event: ExecutionLifecycleEvent): void => {
     try {
-      const observe = this.observe;
-      observe?.(event);
+      const { onEvent } = this.options;
+      onEvent?.(event);
     } catch {
       // Host UI errors cannot override runtime results.
     }
@@ -74,36 +71,37 @@ export class ExecutionTrace {
       status: active.allowed ? status : "denied",
     });
   }
-  async model(model: ModelPort, request: ModelRequest) {
+  #guardRequest(signal: AbortSignal): void {
+    this.budget.guard();
+    signal.throwIfAborted();
+  }
+  async model(request: ModelRequest): Promise<ModelResponse> {
     const { signal } = request;
     const id = `model-${++this.#sequence}`;
     let allowed = false;
     try {
-      this.budget.guard();
-      signal.throwIfAborted();
-      if (this.authorizeModelCall) this.budget.checkCharge("modelCalls", 1);
-      const decision = this.authorizeModelCall?.(id, request);
+      this.#guardRequest(signal);
+      this.budget.checkCharge("modelCalls", 1);
+      const decision = this.options.authorizeModelCall?.(id, request);
       this.emit({ kind: "model", id, stage: "proposed", status: "proposed" });
       const approved = decision === undefined || (await withAttemptBoundary(decision, signal));
-      this.budget.guard();
-      signal.throwIfAborted();
+      this.#guardRequest(signal);
       if (!approved) this.budget.denyModelCall();
-      if (!this.authorizeModelCall) this.budget.checkCharge("modelCalls", 1);
       allowed = true;
       this.emit({ kind: "model", id, stage: "authorization", status: "allowed" });
-      this.budget.guard();
-      signal.throwIfAborted();
+      this.#guardRequest(signal);
       this.budget.charge("modelCalls", 1);
       let pending: Promise<ModelResponse>;
       try {
-        pending = model.generate(request);
+        pending = this.options.model.generate(request);
       } finally {
         // A started event observes dispatch, including a port that throws synchronously.
         this.emit({ kind: "model", id, stage: "started", status: "started" });
       }
+      // Stop waiting on cancellation. Only Judge sets a timeout for a review attempt;
+      // when it expires, Judge aborts this request without revoking the whole execution.
       const result = await withAttemptBoundary(pending, signal);
-      this.budget.guard();
-      signal.throwIfAborted();
+      this.#guardRequest(signal);
       this.emit({ kind: "model", id, stage: "result", status: "completed" });
       return result;
     } catch (error) {

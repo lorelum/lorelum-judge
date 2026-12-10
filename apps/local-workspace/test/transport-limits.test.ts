@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { createConfiguredModel } from "../src/model.js";
 import { SessionRouter } from "../src/session.js";
+import { projectWorkspaceState } from "../src/workspace-projection.js";
+import { call, required, selectedModel, sources, success, task } from "./session-fixtures.js";
 
 const endpoint = "https://model.example.invalid/v1";
 const limit = 4 * 1024 * 1024;
@@ -32,13 +34,6 @@ function generate(signal = new AbortController().signal) {
   });
 }
 
-const call = async (session: SessionRouter, action: string, payload: unknown) =>
-  (await session.dispatch(action, payload)) as {
-    ok: boolean;
-    error?: { message: string };
-    state: { model: { selectionId: string } | null; chatTurns: { reply: string }[] };
-  };
-
 test("padded model credentials are sent canonically and both forms remain protected", async () => {
   const key = "fixture-wire-key";
   const raw = `\t ${key} \t`;
@@ -56,8 +51,7 @@ test("padded model credentials are sent canonically and both forms remain protec
         model: "demo",
         apiKey: raw,
       });
-      const selectionId = selected.state.model?.selectionId;
-      expect(selected.ok).toBe(true);
+      const { selectionId } = selectedModel(success(selected));
       for (const content of [raw, key]) {
         const rejected = await call(session, "chat.send", {
           selectionId,
@@ -98,7 +92,7 @@ test("rejects unsafe bearer credentials and canonical conflicts without replacin
     apiKey: "valid\\opaque%21~",
   });
   expect(valid.ok).toBe(true);
-  for (const apiKey of [" \t", "demo-key\r\n", "a\tb", "a b", "x\u0000y", "ñ", " model "]) {
+  for (const apiKey of [" \t", "demo-key\r\n", "a\tb", "a b", "x\u0000y", "ñ"]) {
     const rejected = await call(session, "model.configure", { endpoint, model: "demo", apiKey });
     expect(rejected.ok).toBe(false);
     expect(rejected.state.model?.selectionId).toBe(valid.state.model?.selectionId);
@@ -111,6 +105,54 @@ test("rejects unsafe bearer credentials and canonical conflicts without replacin
   });
   expect(collision.ok).toBe(false);
   expect(JSON.stringify(collision)).not.toContain(key);
+});
+
+test("a credential named planningSessionIdentity leaves first-preview identity usable", async () => {
+  const session = new SessionRouter();
+  try {
+    success(
+      await call(session, "model.configure", {
+        endpoint,
+        model: "demo",
+        apiKey: "planningSessionIdentity",
+      }),
+    );
+    const created = success(
+      await call(session, "planning.create", {
+        id: "plan",
+        inputs: { task, sources },
+      }),
+    );
+    const preview = success(
+      await call(session, "planning.preview", {
+        identity: required(created.planningSessionIdentity, "planning identity"),
+      }),
+    );
+    expect(preview.disclosure?.request.task.id).toBe(task.id);
+  } finally {
+    await session.close();
+  }
+});
+
+test("opaque JSON masks both keys and values without changing the typed envelope or its source", async () => {
+  const session = new SessionRouter();
+  try {
+    const secret = "planningSessionIdentity";
+    const source = session.snapshot();
+    const definition = { nested: [{ [secret]: `before ${secret} after` }] };
+    source.execution.verification = {
+      checks: [],
+      review: { input: { definition, method: { kind: "program", checker: { id: "example" } } } },
+    };
+    const projected = projectWorkspaceState(source, new Set([secret]));
+    expect(projected.planningSessionIdentity).toBeNull();
+    expect(projected.execution.verification?.review.input.definition).toEqual({
+      nested: [{ "[redacted]": "before [redacted] after" }],
+    });
+    expect(definition.nested[0]).toEqual({ [secret]: `before ${secret} after` });
+  } finally {
+    await session.close();
+  }
 });
 
 test("PR planning rejects a protected path before any authenticated or anonymous lookup", async () => {
