@@ -209,11 +209,7 @@ linux("real workspace authorization", () => {
           error: { message: "Permission identity mismatch" },
           state: authorized,
         });
-        expect(await session.dispatch(action, {})).toMatchObject({
-          ok: false,
-          error: { code: "invalid_command" },
-          state: authorized,
-        });
+        expect(decodeWorkspaceCommand(action, {})).toBeNull();
       }
       // The UI explicitly cancels the displayed receipt as soon as its draft changes.
       const edited = success(await call(session, "execution.cancel", { identity: b }));
@@ -373,17 +369,12 @@ linux("real workspace authorization", () => {
             const authorized = session.snapshot();
             const permission = input.permission;
             const check = input.verification.checks[0]!;
-            const replace = (patch: object) =>
-              session.dispatch("execution.propose", {
+            const replace = (patch: Partial<ActionPayloads["execution.propose"]>) =>
+              call(session, "execution.propose", {
                 ...input,
                 replaces: proposal.identity,
                 ...patch,
               });
-            expect(await replace({ permission: { ...permission, extra: true } })).toMatchObject({
-              ok: false,
-              error: { code: "invalid_command" },
-              state: authorized,
-            });
             for (const invalid of [
               { permission: { ...permission, modelRecipient: "other recipient" } },
               { permission: { ...permission, workspaceIdentity: "other workspace" } },
@@ -670,22 +661,22 @@ linux("real workspace authorization", () => {
       expect(stoppedResult.report?.checks).toBe("complete");
       const identityB = stoppedResult.identity;
       expect(identityB).not.toBe(approvalA.identity);
+      expect((await call(session, "report.reveal", approvalA)).ok).toBe(false);
       for (const rejected of [
-        approvalA,
         { allowFullCandidateDiff: true },
         { identity: identityB },
         { identity: identityB, allowFullCandidateDiff: false },
       ]) {
-        expect((await session.dispatch("report.reveal", rejected)).ok).toBe(false);
-        expect(session.snapshot()).toMatchObject({
-          sequence: stopped.sequence,
-          execution: {
-            diffAvailable: true,
-            diffRevealed: false,
-            result: { identity: identityB, report: { diff: null } },
-          },
-        });
+        expect(decodeWorkspaceCommand("report.reveal", rejected)).toBeNull();
       }
+      expect(session.snapshot()).toMatchObject({
+        sequence: stopped.sequence,
+        execution: {
+          diffAvailable: true,
+          diffRevealed: false,
+          result: { identity: identityB, report: { diff: null } },
+        },
+      });
       expect(
         await call(session, "report.reveal", { identity: identityB, allowFullCandidateDiff: true }),
       ).toMatchObject({

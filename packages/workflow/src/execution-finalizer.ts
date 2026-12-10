@@ -4,15 +4,17 @@ import type {
   ExecutionDiff,
   ExecutionObservation,
   ExecutionUsage,
+  ImplementationReasonCode,
   ImplementationResult,
 } from "./execution.js";
 import { type CapturedWorkspace, createExecutionRecords } from "./execution-records.js";
 import type { CandidateComparison } from "./frozen-candidate.js";
 
 export type ExecutionTerminal =
-  | { status: "completed"; reason: string; evidence: EvidenceReviewResult }
+  | { status: "completed"; reasonCode: null; reason: string; evidence: EvidenceReviewResult }
   | {
       status: "cancelled" | "timed_out" | "failed";
+      reasonCode: ImplementationReasonCode;
       reason: string;
       evidence?: EvidenceReviewResult;
       candidateIdentity?: string;
@@ -36,7 +38,12 @@ export function finalizeExecution(input: {
   const reason = [terminal.reason, ...cleanupErrors].join("; ");
   const evidence =
     status !== "completed" && terminal.evidence
-      ? { ...terminal.evidence, enforcement: "ineligible" as const, stopReason: terminal.reason }
+      ? {
+          ...terminal.evidence,
+          enforcement: "ineligible" as const,
+          stopReason: terminal.evidence.stopReason ?? terminal.reason,
+          stopReasonCode: terminal.evidence.stopReasonCode ?? terminal.reasonCode,
+        }
       : terminal.evidence;
   const detailReport =
     evidence &&
@@ -52,8 +59,10 @@ export function finalizeExecution(input: {
       },
       evidence,
     );
-  const result = {
-    status,
+  const result: ImplementationResult = {
+    ...(status === "completed"
+      ? { status, reasonCode: null }
+      : { status, reasonCode: terminal.reasonCode }),
     reason,
     diff,
     usage,
@@ -71,7 +80,7 @@ export function finalizeExecution(input: {
     "independent checks not completed",
     "review unavailable",
     "gate unavailable",
-    terminal.reason,
+    ...(terminal.reasonCode === null ? [] : [terminal.reasonCode]),
   ];
   try {
     const records = createExecutionRecords({
@@ -79,7 +88,7 @@ export function finalizeExecution(input: {
       workspaceRecord: input.workspaceRecord,
       authorization: input.authorization,
       status,
-      stopReason: reason,
+      stopReason: `${terminal.reasonCode ?? "completed"}${cleanupErrors.length ? "; cleanup unavailable" : ""}`,
       usage,
       ...(evidence ? { evidence } : {}),
       ...(candidateIdentity === undefined ? {} : { candidateIdentity }),
@@ -90,8 +99,7 @@ export function finalizeExecution(input: {
         detailReport?.quality === "pass" || detailReport?.quality === "fail"
           ? detailReport.quality
           : "unknown",
-      unknowns:
-        diff.status === "available" ? unknowns : [...unknowns, `diff unavailable: ${diff.reason}`],
+      unknowns: diff.status === "available" ? unknowns : [...unknowns, "diff unavailable"],
     });
     return { ...result, records };
   } catch (error) {

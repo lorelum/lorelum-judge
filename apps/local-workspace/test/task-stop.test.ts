@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { validateWorkflowSessionEvent } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
 import { SubmittedTask, submitDisclosure } from "../src/task-stop.js";
+import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import {
   call,
   connectionTestMessages,
@@ -75,11 +76,10 @@ test.each(["ordinary", "connection"])(
       const second = b.start();
       const replacement = session.snapshot().activeRuns.chat!;
       expect(replacement.requestId).toBe(b.id);
-      for (const payload of [{}, { identity: original.identity }]) {
-        const stale = await session.dispatch("chat.cancel", payload);
-        expect(stale.ok).toBe(false);
-        expect(stale.state.activeRuns.chat).toEqual(replacement);
-      }
+      expect(decodeWorkspaceCommand("chat.cancel", {})).toBeNull();
+      const stale = await call(session, "chat.cancel", { identity: original.identity });
+      expect(stale.ok).toBe(false);
+      expect(stale.state.activeRuns.chat).toEqual(replacement);
       submission.observe(replacement);
       const identity = required(await earlyStop, "replacement run identity");
       expect(identity).toBe(replacement.identity);
@@ -176,9 +176,9 @@ test.each(["planning", "chat"] as const)(
       const identity = await preview();
       const a = submitDisclosure(kind, identity);
       const b = submitDisclosure(kind, identity);
-      expect((await session.dispatch(`${kind}.authorize`, { identity })).ok).toBe(false);
+      expect(decodeWorkspaceCommand(`${kind}.authorize`, { identity })).toBeNull();
       expect((await call(session, `${kind}.authorize`, a.approval)).ok).toBe(true);
-      expect((await session.dispatch(`${kind}.generate`, { identity })).ok).toBe(false);
+      expect(decodeWorkspaceCommand(`${kind}.generate`, { identity })).toBeNull();
       expect((await call(session, `${kind}.dismissPreview`, b.approval)).ok).toBe(false);
       expect((await call(session, `${kind}.generate`, b.approval)).ok).toBe(false);
       expect(requests).toBe(0);

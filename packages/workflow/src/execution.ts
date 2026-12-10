@@ -22,6 +22,7 @@ import type {
   EvidenceReviewInput,
   EvidenceReviewResult,
 } from "./evidence-review.js";
+import type { ImplementationReasonCode } from "./execution-failure.js";
 import { safePath } from "./execution-paths.js";
 import {
   type CapturedWorkspace,
@@ -119,8 +120,17 @@ export type ExecutionDiff =
   | { readonly status: "available"; readonly text: string }
   | { readonly status: "unavailable"; readonly reason: string };
 
-export interface ImplementationResult {
-  readonly status: "completed" | "failed" | "cancelled" | "timed_out";
+export type { ImplementationReasonCode } from "./execution-failure.js";
+
+type ImplementationOutcome =
+  | { readonly status: "completed"; readonly reasonCode: null }
+  | {
+      readonly status: "failed" | "cancelled" | "timed_out";
+      readonly reasonCode: ImplementationReasonCode;
+    };
+
+export type ImplementationResult = ImplementationOutcome & {
+  /** Local diagnostic detail; use reasonCode for reporting the stop cause. */
   readonly reason: string;
   readonly workspaceRoot: string | null;
   /** Bound cleanup for the stopped private workspace, when one was created. */
@@ -131,7 +141,7 @@ export interface ImplementationResult {
   readonly evidence?: EvidenceReviewResult;
   readonly records?: WorkflowRecordChain;
   readonly detailReport?: EvidenceDetailReport;
-}
+};
 export interface ImplementationOptions {
   readonly model: ModelPort;
   readonly sandbox: SandboxPort;

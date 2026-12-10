@@ -144,7 +144,7 @@ describe("controlled execution consumer", { skip: process.platform !== "linux" }
       authorize(propose(draft, contentCommand, { readPaths: [] }));
       const result = await implement(sandbox);
       assert.equal(result.status, "failed");
-      assert.match(result.reason, /Read or disclosure not authorized/);
+      assert.equal(result.reasonCode, "authorization_denied");
     }));
 
   async function runCheck(command, inspectResult, afterCheck) {

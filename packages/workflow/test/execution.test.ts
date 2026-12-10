@@ -239,7 +239,7 @@ linux("controlled execution", () => {
     );
     expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "failed" });
     expect(result.status).toBe("failed");
-    expect(result.reason).toContain("verification");
+    expect(result.reasonCode).toBe("verification_unavailable");
     expect(result.usage.modelCalls).toBe(2);
     expect(unexpectedRun).not.toHaveBeenCalled();
     expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
@@ -251,6 +251,43 @@ linux("controlled execution", () => {
     expect(report.diff).toContain("+changed");
     expect(report.unknowns).not.toContain("diff unavailable");
     expect(result.diff).toEqual({ status: "available", text: report.diff });
+  });
+
+  test("a sandbox error mentioning a changed workspace is not a precondition failure", async () => {
+    const result = await implement(authorizeCommand(), {
+      async run() {
+        throw new Error("changed workspace");
+      },
+    });
+    expect(result.reason).toBe("changed workspace");
+    expect(result.reasonCode).toBe("error_or_unavailable");
+    expect(result.records?.execution.stopReason).toBe("error_or_unavailable");
+    expect(result.records?.report.unknowns).toContain("error_or_unavailable");
+    expect(JSON.stringify(result.records)).not.toContain("changed workspace");
+  });
+
+  test.each([
+    ["read denied", { type: "read", path: "secret.txt" }, "authorization_denied"],
+    [
+      "stale contents",
+      { type: "write", path: "file.txt", expectedIdentity: null, content: "new" },
+      "precondition_changed",
+    ],
+    ["next model call exceeds limit", { type: "read", path: "file.txt" }, "budget_or_timeout"],
+    ["done at limit", { type: "done" }, "verification_unavailable"],
+  ] as const)("classifies %s at its guard", async (_, action, expected) => {
+    const { session, permission } = fixture;
+    const model = actionModel(action);
+    const proposal = session.propose({
+      ...permission,
+      limits: { ...permission.limits, modelCalls: 1 },
+    });
+    session.authorize(proposal.identity, model, "decision:guard");
+    const result = await implement(model);
+    expect(result.usage.modelCalls).toBe(1);
+    expect(result.reasonCode).toBe(expected);
+    expect(result.records?.execution.stopReason).toBe(expected);
+    expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
   });
 
   for (const kind of ["model", "command"] as const) {
@@ -300,6 +337,7 @@ linux("controlled execution", () => {
           copy = result.workspaceRoot;
           expect(result.status).toBe("cancelled");
           expect(terminalReason).toBe(stop === "expiry" ? "expired" : "revoked");
+          expect(result.reasonCode).toBe(stop === "expiry" ? "expired" : "cancelled_or_revoked");
           expect(result.usage[kind === "model" ? "modelCalls" : "commands"]).toBe(
             stop === "started" ? 1 : 0,
           );
@@ -457,11 +495,7 @@ linux("controlled execution", () => {
       reason: expect.stringContaining("limit"),
     });
     expect(result.records?.report.diff).toBe("");
-    expect(
-      result.records?.report.unknowns.some(
-        (message) => message.includes("diff unavailable") && message.includes("limit"),
-      ),
-    ).toBe(true);
+    expect(result.records?.report.unknowns).toContain("diff unavailable");
   });
 
   test("excludes failure diff inspection from recorded execution time", async () => {
@@ -508,7 +542,11 @@ linux("controlled execution", () => {
       },
       cleanupErrors: [],
       observations: [],
-      terminal: { status: "failed", reason: "independent verification unavailable" },
+      terminal: {
+        status: "failed",
+        reasonCode: "verification_unavailable",
+        reason: "independent verification unavailable",
+      },
       diff,
     });
     expect(result.status).toBe("failed");
@@ -541,6 +579,7 @@ linux("controlled execution", () => {
     authorize(plan, { model: planningModel, config });
     const result = await implement(model);
     expect(result.status).toBe("cancelled");
+    expect(result.reasonCode).toBe("precondition_changed");
     expect(result.usage.modelCalls).toBe(0);
     expect(result.workspaceRoot).toBeNull();
   });
@@ -895,6 +934,7 @@ linux("execution deadlines", () => {
     copy = result.workspaceRoot;
     expect(result.evidence?.review).toMatchObject({ ok: true, value: { completeness: "partial" } });
     expect(result.status).toBe("failed");
+    expect(result.reasonCode).toBe("verification_unavailable");
     expect(result.records?.execution.status).toBe("failed");
     expect(result.evidence?.enforcement).toBe("ineligible");
   });
@@ -972,6 +1012,7 @@ linux("execution deadlines", () => {
       });
       copy = result.workspaceRoot;
       expect(result.status).toBe("completed");
+      expect(result.reasonCode).toBeNull();
       expect(cleanup).toHaveBeenCalledTimes(1);
       expect(cleanupCallsAtTerminal).toBe(1);
       expect(terminal).toMatchObject({ kind: "terminal", stage: "result", status: result.status });
@@ -988,7 +1029,7 @@ linux("execution deadlines", () => {
       if (rejectCleanup) {
         const diagnostic = "Workspace cleanup failed: close rejected";
         expect(result.reason).toContain(diagnostic);
-        expect(records.execution.stopReason).toContain(diagnostic);
+        expect(records.execution.stopReason).toBe("completed; cleanup unavailable");
       }
     } finally {
       cleanup.mockRestore();
@@ -1039,6 +1080,9 @@ linux("execution deadlines", () => {
         copy = result.workspaceRoot;
         expect(hungSignal?.aborted).toBe(true);
         expect(result.status).toBe(stop);
+        expect(result.reasonCode).toBe(
+          stop === "timed_out" ? "budget_or_timeout" : "cancelled_or_revoked",
+        );
         expect(result.usage.modelCalls).toBe(stage === "implementation" ? 1 : 2);
         expect(result.records).toMatchObject({ execution: { status: stop } });
         if (stage === "review") {

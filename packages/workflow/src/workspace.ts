@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
+import { ExecutionFailure } from "./execution-failure.js";
 import { safePath } from "./execution-paths.js";
 import { captureWorkspaceRecord } from "./execution-records.js";
 import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
@@ -194,7 +195,10 @@ async function inspectWorkspace(
   const rootIdentity = { dev: rootHandle.dev, ino: rootHandle.ino };
   const gitIdentity = await gitMetadataIdentity(absolute, signal);
   if (approvedGitIdentity !== undefined && gitIdentity !== approvedGitIdentity)
-    throw new Error("Workspace changed after review: Git metadata");
+    throw new ExecutionFailure(
+      "precondition_changed",
+      "Workspace changed after review: Git metadata",
+    );
   const topOutput = await gitOutput(absolute, ["rev-parse", "--show-toplevel"], signal);
   const top = topOutput.endsWith("\n") ? topOutput.slice(0, -1) : topOutput;
   if (resolve(top) !== absolute || relative(absolute, top).split(sep).includes(".."))
@@ -274,14 +278,14 @@ async function inspectWorkspace(
     });
   }
   if ((await gitMetadataIdentity(absolute, signal)) !== gitIdentity)
-    throw new Error("Git metadata changed during discovery");
+    throw new ExecutionFailure("precondition_changed", "Git metadata changed during discovery");
   // HEAD and the index do not include untracked paths (including ignored files).
   const finalUntracked = await git(absolute, ["ls-files", "-z", "--others"], signal);
   if (
     finalUntracked.length !== untracked.size ||
     finalUntracked.some((path) => !untracked.has(path))
   )
-    throw new Error("Workspace changed during inventory");
+    throw new ExecutionFailure("precondition_changed", "Workspace changed during inventory");
   await verifySafeSourceRoot(absolute, rootHandle, signal);
   signal?.throwIfAborted();
   const review = { root: absolute, rootIdentity, gitIdentity, candidates, directories };
@@ -328,9 +332,15 @@ export async function createWorkspaceSnapshot(
             expected.size !== entry.data.byteLength ||
             expected.contentIdentity !== entry.identity
           )
-            throw new Error(`Workspace changed after review: ${entry.path}`);
+            throw new ExecutionFailure(
+              "precondition_changed",
+              `Workspace changed after review: ${entry.path}`,
+            );
         } else if (expectedDirs.get(entry.path) !== entry.mode) {
-          throw new Error(`Workspace changed after review: ${entry.path}`);
+          throw new ExecutionFailure(
+            "precondition_changed",
+            `Workspace changed after review: ${entry.path}`,
+          );
         }
         await write(entry);
         baseline.set(entry.path, entry);
@@ -344,7 +354,8 @@ export async function createWorkspaceSnapshot(
         captured.gitIdentity,
       );
       guard();
-      if (current.identity !== captured.identity) throw new Error("Workspace changed after review");
+      if (current.identity !== captured.identity)
+        throw new ExecutionFailure("precondition_changed", "Workspace changed after review");
       return baseline;
     },
     signal,

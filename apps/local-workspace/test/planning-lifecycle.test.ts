@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateWorkflowSessionEvent } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
+import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import { call, required, sources, task } from "./session-fixtures.js";
 
 const inputs = { task, sources };
@@ -38,12 +39,12 @@ test.each(["A", "B"])(
       const b = await call(session, "planning.create", { id, inputs });
       expect(a.ok && b.ok).toBe(true);
       expect(b.state.planningSessionIdentity).not.toBe(a.state.planningSessionIdentity);
+      expect(decodeWorkspaceCommand("planning.preview", {})).toBeNull();
       for (const expected of [
-        {},
         { identity: id },
         { identity: required(a.state.planningSessionIdentity, "planning session identity") },
       ]) {
-        expect(await session.dispatch("planning.preview", expected)).toMatchObject({
+        expect(await call(session, "planning.preview", expected)).toMatchObject({
           ok: false,
           state: { disclosure: null, plan: null },
         });
@@ -75,16 +76,14 @@ test("an ordinary revision can preview only the displayed plan and revision", as
     const { identity, revision } = generated.state.plan!;
     return { identity, revision };
   };
-  const rejectPreview = async (expected: { identity?: string; revision?: number }) => {
-    const rejected = await session.dispatch("planning.preview", {
+  const rejectPreview = async (expected: { identity: string; revision?: number }) => {
+    const rejected = await call(session, "planning.preview", {
       ...expected,
       instructions: "Revise plan A",
     });
     expect(rejected).toMatchObject({
       ok: false,
-      error: expected.identity
-        ? { message: "Plan identity or revision does not match" }
-        : { code: "invalid_command" },
+      error: { message: "Plan identity or revision does not match" },
       state: { disclosure: null },
     });
   };
@@ -105,9 +104,8 @@ test("an ordinary revision can preview only the displayed plan and revision", as
     });
     expect(b.revision).toBe(a.revision);
     await rejectPreview(a);
-    await rejectPreview({});
     await rejectPreview({ identity: b.identity });
-    await rejectPreview({ revision: b.revision });
+    expect(decodeWorkspaceCommand("planning.preview", { revision: b.revision })).toBeNull();
     expect((await generate(b)).revision).toBe(b.revision + 1);
   } finally {
     await session.close();
@@ -255,11 +253,10 @@ test("stopping PR preparation produces one cancellation even if metadata arrives
     const second = session.snapshot().activeRuns.planning!;
     expect(second.requestId).toBe(first.requestId);
     expect(second.identity).not.toBe(first.identity);
-    for (const payload of [{}, { identity: first.identity }]) {
-      const stale = await session.dispatch("planning.stop", payload);
-      expect(stale.ok).toBe(false);
-      expect(stale.state.activeRuns.planning).toEqual(second);
-    }
+    expect(decodeWorkspaceCommand("planning.stop", {})).toBeNull();
+    const stale = await call(session, "planning.stop", { identity: first.identity });
+    expect(stale.ok).toBe(false);
+    expect(stale.state.activeRuns.planning).toEqual(second);
     expect((await call(session, "planning.stop", { identity: second.identity })).ok).toBe(true);
     response.resolve(new Response(null, { status: 403 }));
     const result = await preparation;

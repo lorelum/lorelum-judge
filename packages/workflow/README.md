@@ -76,8 +76,11 @@ candidate into an independent runner, runs authorized checks and invokes the
 public judge review. Success and early failures attempt to construct a validated
 protocol record chain, with missing evidence marked unknown or not started.
 `implement()` returns the execution status, usage and diff availability for every
-terminal outcome. Read the protocol report from `result.records?.report` and the
-review details from `result.detailReport`. A checker can use
+terminal outcome. `result.reasonCode` gives the workflow stop cause and is `null`
+on completion. Use `evidence.stopReasonCode` and each check's optional `errorCode`
+for the corresponding observations. Free-text reasons are local diagnostics and
+may contain untrusted data. Read the protocol report from `result.records?.report`
+and the review details from `result.detailReport`. A checker can use
 `workflowEvidenceView(evidence)` to look up a file by path or a check by ID.
 The frozen candidate identity and diff cover every child directory in the private
 tree, including empty directories. The independent copy preserves their modes,

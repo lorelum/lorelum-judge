@@ -1,5 +1,6 @@
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
+import { ExecutionFailure } from "./execution-failure.js";
 
 export const loneSurrogate = /[\uD800-\uDFFF]/u;
 
@@ -45,6 +46,7 @@ export async function checkedPath(
       throw error;
     }
   }
-  if ((await realpath(root)) !== root) throw new Error("Snapshot root changed");
+  if ((await realpath(root)) !== root)
+    throw new ExecutionFailure("precondition_changed", "Snapshot root changed");
   return current;
 }

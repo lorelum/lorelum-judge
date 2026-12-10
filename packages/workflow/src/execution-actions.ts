@@ -3,6 +3,7 @@ import { byteIdentity, type WorkflowPlan } from "@lorelum/judge-protocol";
 import { writeAuthorizedFile } from "./controlled-write.js";
 import type { ExecutionObservation, ExecutionPermission } from "./execution.js";
 import type { ExecutionDispatch } from "./execution-dispatch.js";
+import { ExecutionFailure } from "./execution-failure.js";
 import { checkedPath } from "./execution-paths.js";
 
 export async function runActions(
@@ -51,7 +52,7 @@ export async function runActions(
         !permission.readPaths.includes(item.path) ||
         !permission.disclosures.includes("file-content")
       )
-        throw new Error("Read or disclosure not authorized");
+        throw new ExecutionFailure("authorization_denied", "Read or disclosure not authorized");
       dispatch.allowAction();
       const resolving = checkedPath(root, item.path, false);
       dispatch.startAction();
@@ -73,7 +74,7 @@ export async function runActions(
         typeof item.content !== "string" ||
         !(typeof item.expectedIdentity === "string" || item.expectedIdentity === null)
       )
-        throw new Error("Write not authorized");
+        throw new ExecutionFailure("authorization_denied", "Write not authorized");
       dispatch.allowAction();
       const path = item.path;
       const resolving = checkedPath(root, path, true);
@@ -97,9 +98,9 @@ export async function runActions(
         !Number.isSafeInteger(item.index) ||
         !permission.disclosures.includes("command-output")
       )
-        throw new Error("Command or disclosure not authorized");
+        throw new ExecutionFailure("authorization_denied", "Command or disclosure not authorized");
       const command = permission.commands[item.index];
-      if (!command) throw new Error("Command not authorized");
+      if (!command) throw new ExecutionFailure("authorization_denied", "Command not authorized");
       budget.checkCommandBudget(budget.remainingOutput);
       dispatch.allowAction();
       const result = await budget.runCommand(
@@ -123,9 +124,10 @@ export async function runActions(
       );
       guard();
       if (result.status !== "exited" || result.exitCode !== 0)
-        throw new Error(
+        throw new ExecutionFailure(
+          result.status === "truncated" ? "budget_or_timeout" : "error_or_unavailable",
           `Command ${result.status === "exited" ? `exited with code ${result.exitCode}` : result.status}`,
         );
-    } else throw new Error("Unsupported model action");
+    } else throw new ExecutionFailure("authorization_denied", "Unsupported model action");
   }
 }

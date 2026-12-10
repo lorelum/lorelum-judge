@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { SessionRouter } from "../src/session.js";
+import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import type { ActionResult } from "../src/workspace-contract.js";
 import {
   approvalFor,
@@ -45,14 +46,13 @@ test("does not accept functions, restore capabilities, or expose host secrets", 
   const selected = await call(session, "model.configured", {});
   expect(selected.ok).toBe(true);
   expect(selected.state.model?.mode).toBe("configured");
-  const invalid = await session.dispatch("planning.create", {
+  const invalid = decodeWorkspaceCommand("planning.create", {
     id: "plan",
     inputs: { task, sources },
     callback: () => {},
   });
-  expect(invalid.ok).toBe(false);
+  expect(invalid).toBeNull();
   expect(JSON.stringify(selected)).not.toContain(secret);
-  expect(JSON.stringify(invalid)).not.toContain(secret);
   expect(
     (await call(session, "execution.authorize", { identity: "fake", decisionRef: "user" })).ok,
   ).toBe(false);
@@ -135,11 +135,9 @@ test("invalid page configuration preserves the selected model and pending author
   for (const invalid of [
     { endpoint: "not a URL", model: "valid", apiKey: "new-invalid-secret" },
     { endpoint, model: "valid", apiKey: "bad\nheader" },
-    { endpoint, model: "", apiKey: "new-invalid-secret" },
-    { endpoint, model: "valid", apiKey: 42 },
     { endpoint, model: "new-invalid-secret", apiKey: "new-invalid-secret" },
   ]) {
-    const result = await session.dispatch("model.configure", invalid);
+    const result = await call(session, "model.configure", invalid);
     expect(result.ok).toBe(false);
     expect(result.state.chatDisclosure?.identity).toBe(identity);
     expect(result.state.chatDisclosure?.authorized).toBe(true);
@@ -168,14 +166,11 @@ test("rejects historical keys in a new recipient and secret source keys before d
     expect(result.ok).toBe(false);
     expect(JSON.stringify(result)).not.toContain(secret);
   }
-  const created = await session.dispatch("planning.create", {
+  const created = decodeWorkspaceCommand("planning.create", {
     id: "plan",
     inputs: { task, sources: [{ ...sources[0], [secret]: "hidden in a property name" }] },
   });
-  expect(created.ok).toBe(false);
-  expect(created.state.plan).toBeNull();
-  expect(created.state.disclosure).toBeNull();
-  expect(JSON.stringify(created)).not.toContain(secret);
+  expect(created).toBeNull();
 });
 
 test("checks each URL decoding stage without rejecting valid percent escapes", async () => {

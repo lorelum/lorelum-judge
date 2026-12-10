@@ -1,18 +1,20 @@
 import { expect, test } from "bun:test";
 import { SessionRouter } from "../src/session.js";
+import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import {
   clearSubmittedDraft,
   WorkspaceConnection,
   workspaceInteraction,
 } from "../src/workspace-connection.js";
+import { call } from "./session-fixtures.js";
 
 test("subscribing samples the bootstrap gap; an older sample cannot undo a stop or resurrect another session", async () => {
   const session = new SessionRouter({
     configuredModel: { endpoint: "https://model.example.invalid/v1", config: { model: "fixture" } },
   });
   const bootstrap = session.snapshot();
-  await session.dispatch("model.configured", {});
-  const preview = await session.dispatch("chat.preview", {
+  await call(session, "model.configured", {});
+  const preview = await call(session, "chat.preview", {
     messages: [{ role: "user", content: "连接检查：请回复“连接成功”。" }],
   });
   expect(preview.ok).toBe(true);
@@ -75,7 +77,7 @@ test("subscribing samples the bootstrap gap; an older sample cannot undo a stop 
     const unsubscribe = session.subscribe((event) => {
       stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
     });
-    const dismissed = await session.dispatch("chat.dismissPreview", {
+    const dismissed = await call(session, "chat.dismissPreview", {
       identity: current.chatDisclosure!.identity,
     });
     unsubscribe();
@@ -106,8 +108,8 @@ test.each(["success", "failure", "unmount"] as const)(
     });
     const controller = new AbortController();
     try {
-      await session.dispatch("model.configured", {});
-      const latest = await session.dispatch("chat.preview", {
+      await call(session, "model.configured", {});
+      const latest = await call(session, "chat.preview", {
         messages: [{ role: "user", content: "连接检查：请回复“连接成功”。" }],
       });
       expect(latest.ok).toBe(true);
@@ -177,7 +179,7 @@ test.each([false, true])(
         config: { model: "fixture" },
       },
     });
-    await session.dispatch("model.configured", {});
+    await call(session, "model.configured", {});
     const state = session.snapshot();
     const signal = new AbortController().signal;
     const release = Promise.withResolvers<void>();
@@ -197,16 +199,14 @@ test.each([false, true])(
       if (url === "/api/bootstrap") return Response.json({ state, token: "local" });
       if (url === "/api/events") return new Response(null, { status: 503 });
       if (url === "/api/state") return Response.json({ state: session.snapshot() });
-      const body = JSON.parse(String(options.body));
-      if (url === "/api/action/chat.send") {
-        sends++;
-        return Response.json({ result: await session.dispatch("chat.send", body) });
-      }
-      if (url === "/api/action/chat.cancel") {
-        cancelled.push(body.identity);
-        return Response.json({ result: await session.dispatch("chat.cancel", body) });
-      }
-      throw new Error(`unexpected request: ${url}`);
+      const command = decodeWorkspaceCommand(
+        url.slice("/api/action/".length),
+        JSON.parse(String(options.body)),
+      );
+      if (command?.action === "chat.send") sends++;
+      else if (command?.action === "chat.cancel") cancelled.push(command.payload.identity);
+      else throw new Error(`unexpected request: ${url}`);
+      return Response.json({ result: await session.execute(command) });
     });
     try {
       await connection.connect(signal);
@@ -260,7 +260,7 @@ test("a pending settings request prevents a second submission but never offers S
     if (url === "/api/bootstrap") return Response.json({ state, token: "local" });
     if (url === "/api/events") return new Response(null, { status: 503 });
     await release.promise;
-    return Response.json({ result: await session.dispatch("model.configured", {}) });
+    return Response.json({ result: await call(session, "model.configured", {}) });
   });
   try {
     await connection.connect(new AbortController().signal);

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { validateWorkflowSessionEvents } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
+import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import type { ChatMessage, WorkflowEvent, WorkspaceState } from "../src/workspace-contract.js";
 import {
   approvalFor,
@@ -36,11 +37,13 @@ test("chat directly sends only explicit ordinary messages; the isolated connecti
     });
     await call(session, "model.offline", offline);
     const firstMessages = [{ role: "user", content: "Hello" }] as const;
-    expect((await session.dispatch("chat.send", { messages: firstMessages })).ok).toBe(false);
+    expect(
+      (await call(session, "chat.send", { selectionId: "offline", messages: firstMessages })).ok,
+    ).toBe(false);
     const selected = await call(session, "model.configured", {});
     const selectionId = selectedModel(selected.state).selectionId;
     expect(selectionId).toBeTruthy();
-    expect((await session.dispatch("chat.send", { messages: firstMessages })).ok).toBe(false);
+    expect(decodeWorkspaceCommand("chat.send", { messages: firstMessages })).toBeNull();
     expect((await call(session, "chat.preview", { messages: firstMessages })).ok).toBe(false);
     expect(
       (
@@ -171,7 +174,7 @@ test("ordinary continuation sends only retained successful turns from the curren
       const state = session.snapshot();
       published.push([state.sequence, state.chat.status]);
       if (event.stage === "started" && state.chatTurns.at(-1)?.userText === "cancel")
-        void session.dispatch("chat.cancel", {
+        void call(session, "chat.cancel", {
           identity: state.activeRuns.chat!.identity,
         });
     });

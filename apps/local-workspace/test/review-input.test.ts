@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readReviewInput } from "../src/review-input.js";
+import { parsePullRequestUrl, readReviewInput } from "../src/review-input.js";
 
 const url = "https://github.com/Org/Project/pull/69";
 const target = url.toLowerCase();
@@ -8,12 +8,22 @@ for (const suffix of [
   "",
   "/",
   "/files",
+  "/changes",
+  "/checks",
+  "/conflicts/",
   "/commits/deadbeef",
   "?w=1",
   "#issuecomment-123",
+  "#discussion_r123",
   "/files/?w=1#diff-deadbeef",
 ]) {
   test(`recognizes a standalone PR link: ${url}${suffix}`, () => {
+    expect(parsePullRequestUrl(url + suffix)).toEqual({
+      url: target,
+      owner: "org",
+      repo: "project",
+      number: "69",
+    });
     expect(readReviewInput(url + suffix)).toMatchObject({
       pullRequests: [target],
       snippet: null,
@@ -79,11 +89,24 @@ test("lookalike origins, non-PR paths and partial matches stay in the user's tex
     "https://github.com@elsewhere.invalid/org/repo/pull/69",
     `https://example.com/?next=${url}`,
     "https://github.com/org/../pull/69",
+    "https://github.com/./org/project/pull/69",
+    "https://github.com/org/project/%2e%2e/project/pull/69",
     "https://github.com/org/repo/issues/69",
     `${url}oops`,
     `${url}/../70`,
+    `${url}/.`,
+    `${url}/files/..`,
+    `${url}/commits/abc/extra`,
     `\`${url}/files\``,
   ]) {
+    expect(parsePullRequestUrl(text)).toBeUndefined();
     expect(readReviewInput(text)).toMatchObject({ request: text, pullRequests: [], snippet: null });
   }
+});
+
+test("the host accepts only a complete raw token and preserves large PR numbers", () => {
+  for (const raw of [` ${url}`, `${url}\n`, `${url},`, `review ${url}`])
+    expect(parsePullRequestUrl(raw)).toBeUndefined();
+  const number = "99999999999999999";
+  expect(parsePullRequestUrl(`https://github.com/Org/Project/pull/${number}`)?.number).toBe(number);
 });

@@ -75,14 +75,18 @@ export type ExecutionReviewStatus =
   | "not_started"
   | "unavailable";
 type Check = EvidenceReviewResult["checks"][number];
-type EvidenceView = Omit<EvidenceReviewResult, "checks" | "review" | "gate"> & {
+type EvidenceView = Omit<
+  EvidenceReviewResult,
+  "checks" | "review" | "gate" | "stopReason" | "stopReasonCode"
+> & {
+  stopReason: EvidenceReviewResult["stopReasonCode"];
   checks: {
     spec: Check["spec"];
     result: Omit<Check["result"], "stdout" | "stderr"> & {
       stdout: string | null;
       stderr: string | null;
     };
-    error: string | null;
+    error: NonNullable<Check["errorCode"]> | null;
   }[];
   review: Extract<EvidenceReviewResult["review"], { ok: true }> | null;
   gate: Extract<EvidenceReviewResult["gate"], { ok: true }> | null;
@@ -92,7 +96,7 @@ type EvidenceView = Omit<EvidenceReviewResult, "checks" | "review" | "gate"> & {
 export type ExecutionResultView = {
   identity: string;
   status: ImplementationResult["status"];
-  reason?: string | null;
+  reason?: ImplementationResult["reasonCode"];
   workspaceRoot?: string | null;
   usage?: ImplementationResult["usage"];
   evidence: EvidenceView | null;
@@ -110,7 +114,6 @@ export interface WorkspaceState {
   sequence: number;
   workspace: WorkspaceView | null;
   diagnostics: {
-    rejectedLifecycleEvents: number;
     platform: string;
     secureDiscovery: "passed" | "not_checked";
     bubblewrap: "present" | "unavailable" | "not_checked";

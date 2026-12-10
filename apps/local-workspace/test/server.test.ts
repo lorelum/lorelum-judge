@@ -156,6 +156,11 @@ describe("local workspace HTTP boundary", () => {
         ["constructor", {}],
         ["planning.stop", { identity: 1 }],
         ["planning.stop", []],
+        [
+          "model.configure",
+          { endpoint: "http://localhost/v1", model: "", apiKey: boot.state.sessionId },
+        ],
+        ["model.configure", { endpoint: "http://localhost/v1", model: "valid", apiKey: 42 }],
         ["execution.propose", { permission: {}, verification: { checks: [] } }],
         [
           "chat.send",
@@ -168,6 +173,7 @@ describe("local workspace HTTP boundary", () => {
           body: JSON.stringify(payload),
         });
         expect(rejected.status).toBe(400);
+        expect(await rejected.text()).not.toContain(boot.state.sessionId);
       }
       expect(actions).toEqual([]);
       const result = await fetch(action, {

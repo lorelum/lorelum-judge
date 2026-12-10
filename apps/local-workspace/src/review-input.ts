@@ -1,9 +1,14 @@
-// The host reads the PR itself, not an individual GitHub tab, query or comment.
+// Match the raw token: URL.pathname would already have resolved "." and "..".
 const pullRequestUrl =
-  /^(https:\/\/github\.com\/(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*)(?:\/(?:files|changes|commits|checks|conflicts)(?:\/[a-f\d]+)?)?\/?(?:[?#][^\s]*)?$/i;
+  /^https:\/\/github\.com\/(?!\.{1,2}\/)([\w.-]+)\/(?!\.{1,2}\/)([\w.-]+)\/pull\/([1-9]\d*)(?:\/(?:files|changes|commits|checks|conflicts)(?:\/[a-f\d]+)?)?\/?(?:[?#][^\s]*)?$/i;
 
-export function pullRequestIdentity(url: string): string | undefined {
-  return pullRequestUrl.exec(url)?.[1]?.toLowerCase();
+export function parsePullRequestUrl(raw: string) {
+  const match = pullRequestUrl.exec(raw);
+  if (!match) return undefined;
+  const owner = match[1]!.toLowerCase();
+  const repo = match[2]!.toLowerCase();
+  const number = match[3]!;
+  return { url: `https://github.com/${owner}/${repo}/pull/${number}`, owner, repo, number };
 }
 
 // Consume whole URL tokens (including non-GitHub origins) and skip inline code.
@@ -33,10 +38,11 @@ function readProse(text: string) {
   const prose = text
     .replace(proseToken, (token: string, codeMarker: string | undefined, index: number) => {
       if (codeMarker) return " ";
-      const url = token.replace(/[.,;:!?]+$/, "");
-      const target = pullRequestIdentity(url);
+      // Strip sentence punctuation, but never turn a trailing dot segment into "/".
+      const url = token.replace(/(?<![/.])[.,;:!?]+$|[,;:!?]+$/, "");
+      const target = parsePullRequestUrl(url);
       if (target) {
-        pullRequests.add(target);
+        pullRequests.add(target.url);
         request += text.slice(from, index);
         from = index + url.length;
       }

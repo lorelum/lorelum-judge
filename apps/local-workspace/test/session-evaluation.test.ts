@@ -1,8 +1,16 @@
 import { expect, test } from "bun:test";
 import { validateWorkflowSessionEvent } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
+import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import type { ActionResult } from "../src/workspace-contract.js";
-import { approvalFor, call, nextState, required, selectedModel } from "./session-fixtures.js";
+import {
+  approvalFor,
+  call,
+  connectionTestMessages,
+  nextState,
+  required,
+  selectedModel,
+} from "./session-fixtures.js";
 
 test.each([false, true])(
   "direct evaluation and suggestions preserve scoped facts for planning (partial: %s)",
@@ -135,16 +143,21 @@ test.each([false, true])(
       });
       expect(noEvaluation.ok).toBe(false);
       expect(noEvaluation.error?.message).toBe("A usable evaluation is required for planning");
-      expect((await session.dispatch("suggestions.start", { selectionId })).ok).toBe(false);
+      expect(decodeWorkspaceCommand("suggestions.start", { selectionId })).toBeNull();
       const target = { kind: "snippet", text: "function list(items) { return items; }" } as const;
-      expect((await session.dispatch("evaluation.start", { target })).ok).toBe(false);
+      expect(decodeWorkspaceCommand("evaluation.start", { target })).toBeNull();
       expect((await call(session, "evaluation.start", { selectionId: "stale", target })).ok).toBe(
         false,
       );
-      for (const local of ["./package.json", { kind: "path", path: "package.json" }])
-        expect(
-          (await session.dispatch("evaluation.start", { selectionId, target: local })).ok,
-        ).toBe(false);
+      expect(
+        (await call(session, "evaluation.start", { selectionId, target: "./package.json" })).ok,
+      ).toBe(false);
+      expect(
+        decodeWorkspaceCommand("evaluation.start", {
+          selectionId,
+          target: { kind: "path", path: "package.json" },
+        }),
+      ).toBeNull();
       const protectedTarget = await call(session, "evaluation.start", {
         selectionId,
         target: { kind: "snippet", text: "review-test-private-key" },
@@ -157,12 +170,13 @@ test.each([false, true])(
         messages: [{ role: "user", content: "ordinary-chat-unrelated-to-review" }],
       });
       expect(ordinaryChat.ok).toBe(true);
-      const started = await session.dispatch("evaluation.start", {
+      const command = decodeWorkspaceCommand("evaluation.start", {
         selectionId,
         target,
         paths: ["package.json"],
         context: [{ kind: "snippet", text: "unselected-extra-context" }],
       });
+      const started = await session.execute(required(command, "evaluation command"));
       expect(started.ok).toBe(true);
       expect(started.state.evaluation?.status).toBe("running");
       expect(started.state.executionDisclosure).toBeNull();
@@ -311,6 +325,11 @@ test.each([false, true])(
       expect(adviceSource?.kind).toBe("reference");
       expect(JSON.parse(adviceSource!.content).result).toEqual(advice.report?.result);
       expect(requests).toHaveLength(3);
+      const chatPreview = await call(session, "chat.preview", { messages: connectionTestMessages });
+      const chatApproval = approvalFor(
+        required(chatPreview.state.chatDisclosure, "chat preview").identity,
+      );
+      expect((await call(session, "chat.authorize", chatApproval)).ok).toBe(true);
       const originalFetch = globalThis.fetch;
       try {
         globalThis.fetch = (async () =>
@@ -324,6 +343,18 @@ test.each([false, true])(
         expect(switched.state.evaluation).toBeNull();
         expect(switched.state.reviewTurns).toEqual(state.reviewTurns);
         expect(switched.state.disclosure).toBeNull();
+        expect(switched.state.chatDisclosure).toBeNull();
+        expect((await call(session, "chat.generate", chatApproval)).ok).toBe(false);
+        const stalePlan = await call(session, "planning.fromEvaluation", {
+          id: "old-review",
+          text: "Use the previous review",
+          evaluationId: evaluationReport.id,
+          sourceIdentity: evaluationReport.sourceIdentity,
+        });
+        expect(stalePlan).toMatchObject({
+          ok: false,
+          error: { message: "A usable evaluation is required for planning" },
+        });
       } finally {
         globalThis.fetch = originalFetch;
       }
@@ -452,7 +483,7 @@ test("review cancellation emits terminal statuses before the first model call", 
       },
     ],
   });
-  expect((await session.dispatch("evaluation.cancel", {})).ok).toBe(false);
+  expect(decodeWorkspaceCommand("evaluation.cancel", {})).toBeNull();
   unsubscribe();
 });
 test("failed evaluation terminates chained suggestions without a pending approval or extra model call", async () => {

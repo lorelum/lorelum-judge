@@ -11,8 +11,13 @@ import type {
   VerificationConfiguration,
 } from "./execution.js";
 import { runActions } from "./execution-actions.js";
-import { DisclosureDenied, ExecutionBudget } from "./execution-budget.js";
+import { ExecutionBudget } from "./execution-budget.js";
 import { ExecutionDispatch } from "./execution-dispatch.js";
+import {
+  ExecutionFailure,
+  failureCode,
+  type ImplementationReasonCode,
+} from "./execution-failure.js";
 import { type ExecutionTerminal, finalizeExecution } from "./execution-finalizer.js";
 import type { CapturedWorkspace } from "./execution-records.js";
 import {
@@ -39,6 +44,19 @@ export type ApprovedReview =
   | (ReviewData & { readonly kind: "program"; readonly checker: ProgramChecker });
 
 type IndependentReview = Exclude<ApprovedReview, { kind: "none" }>;
+
+const lifecycleReason = {
+  authorization_denied: "permission_denied",
+  expired: "expired",
+  cancelled_or_revoked: "revoked",
+  budget_or_timeout: "budget_exceeded",
+  precondition_changed: "precondition_changed",
+  verification_unavailable: "error",
+  error_or_unavailable: "error",
+} as const satisfies Record<
+  ImplementationReasonCode,
+  NonNullable<ExecutionLifecycleEvent["reason"]>
+>;
 
 function guardedPorts(review: IndependentReview, dispatch: ExecutionDispatch): ReviewPorts {
   const { budget } = dispatch;
@@ -78,7 +96,8 @@ async function verify(
   dispatch: ExecutionDispatch,
 ): Promise<EvidenceReviewResult> {
   const { budget } = dispatch;
-  if (frozen.disclosureError !== null) throw new Error(frozen.disclosureError);
+  if (frozen.disclosureError !== null)
+    throw new ExecutionFailure("verification_unavailable", frozen.disclosureError);
   return runEvidenceReviewWithDispatch(
     {
       root: frozen.root,
@@ -132,7 +151,6 @@ export async function runImplementation(input: {
     throw error;
   }
   const dispatch = new ExecutionDispatch(budget, options);
-  let terminalReason: ExecutionLifecycleEvent["reason"];
   const observations: ExecutionObservation[] = [];
   let snapshot: WorkspaceSnapshot | undefined;
   let frozen: IndependentCandidate | undefined;
@@ -143,17 +161,24 @@ export async function runImplementation(input: {
     try {
       budget.guard();
       if (!permission.disclosures.includes("plan"))
-        throw new Error("Plan disclosure not authorized");
+        throw new ExecutionFailure("authorization_denied", "Plan disclosure not authorized");
       if (
         review.kind !== "none" &&
         (!permission.disclosures.includes("review") ||
           !permission.disclosures.includes("command-output"))
       )
-        throw new Error("Review configuration or disclosure not authorized");
+        throw new ExecutionFailure(
+          "authorization_denied",
+          "Review configuration or disclosure not authorized",
+        );
       snapshot = await createWorkspaceSnapshot(input.workspace, budget.guard, budget.signal);
       await runActions(snapshot.root, plan, permission, options.runId, dispatch, observations);
       budget.guard();
-      if (review.kind === "none") throw new Error("Independent verification was not authorized");
+      if (review.kind === "none")
+        throw new ExecutionFailure(
+          "verification_unavailable",
+          "Independent verification was not authorized",
+        );
       const disclosurePaths = permission.disclosures.includes("file-content")
         ? new Set(permission.readPaths)
         : undefined;
@@ -165,14 +190,26 @@ export async function runImplementation(input: {
       budget.finish();
     }
     const reviewed = evidence.review;
-    if (evidence.stopReason !== null)
-      terminal = { status: "failed", reason: evidence.stopReason, evidence };
+    if (evidence.stopReasonCode !== null)
+      terminal = {
+        status: "failed",
+        reason: evidence.stopReason!,
+        reasonCode: evidence.stopReasonCode,
+        evidence,
+      };
     else if (reviewed?.ok && reviewed.value.completeness === "complete")
-      terminal = { status: "completed", reason: "Independent review completed", evidence };
+      terminal = {
+        status: "completed",
+        reasonCode: null,
+        reason: "Independent review completed",
+        evidence,
+      };
     else {
       const completeness = reviewed?.ok ? reviewed.value.completeness : "failed";
       terminal = {
         status: completeness === "cancelled" ? "cancelled" : "failed",
+        reasonCode:
+          completeness === "cancelled" ? "cancelled_or_revoked" : "verification_unavailable",
         reason: `Independent review ${completeness}`,
         evidence,
       };
@@ -185,15 +222,10 @@ export async function runImplementation(input: {
         : signal.aborted
           ? "cancelled"
           : "failed";
-    if (signal.reason instanceof DisclosureDenied) terminalReason = "permission_denied";
-    else if (status === "timed_out") terminalReason = "budget_exceeded";
-    else if (Date.now() >= permission.expiresAt) terminalReason = "expired";
-    else if (!input.session.isEligible(permission.planIdentity, permission.planRevision))
-      terminalReason = "precondition_changed";
-    else terminalReason = status === "cancelled" ? "revoked" : "error";
     const cause = signal.aborted ? signal.reason : error;
     terminal = {
       status,
+      reasonCode: failureCode(error, signal),
       reason: cause instanceof Error && cause.message ? cause.message : "Unknown failure",
       ...(evidence ? { evidence } : {}),
       ...(frozen ? { candidateIdentity: frozen.identity } : {}),
@@ -246,7 +278,7 @@ export async function runImplementation(input: {
     id: "terminal",
     stage: "result",
     status: result.status,
-    ...(terminalReason === undefined ? {} : { reason: terminalReason }),
+    ...(result.reasonCode === null ? {} : { reason: lifecycleReason[result.reasonCode] }),
   });
   return result;
 }

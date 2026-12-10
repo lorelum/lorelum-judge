@@ -1,11 +1,12 @@
 import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 import type { ExecutionPermission, ExecutionUsage } from "./execution.js";
+import { ExecutionFailure } from "./execution-failure.js";
 import { type SandboxDispatch, sandboxDispatch } from "./sandbox-dispatch.js";
 import type { PlanningSession } from "./session.js";
 
-export class DisclosureDenied extends Error {
+export class DisclosureDenied extends ExecutionFailure {
   constructor() {
-    super("Model disclosure denied");
+    super("authorization_denied", "Model disclosure denied");
   }
 }
 
@@ -43,12 +44,12 @@ export class ExecutionBudget {
     this.#external = external;
     this.signal = controller.signal;
     external.addEventListener("abort", this.#abort, { once: true });
-    this.#unsubscribe = session.subscribeInvalidation(this.#abort);
+    this.#unsubscribe = session.subscribeInvalidation(this.#planChanged);
     const untilExpiry = Math.max(0, permission.expiresAt - Date.now());
     this.#timer = setTimeout(
       untilExpiry >= permission.limits.totalTimeMs
         ? () => this.#timeout("Execution time limit exceeded")
-        : this.#abort,
+        : this.#expire,
       Math.min(permission.limits.totalTimeMs, untilExpiry),
     );
     const dispatch = sandboxDispatch(sandbox);
@@ -74,18 +75,24 @@ export class ExecutionBudget {
       const outputBytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr);
       this.charge("outputBytes", outputBytes);
       if (outputBytes > maxOutputBytes) {
-        this.#budgetFailure = new Error("Sandbox exceeded the approved output limit");
+        this.#budgetFailure = new ExecutionFailure(
+          "budget_or_timeout",
+          "Sandbox exceeded the approved output limit",
+        );
         throw this.#budgetFailure;
       }
       return result;
     };
   }
-  readonly #abort = () =>
-    this.#controller.abort(
-      new DOMException("Permission revoked, expired, cancelled or plan changed", "AbortError"),
-    );
+  readonly #abort = () => this.#controller.abort();
+  readonly #expire = () =>
+    this.#controller.abort(new ExecutionFailure("expired", "Permission expired"));
+  readonly #planChanged = () =>
+    this.#controller.abort(new ExecutionFailure("precondition_changed", "Authorized plan changed"));
   #timeout(message: string): void {
-    this.#controller.abort(new DOMException(message, "TimeoutError"));
+    const reason = new ExecutionFailure("budget_or_timeout", message);
+    reason.name = "TimeoutError";
+    this.#controller.abort(reason);
   }
   denyModelCall(): never {
     const reason = new DisclosureDenied();
@@ -96,12 +103,10 @@ export class ExecutionBudget {
   #check(elapsed: number): void {
     const permission = this.#permission;
     if (elapsed >= permission.limits.totalTimeMs) this.#timeout("Execution time limit exceeded");
-    if (
-      this.#external.aborted ||
-      Date.now() >= permission.expiresAt ||
-      !this.#session.isEligible(permission.planIdentity, permission.planRevision)
-    )
-      this.#abort();
+    if (this.#external.aborted) this.#abort();
+    if (Date.now() >= permission.expiresAt) this.#expire();
+    if (!this.#session.isEligible(permission.planIdentity, permission.planRevision))
+      this.#planChanged();
     this.signal.throwIfAborted();
     if (this.#budgetFailure) throw this.#budgetFailure;
   }
@@ -110,9 +115,9 @@ export class ExecutionBudget {
   }
   checkCommandBudget(maxOutputBytes: number): void {
     if (this.usage.commands >= this.#permission.limits.commands)
-      throw new Error("commands budget exceeded");
+      throw new ExecutionFailure("budget_or_timeout", "commands budget exceeded");
     if (maxOutputBytes <= 0 || maxOutputBytes > this.remainingOutput)
-      throw new Error("outputBytes budget exceeded");
+      throw new ExecutionFailure("budget_or_timeout", "outputBytes budget exceeded");
   }
   checkCharge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
     if (
@@ -120,7 +125,7 @@ export class ExecutionBudget {
       amount < 0 ||
       this.usage[key] + amount > this.#permission.limits[key]
     ) {
-      this.#budgetFailure = new Error(`${key} budget exceeded`);
+      this.#budgetFailure = new ExecutionFailure("budget_or_timeout", `${key} budget exceeded`);
       throw this.#budgetFailure;
     }
   }

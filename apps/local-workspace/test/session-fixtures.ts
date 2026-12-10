@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 import type { SessionRouter } from "../src/session.js";
-import type { ActionPayloads, WorkspaceAction } from "../src/workspace-actions.js";
+import {
+  type ActionPayloads,
+  decodeWorkspaceCommand,
+  type WorkspaceAction,
+} from "../src/workspace-actions.js";
 import type { ActionResult, WorkspaceState } from "../src/workspace-contract.js";
 
 export function call<K extends WorkspaceAction>(
@@ -8,7 +12,8 @@ export function call<K extends WorkspaceAction>(
   action: K,
   payload: ActionPayloads[K],
 ): Promise<ActionResult> {
-  return session.dispatch(action, payload);
+  const command = required(decodeWorkspaceCommand(action, payload), `valid ${action} fixture`);
+  return session.execute(command);
 }
 
 export function success(result: ActionResult): WorkspaceState {

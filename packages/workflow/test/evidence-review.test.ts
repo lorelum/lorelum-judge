@@ -391,7 +391,7 @@ describe("independent evidence review", () => {
           return { status: "truncated", exitCode: null, stdout: "partial output", stderr: "" };
         if (position === 2)
           return { status: "timed_out", exitCode: null, stdout: "timed output", stderr: "" };
-        throw new Error("sandbox unavailable");
+        throw new Error("changed workspace");
       },
     };
     const options = input(sandbox);
@@ -447,7 +447,7 @@ describe("independent evidence review", () => {
     }
     expect(result.checks[1]?.result.stdout).toBe("partial output");
     expect(result.checks[2]?.result.stdout).toBe("timed output");
-    expect(result.checks[3]?.error).toContain("sandbox unavailable");
+    expect(result.checks[3]?.errorCode).toBe("error_or_unavailable");
     expect(result.review?.ok).toBe(true);
     if (!result.review?.ok) return;
     expect(result.review.value.completeness).toBe("partial");
@@ -486,6 +486,7 @@ describe("independent evidence review", () => {
     });
     expect(result.checks[1]?.result.status).toBe("not_started");
     expect(result.stopReason).toContain("revoked");
+    expect(result.stopReasonCode).toBe("error_or_unavailable");
     expect(result.review).toBeNull();
     expect(result.enforcement).toBe("ineligible");
   });
@@ -500,6 +501,7 @@ describe("independent evidence review", () => {
     const cancelled = await runEvidenceReview({ ...input(sandbox), signal: controller.signal });
     expect(cancelled.checks[0]?.result.status).toBe("not_started");
     expect(cancelled.stopReason).toBe("cancelled");
+    expect(cancelled.stopReasonCode).toBe("cancelled_or_revoked");
     const ok: SandboxPort = {
       async run() {
         return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
