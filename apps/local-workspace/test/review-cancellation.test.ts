@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { SessionRouter } from "../src/session.js";
+import type { ActiveRuns } from "../src/task-stop.js";
 
 async function cancelDuringVerification(restart: boolean) {
   const originalFetch = globalThis.fetch;
@@ -118,6 +119,7 @@ async function cancelDuringVerification(restart: boolean) {
     },
   });
   type State = {
+    activeRuns: ActiveRuns;
     model: { selectionId: string };
     executionDisclosure: { identity: string } | null;
     suggestions: { status: string; issues: unknown };
@@ -163,7 +165,9 @@ async function cancelDuringVerification(restart: boolean) {
     expect(started.state.executionDisclosure).toBeNull();
     expect(JSON.stringify(started)).not.toContain(githubToken);
     await verificationStarted.promise;
-    const cancelled = await call("evaluation.cancel", {});
+    const originalRun = started.state.activeRuns.review!;
+    expect(originalRun.requestId).toBe("original");
+    const cancelled = await call("evaluation.cancel", { identity: originalRun.identity });
     expect(cancelled.state.evaluation.status).toBe("cancelled");
     expect(cancelled.state.suggestions.status).toBe("cancelled");
     expect(cancelled.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
@@ -176,6 +180,12 @@ async function cancelDuringVerification(restart: boolean) {
       });
       expect(replacement.ok).toBe(true);
       expect(replacement.state.evaluation.status).toBe("running");
+      expect(replacement.state.activeRuns.review?.requestId).toBe("replacement");
+      for (const action of ["evaluation.cancel", "review.cancel"]) {
+        const stale = await call(action, { identity: originalRun.identity });
+        expect(stale.ok).toBe(false);
+        expect(stale.state.activeRuns.review).toEqual(replacement.state.activeRuns.review);
+      }
     }
     releaseVerification.resolve();
     const state = await next((value) => value.reviewTurns[0]?.evaluation?.report != null);

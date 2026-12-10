@@ -38,6 +38,7 @@ import {
   type ExecutionFixture,
   executionFixture,
 } from "./execution-fixture.js";
+import { authorize, generateWithDisclosure } from "./planning-fixture.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("controlled execution", () => {
@@ -247,6 +248,69 @@ linux("controlled execution", () => {
     expect(result.diff).toEqual({ status: "available", text: report.diff });
   });
 
+  for (const kind of ["model", "command"] as const) {
+    test.each(["allowed", "started", "expiry"] as const)(
+      `${kind} metering and starts match dispatch on %s`,
+      async (stop) => {
+        const { session, permission } = fixture;
+        const order: string[] = [];
+        const model: ModelPort =
+          kind === "command"
+            ? authorizeCommand()
+            : {
+                async generate() {
+                  order.push("port");
+                  return { kind: "structured", value: { type: "done" } };
+                },
+              };
+        if (kind === "model")
+          session.authorize(session.propose(permission).identity, model, "decision:dispatch");
+        const controller = new AbortController();
+        let terminalReason: ExecutionLifecycleEvent["reason"];
+        const now = spyOn(Date, "now");
+        try {
+          const result = await session.implement({
+            model,
+            sandbox: {
+              async run({ signal }) {
+                order.push("port");
+                await Promise.resolve();
+                return signal.aborted
+                  ? { status: "cancelled", exitCode: null, stdout: "", stderr: "" }
+                  : { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+              },
+            },
+            signal: controller.signal,
+            runId: "dispatch",
+            authorizeModelCall: async () => true,
+            onEvent(event) {
+              if (event.kind === "terminal") terminalReason = event.reason;
+              if (event.kind !== kind) return;
+              order.push(event.status);
+              if (event.status === stop) controller.abort();
+              if (event.status === "allowed" && stop === "expiry")
+                now.mockReturnValue(permission.expiresAt);
+            },
+          });
+          copy = result.workspaceRoot;
+          expect(result.status).toBe("cancelled");
+          expect(terminalReason).toBe(stop === "expiry" ? "expired" : "revoked");
+          expect(result.usage[kind === "model" ? "modelCalls" : "commands"]).toBe(
+            stop === "started" ? 1 : 0,
+          );
+          expect(order).toEqual([
+            "proposed",
+            "allowed",
+            ...(stop === "started" ? ["port", "started"] : []),
+            "cancelled",
+          ]);
+        } finally {
+          now.mockRestore();
+        }
+      },
+    );
+  }
+
   test("retains an exited check's output when the sandbox cancels synchronously", async () => {
     const controller = new AbortController();
     const model = actionModel({ type: "done" });
@@ -385,6 +449,34 @@ linux("controlled execution", () => {
     expect(result.records).toBeUndefined();
     expect(result.reason).toContain("record");
     expect(result.diff).toEqual(diff);
+  });
+
+  test("changing the authorized planning temperature blocks an existing execution grant", async () => {
+    const { session, plan, permission, planningModel } = fixture;
+    const config = { model: "planner", temperature: 0 };
+    const draft = await generateWithDisclosure(plan, {
+      model: planningModel,
+      config,
+      runId: "configured-plan",
+      signal: new AbortController().signal,
+    });
+    if (!draft.ok) throw new Error("expected configured plan");
+    const { identity, revision } = draft.value;
+    expect(plan.confirm(identity, revision, "test:confirm-configured-plan").ok).toBe(true);
+    const model = actionModel({ type: "done" });
+    const proposal = session.propose({
+      ...permission,
+      planIdentity: identity,
+      planRevision: revision,
+    });
+    session.authorize(proposal.identity, model, "test:approve-before-config-change");
+
+    config.temperature = 1;
+    authorize(plan, { model: planningModel, config });
+    const result = await implement(model);
+    expect(result.status).toBe("cancelled");
+    expect(result.usage.modelCalls).toBe(0);
+    expect(result.workspaceRoot).toBeNull();
   });
 
   test("cancels an authorization bound to a revoked and replaced plan", async () => {

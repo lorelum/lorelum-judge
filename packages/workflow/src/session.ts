@@ -96,7 +96,8 @@ export class PlanningSession {
     const previous = this.#disclosure;
     if (
       previous &&
-      (previous.model !== model || previous.request.config?.model !== pending.request.config?.model)
+      (previous.model !== model ||
+        !isDeepStrictEqual(previous.request.config, pending.request.config))
     ) {
       this.#disclosure = undefined;
       const generation = this.#invalidateReview();

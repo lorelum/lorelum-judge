@@ -194,13 +194,12 @@ test("historical result leads with the review decision and relevant missing revi
   expect(details).toContain("协议校验五个字段、N/K 和 Profile");
   expect(details).toContain("缓存测试检查输出中不含路径");
   expect(details).not.toContain(pendingRanking.reason);
-  for (const text of [mismatch.title, mismatch.impact, "design.md:55–63"])
+  for (const text of [mismatch.title, mismatch.impact, mismatch.rationale, "design.md:55–63"])
     expect((summary + details).split(text)).toHaveLength(2);
   expect(summary + details).not.toMatch(
     /有限不足|协议状态名不一致会让 runner 出错|byte_or_file_limit|正式投影/,
   );
   expect(summary + details).not.toContain("应由作者补");
-  expect(summary + details).not.toContain(mismatch.rationale);
 });
 
 test("expansion retains separate evidence gaps under one criterion and independent conclusions", () => {
@@ -278,6 +277,32 @@ test("same headline and location retain each finding's recorded reason and suppo
   expect(findings[1]).toContain("semantic-retrieval-benchmark-harness.md");
   expect(findings[2]).toContain(second.rationale);
   expect(findings[2]).toContain("semantic-retrieval-protocol.ts");
+});
+
+test("a unique finding keeps the causal link and the old source cited without a location", () => {
+  const path = "src/reader.ts";
+  const rationale = "旧实现会补上默认值；新分支先解构参数，因此空输入不会进入回退分支。";
+  const problem: CodeProblem = {
+    ...mismatch,
+    title: "空输入不再回退",
+    condition: "未传入配置时。",
+    impact: "读取操作会失败。",
+    attribution: "amplified",
+    rationale,
+    evidenceIds: ["before", "after"],
+    locations: [{ itemId: "after", startLine: 12, endLine: 13 }],
+  };
+  const report = stored({ problems: [problem] });
+  report.source.items = [
+    { ...source("before", path), startLine: 4, endLine: 7, side: "old", version: "base" },
+    source("after", path),
+  ];
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain(`本次改动加重或暴露了原有问题：${problem.title}`);
+  expect(summary).toContain(problem.impact);
+  for (const text of [rationale, `${path}:4–7（修改前）`, `${path}:12–13（修改后）`])
+    expect((summary + details).split(text)).toHaveLength(2);
+  expect(summary).not.toContain(`${path}:1–80`);
 });
 
 test("a verdict without a separate finding retains its basis, including uncertainty", () => {

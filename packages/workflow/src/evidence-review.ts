@@ -215,8 +215,6 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
     try {
       await authorize("before_check", "check", check.id, check);
       revalidate("check", check.id);
-      emit("check", check.id, "started", "started");
-      revalidate("check", check.id);
     } catch (error) {
       stopReason = input.signal.aborted
         ? "cancelled"
@@ -226,16 +224,22 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
     }
     commands++;
     try {
-      const outcome = await input.sandbox.run({
-        root,
-        writablePaths: [],
-        executable: check.executable,
-        args: check.args,
-        cwd: check.cwd,
-        timeoutMs: check.timeoutMs,
-        maxOutputBytes: check.maxOutputBytes,
-        signal: input.signal,
-      });
+      let pending: Promise<SandboxRunResult>;
+      try {
+        pending = input.sandbox.run({
+          root,
+          writablePaths: [],
+          executable: check.executable,
+          args: check.args,
+          cwd: check.cwd,
+          timeoutMs: check.timeoutMs,
+          maxOutputBytes: check.maxOutputBytes,
+          signal: input.signal,
+        });
+      } finally {
+        emit("check", check.id, "started", "started");
+      }
+      const outcome = await pending;
       const result = observed(outcome);
       outputBytes +=
         Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
@@ -274,9 +278,9 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
         ...candidateEvidence,
         ...results.map((check) => checkMaterial(candidateIdentity, check)),
       ];
+      awaitingResult = true;
       emit("review", reviewId, "started", "started");
       revalidate("review", reviewId);
-      awaitingResult = true;
       review = await executeReview(
         { ...input.review.input, evidence, signal: input.signal },
         input.review.ports,

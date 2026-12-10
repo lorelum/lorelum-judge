@@ -128,6 +128,36 @@ describe("planning disclosure", () => {
     expect(recipients).toEqual(["A", "B"]);
   });
 
+  test.each(["temperature", "topP", "maxTokens", "seed"])(
+    "authorizing a change from explicit %s to the provider default invalidates confirmation",
+    async (setting) => {
+      const session = new PlanningSession("plan1", inputs);
+      const model = modelFor();
+      const config = { model: "A", [setting]: 1 };
+      const draft = await session.generate({
+        model,
+        config,
+        runId: "run",
+        signal,
+        disclosureIdentity: authorize(session, { model, config }),
+      });
+      if (!draft.ok) throw new Error("expected proposal");
+      const { identity, revision } = draft.value;
+      expect(session.confirm(identity, revision, "event:confirm").ok).toBe(true);
+      const eligibilityAtInvalidation: boolean[] = [];
+      session.subscribeInvalidation(() => {
+        eligibilityAtInvalidation.push(session.isEligible(identity, revision));
+      });
+
+      authorize(session, { model, config: { [setting]: 1, model: "A" } });
+      const preview = session.previewModelDisclosure(model, "", { model: "A" });
+      expect(session.isEligible(identity, revision)).toBe(true);
+      expect(eligibilityAtInvalidation).toEqual([]);
+      expect(session.authorizeModelDisclosure(model, preview.identity).ok).toBe(true);
+      expect(eligibilityAtInvalidation).toEqual([false]);
+    },
+  );
+
   test("the port default grant only dispatches requests with config omitted", async () => {
     const session = new PlanningSession("plan1", inputs);
     const requests: ModelRequest[] = [];

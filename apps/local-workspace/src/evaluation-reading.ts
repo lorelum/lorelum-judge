@@ -215,14 +215,9 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   const sources = new Map(report.source.items.map((item) => [item.id, item]));
   const changes: CodeProblem[] = [];
   const other: CodeProblem[] = [];
-  const titles = new Set<string>();
-  const repeatedTitles = new Set<string>();
   for (const problem of [...result.problems].sort(
     (a, b) => severity[a.severity] - severity[b.severity],
   )) {
-    const title = problem.title.trim();
-    if (titles.has(title)) repeatedTitles.add(title);
-    titles.add(title);
     const primary =
       !comparison || problem.attribution === "introduced" || problem.attribution === "amplified";
     (primary ? changes : other).push(problem);
@@ -382,9 +377,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     summary.push(
       section(
         comparison ? "本次改动的处理建议" : "发现与处理建议",
-        changes.map((p) =>
-          renderFinding(p, sources, comparison, repeatedTitles.has(p.title.trim())),
-        ),
+        changes.map((p) => renderFinding(p, sources, comparison)),
       ),
     );
   else if (comparison && limited && other.length)
@@ -401,7 +394,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   details.push(
     section(
       "其他问题（与本次改动的关系见归因）",
-      other.map((p) => renderFinding(p, sources, comparison, repeatedTitles.has(p.title.trim()))),
+      other.map((p) => renderFinding(p, sources, comparison)),
     ),
   );
   details.push(section("材料中可见（不代表测试已通过）", observed));

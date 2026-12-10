@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateWorkflowSessionEvent } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
+import type { ActiveRuns } from "../src/task-stop.js";
 
 const task = {
   schema: "lorelum.judge.task-contract/v1",
@@ -34,6 +35,7 @@ const offline = {
 const pr = { id: "plan", text: task.text, url: "https://github.com/test/project/pull/1" };
 type State = {
   planningRunning: boolean;
+  activeRuns: ActiveRuns;
   workspace: { identity: string } | null;
   plan: { identity: string; revision: number; status: string } | null;
   disclosure: { identity: string; request: { sources: { locator: string }[] } } | null;
@@ -57,6 +59,51 @@ function planningEvents(session: SessionRouter) {
   });
   return events;
 }
+
+test("an ordinary revision can preview only the displayed plan and revision", async () => {
+  const session = new SessionRouter();
+  const generate = async (expected: { identity: string; revision: number } | null) => {
+    const preview = await call(session, "planning.preview", expected ?? {});
+    expect(preview.ok).toBe(true);
+    const grant = { identity: preview.state.disclosure!.identity };
+    expect((await call(session, "planning.authorize", grant)).ok).toBe(true);
+    const generated = await call(session, "planning.generate", grant);
+    expect(generated.ok).toBe(true);
+    const { identity, revision } = generated.state.plan!;
+    return { identity, revision };
+  };
+  const rejectPreview = async (expected: object) => {
+    const rejected = await call(session, "planning.preview", {
+      ...expected,
+      instructions: "Revise plan A",
+    });
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { message: "Plan identity or revision does not match" },
+      state: { disclosure: null },
+    });
+  };
+  try {
+    await call(session, "model.offline", offline);
+    await call(session, "planning.create", { id: "A", inputs });
+    const a = await generate(null);
+    const revised = await generate(a);
+    await rejectPreview(a);
+    await rejectPreview({ identity: revised.identity, revision: a.revision });
+
+    await call(session, "planning.create", { id: "B", inputs });
+    await rejectPreview(a);
+    const b = await generate(null);
+    expect(b.revision).toBe(a.revision);
+    await rejectPreview(a);
+    await rejectPreview({});
+    await rejectPreview({ identity: b.identity });
+    await rejectPreview({ revision: b.revision });
+    expect((await generate(b)).revision).toBe(b.revision + 1);
+  } finally {
+    await session.close();
+  }
+});
 
 test.skipIf(process.platform !== "linux")(
   "switching projects invalidates path inputs before the first draft",
@@ -179,14 +226,30 @@ test("stopping PR preparation produces one cancellation even if metadata arrives
     const events = planningEvents(session);
     const preparation = call(session, "planning.fromPullRequest", pr);
     await received.promise;
-    const stopped = await call(session, "planning.stop", {});
+    const first = (session.snapshot() as State).activeRuns.planning!;
+    expect(first.requestId).toBe(pr.id);
+    const stopped = await call(session, "planning.stop", { identity: first.identity });
     expect(stopped.ok).toBe(true);
     expect(stopped.state.planningRunning).toBe(false);
+    const replacement = call(session, "planning.fromPullRequest", pr);
+    const second = (session.snapshot() as State).activeRuns.planning!;
+    expect(second.requestId).toBe(first.requestId);
+    expect(second.identity).not.toBe(first.identity);
+    for (const payload of [{}, { identity: first.identity }]) {
+      const stale = await call(session, "planning.stop", payload);
+      expect(stale.ok).toBe(false);
+      expect(stale.state.activeRuns.planning).toEqual(second);
+    }
+    expect((await call(session, "planning.stop", { identity: second.identity })).ok).toBe(true);
     response.resolve(new Response(null, { status: 403 }));
     const result = await preparation;
     expect(result.ok).toBe(false);
     expect(result.state.planningRunning).toBe(false);
+    expect((await replacement).ok).toBe(false);
+    expect(result.state.plan).toBeNull();
     expect(events).toEqual([
+      { status: "started", running: true },
+      { status: "cancelled", running: false },
       { status: "started", running: true },
       { status: "cancelled", running: false },
     ]);
@@ -206,9 +269,12 @@ test("a stop received after draft submission cannot cancel the committed plan", 
     const payload = { identity: preview.state.disclosure!.identity };
     await call(session, "planning.authorize", payload);
     const events = planningEvents(session);
-    const result = await call(session, "planning.generate", payload);
+    const generating = call(session, "planning.generate", payload);
+    const first = (session.snapshot() as State).activeRuns.planning!;
+    expect(first.requestId).toBe(payload.identity);
+    const result = await generating;
     expect(result.state.plan?.status).toBe("draft");
-    const late = await call(session, "planning.stop", {});
+    const late = await call(session, "planning.stop", { identity: first.identity });
     expect(late.ok).toBe(false);
     expect(late.error?.message).toBe("No planning operation is running");
     expect(late.state.plan).toEqual(result.state.plan);
@@ -221,6 +287,15 @@ test("a stop received after draft submission cannot cancel the committed plan", 
         })
       ).ok,
     ).toBe(true);
+    await call(session, "planning.create", { id: "plan", inputs });
+    const next = await call(session, "planning.preview", {});
+    const nextPayload = { identity: next.state.disclosure!.identity };
+    await call(session, "planning.authorize", nextPayload);
+    const replacement = call(session, "planning.generate", nextPayload);
+    const stale = await call(session, "planning.stop", { identity: first.identity });
+    expect(stale.ok).toBe(false);
+    expect(stale.state.activeRuns.planning?.requestId).toBe(nextPayload.identity);
+    expect((await replacement).state.plan?.status).toBe("draft");
   } finally {
     await session.close();
   }

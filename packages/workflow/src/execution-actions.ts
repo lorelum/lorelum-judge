@@ -65,8 +65,10 @@ export async function runActions(
         !permission.disclosures.includes("file-content")
       )
         throw new Error("Read or disclosure not authorized");
+      trace?.allowAction();
+      const resolving = checkedPath(root, item.path, false);
       trace?.startAction();
-      const file = await checkedPath(root, item.path, false);
+      const file = await resolving;
       guard();
       const data = await readFile(file);
       guard();
@@ -85,9 +87,11 @@ export async function runActions(
         !(typeof item.expectedIdentity === "string" || item.expectedIdentity === null)
       )
         throw new Error("Write not authorized");
-      trace?.startAction();
+      trace?.allowAction();
       const path = item.path;
-      const file = await checkedPath(root, path, true);
+      const resolving = checkedPath(root, path, true);
+      trace?.startAction();
+      const file = await resolving;
       const content = Buffer.from(item.content, "utf8");
       await writeAuthorizedFile({
         target: file,
@@ -111,9 +115,9 @@ export async function runActions(
       if (!command) throw new Error("Command not authorized");
       if (trace) {
         budget.checkCommandBudget(budget.remainingOutput);
-        trace.startAction();
+        trace.allowAction();
       }
-      const result = await budget.sandbox.run({
+      const pending = budget.sandbox.run({
         ...command,
         root,
         writablePaths: permission.writablePaths,
@@ -121,6 +125,8 @@ export async function runActions(
         maxOutputBytes: budget.remainingOutput,
         signal,
       });
+      trace?.startAction();
+      const result = await pending;
       observations.push({ type: "command", index: item.index, ...result });
       trace?.finishAction(
         result.status === "exited"

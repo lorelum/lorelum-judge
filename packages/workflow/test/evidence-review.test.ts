@@ -603,10 +603,12 @@ describe("independent evidence review", () => {
       },
       onEvent(event) {
         events.push(event);
-        if (event.kind === "check" && event.stage === "started") authorized = false;
+        if (event.kind === "check" && event.status === "allowed") authorized = false;
       },
     });
     expect(runs).toBe(0);
+    expect(result.usage.commands).toBe(0);
+    expect(events.some((event) => event.stage === "started")).toBe(false);
     expect(result.checks[0]?.result.status).toBe("not_started");
     expect(events).toContainEqual({
       kind: "check",
@@ -615,6 +617,32 @@ describe("independent evidence review", () => {
       status: "denied",
     });
     expect(events.some((event) => event.kind === "review")).toBe(false);
+  });
+
+  test("a synchronous stop on check start cancels an already dispatched sandbox call", async () => {
+    const controller = new AbortController();
+    const order: string[] = [];
+    const result = await runEvidenceReview({
+      ...input({
+        async run({ signal }) {
+          order.push("port");
+          await Promise.resolve();
+          return signal.aborted
+            ? { status: "cancelled", exitCode: null, stdout: "", stderr: "" }
+            : { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+        },
+      }),
+      signal: controller.signal,
+      guard: () => {},
+      onEvent(event) {
+        order.push(event.status);
+        if (event.stage === "started") controller.abort();
+      },
+    });
+    expect(order).toEqual(["proposed", "allowed", "port", "started", "cancelled"]);
+    expect(result.usage.commands).toBe(1);
+    expect(result.checks[0]?.result.status).toBe("cancelled");
+    expect(result.review).toBeNull();
   });
 
   test("observer cancellation prevents the next side effect", async () => {

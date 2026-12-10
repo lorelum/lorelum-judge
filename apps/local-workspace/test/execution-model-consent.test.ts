@@ -27,7 +27,14 @@ type State = {
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("configured execution model consent", () => {
-  test.each(["deny", "cancel", "provider failure"] as const)(
+  test.each([
+    "deny",
+    "cancel",
+    "cancel after check",
+    "cancel on second review attempt",
+    "cancel after review",
+    "provider failure",
+  ] as const)(
     "%s during a repeated independent review",
     async (outcome) => {
       const root = await mkdtemp(join(tmpdir(), "execution-model-consent-"));
@@ -152,14 +159,29 @@ linux("configured execution model consent", () => {
         const events: WorkflowSessionEvent[] = [];
         const previews: NonNullable<State["executionDisclosure"]>[] = [];
         const decisions: Promise<unknown>[] = [];
+        const finishAttempts = outcome === "provider failure" || outcome === "cancel after review";
+        const approvedAttempts = finishAttempts
+          ? 3
+          : outcome === "cancel on second review attempt"
+            ? 2
+            : 1;
         session.subscribe((raw) => {
           const event = raw as WorkflowSessionEvent;
           events.push(event);
+          if (
+            (outcome === "cancel after check" &&
+              event.actionKind === "check" &&
+              event.status === "passed") ||
+            (outcome === "cancel after review" &&
+              event.actionKind === "review" &&
+              event.status === "failed")
+          )
+            decisions.push(call("execution.cancel", { identity }));
           if (event.actionKind !== "model" || event.stage !== "proposed") return;
           const preview = (session.snapshot() as State).executionDisclosure;
           if (!preview) return;
           previews.push(preview);
-          if (previews.length === 1 || outcome === "provider failure")
+          if (previews.length <= approvedAttempts)
             decisions.push(call("execution.disclosure.allow", { identity: preview.identity }));
           else if (outcome === "deny")
             decisions.push(call("execution.disclosure.deny", { identity: preview.identity }));
@@ -170,9 +192,10 @@ linux("configured execution model consent", () => {
         const failed = outcome === "provider failure";
         expect(state.execution.status).toBe(failed ? "failed" : "cancelled");
         expect(state.executionDisclosure).toBeNull();
-        expect(state.execution.result.usage.modelCalls).toBe(failed ? 3 : 1);
-        expect(sent).toHaveLength(failed ? 4 : 2);
-        expect(previews).toHaveLength(failed ? 3 : 2);
+        expect(state.execution.result.usage.modelCalls).toBe(approvedAttempts);
+        expect(sent).toHaveLength(1 + approvedAttempts);
+        const stoppedAtDisclosure = !finishAttempts && outcome !== "cancel after check";
+        expect(previews).toHaveLength(approvedAttempts + Number(stoppedAtDisclosure));
         const modelEvents = events.filter(({ actionKind }) => actionKind === "model");
         expect([...new Set(modelEvents.map(({ actionId }) => actionId))]).toEqual(
           previews.map(({ identity }) => identity),
@@ -182,7 +205,7 @@ linux("configured execution model consent", () => {
             .filter(({ actionId }) => actionId === preview.identity)
             .map(({ status }) => status);
           expect(preview.request.config).toEqual(config);
-          if (index === 0 || failed) {
+          if (index < approvedAttempts) {
             expect(statuses).toEqual([
               "proposed",
               "allowed",
@@ -201,11 +224,14 @@ linux("configured execution model consent", () => {
         }
         const check = state.execution.actions.find(({ event }) => event.actionKind === "check");
         expect(check?.event.status).toBe("passed");
-        if (failed) expect(state.execution.result.evidence.reviewStatus).toBe("failed");
-        if (outcome === "deny") {
-          expect(state.execution.result.reason).toBe("authorization_denied");
-          expect(state.execution.result.evidence.reviewStatus).toBe("cancelled");
-        }
+        expect(state.execution.result.evidence.reviewStatus).toBe(
+          finishAttempts
+            ? "failed"
+            : outcome === "cancel after check"
+              ? "unavailable"
+              : "cancelled",
+        );
+        if (outcome === "deny") expect(state.execution.result.reason).toBe("authorization_denied");
       } finally {
         await session.close();
         provider.stop(true);

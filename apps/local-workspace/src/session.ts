@@ -53,6 +53,7 @@ import {
 } from "@lorelum/provider-openai-compatible";
 import { createBubblewrapSandbox } from "@lorelum/runtime-bubblewrap";
 import { createConfiguredModel, createOfflineModel } from "./model.js";
+import type { TaskRun } from "./task-stop.js";
 
 type HostModel = {
   readonly endpoint: string;
@@ -228,6 +229,7 @@ function finishChatTurn(turn: ChatTurn, status: Exclude<ChatTurn["status"], "run
   }
 }
 type ActiveReview = {
+  readonly run: TaskRun;
   readonly kind: "evaluation" | "suggestions";
   readonly controller: AbortController;
   readonly actionId: string;
@@ -284,6 +286,9 @@ const PROTOCOL_FIELDS = [
   "resolution",
   "hostDecisionRef",
   "planningRunning",
+  "activeRuns",
+  "planning",
+  "requestId",
   "operations",
   "endedAt",
   "httpStatus",
@@ -487,8 +492,7 @@ export class SessionRouter {
   #review: ActiveReview | undefined;
   #chatModel: ConfiguredSelection | undefined;
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
-  #chatGeneration = 0;
-  #chatController: AbortController | undefined;
+  #activeChat: { run: TaskRun; controller: AbortController } | undefined;
   #execution: ControlledExecutionSession | undefined;
   #proposal: (ExecutionProposal & { transactionId: string }) | undefined;
   #executionStatus:
@@ -502,7 +506,7 @@ export class SessionRouter {
     | "timed_out" = "idle";
   #result: unknown = null;
   #controller: AbortController | undefined;
-  #planningController: AbortController | undefined;
+  #planningRun: TaskRun | undefined;
   #verification: unknown = null;
   #checker: ProgramChecker | undefined;
   #rejectedLifecycleEvents = 0;
@@ -699,7 +703,12 @@ export class SessionRouter {
           }
         : null,
       plan: this.#plan?.session.review() ?? null,
-      planningRunning: !!this.#planningController && this.#planningController === this.#controller,
+      planningRunning: !!this.#planningRun,
+      activeRuns: {
+        chat: this.#activeChat?.run ?? null,
+        review: this.#review?.run ?? null,
+        planning: this.#planningRun ?? null,
+      },
       disclosure: this.#disclosure ?? null,
       chatDisclosure: this.#chatDisclosure ?? null,
       executionDisclosure: this.#executionDisclosure
@@ -755,7 +764,7 @@ export class SessionRouter {
     this.#removeCopy(remove);
   }
   #clearExecution(reuseSource = false): void {
-    const cancelledPlanning = this.#planningController !== undefined;
+    const cancelledPlanning = this.#planningRun;
     this.#executionDisclosure?.decide(false);
     this.#controller?.abort();
     if (this.#execution) {
@@ -775,10 +784,11 @@ export class SessionRouter {
     this.#verification = null;
     this.#checker = undefined;
     this.#controller = undefined;
-    this.#planningController = undefined;
+    this.#planningRun = undefined;
     this.#executionStatus = "idle";
     this.#result = null;
-    if (cancelledPlanning) this.#emit("planning", "result", "cancelled");
+    if (cancelledPlanning)
+      this.#emit("planning", "result", "cancelled", cancelledPlanning.identity);
   }
   #retainedMessages(selectionId: string): ChatMessage[] {
     const messages: ChatMessage[] = [];
@@ -794,12 +804,13 @@ export class SessionRouter {
   #invalidateChat(): void {
     const turn = this.#chatTurns.at(-1);
     if (turn?.status === "running") finishChatTurn(turn, "cancelled");
-    this.#chatGeneration++;
-    this.#chatController?.abort();
-    this.#chatController = undefined;
+    const active = this.#activeChat;
+    this.#activeChat = undefined;
+    active?.controller.abort();
     this.#chatDisclosure = undefined;
     this.#chatModel = undefined;
     if (this.#chatStatus === "running") this.#chatStatus = "idle";
+    if (active) this.#emit("model", "result", "cancelled", active.run.requestId);
   }
   #invalidate(preserveReviewedPlan = false): void {
     this.#generation++;
@@ -1015,6 +1026,7 @@ export class SessionRouter {
       { preconnect: fetch.preconnect },
     );
     const review: ActiveReview = {
+      run: { identity: randomUUID(), requestId: turnId },
       controller,
       kind: "target" in input ? "evaluation" : "suggestions",
       actionId: turnId,
@@ -1172,7 +1184,13 @@ export class SessionRouter {
       const suggestionsActionId = phase.suggestionsActionId;
       const next: ActiveReview | undefined =
         suggestionsActionId && this.#evaluation.identity && evaluation
-          ? { kind: "suggestions", actionId: suggestionsActionId, controller, progress }
+          ? {
+              kind: "suggestions",
+              run: phase.run,
+              actionId: suggestionsActionId,
+              controller,
+              progress,
+            }
           : undefined;
       this.#review = next;
       if (!next) progress.endedAt = Date.now();
@@ -1279,9 +1297,11 @@ export class SessionRouter {
     return result.value;
   }
   #projectResult(
+    identity: string,
     result: ImplementationResult,
     permission: ExecutionPermission,
     terminalReason: WorkflowSessionEvent["reason"],
+    observedReviewStatus: string,
   ): unknown {
     const reason = (value: string | null | undefined): string | null => {
       if (!value) return null;
@@ -1325,12 +1345,11 @@ export class SessionRouter {
           : "Candidate diff unavailable",
     };
     const review = result.evidence?.review;
-    let reviewStatus = "unavailable";
+    let reviewStatus = observedReviewStatus;
     if (review?.ok) {
       const { completeness } = review.value;
       reviewStatus = completeness === "complete" ? "completed" : completeness;
     } else if (review) reviewStatus = "failed";
-    else if (terminalReason === "permission_denied") reviewStatus = "cancelled";
     const evidence = result.evidence
       ? {
           candidateIdentity: result.evidence.candidateIdentity,
@@ -1360,6 +1379,7 @@ export class SessionRouter {
         }
       : null;
     return this.#safe({
+      identity,
       status: result.status,
       reason: result.status === "completed" ? null : reason(result.reason),
       workspaceRoot: null,
@@ -1472,6 +1492,7 @@ export class SessionRouter {
       ) {
         if (
           !this.#review ||
+          this.#review.run.identity !== data.identity ||
           this.#review.controller.signal.aborted ||
           (action !== "review.cancel" && action !== `${this.#review.kind}.cancel`)
         )
@@ -1624,9 +1645,9 @@ export class SessionRouter {
             actionId = this.#turnId(data.turnId);
           }
           this.#invalidateChat();
-          const generation = ++this.#chatGeneration;
+          const run = { identity: randomUUID(), requestId: actionId };
           const controller = new AbortController();
-          this.#chatController = controller;
+          this.#activeChat = { run, controller };
           this.#chatStatus = "running";
           const turn: ChatTurn | undefined = connectionTest
             ? undefined
@@ -1649,8 +1670,7 @@ export class SessionRouter {
           }
           this.#emit("model", "started", "started", actionId);
           try {
-            if (generation !== this.#chatGeneration || controller.signal.aborted)
-              throw new Error("Chat was superseded");
+            if (controller.signal.aborted) throw new Error("Chat was superseded");
             if (turn) {
               turn.progress.modelRequests++;
               turn.progress.modelPending = true;
@@ -1663,23 +1683,24 @@ export class SessionRouter {
               });
             }
             const response = await model.model.generate({
-              runId: randomUUID(),
+              runId: run.identity,
               stepIndex: 0,
               messages,
               tools: [],
               config,
               signal: controller.signal,
             });
-            if (generation !== this.#chatGeneration) throw new Error("Chat was superseded");
+            if (controller.signal.aborted) throw new Error("Chat was superseded");
             if (response.kind !== "message") throw new Error("Configured model request failed");
             if (turn) {
               turn.reply = this.#safeText(response.content);
               finishChatTurn(turn, "completed");
             }
             this.#chatStatus = "completed";
+            this.#activeChat = undefined;
             this.#emit("model", "result", "completed", actionId);
           } catch (error) {
-            if (generation !== this.#chatGeneration) throw new Error("Chat was superseded");
+            if (controller.signal.aborted) throw new Error("Chat was superseded");
             if (turn) {
               turn.reply = chatFailureMessage(error);
               if (
@@ -1691,20 +1712,28 @@ export class SessionRouter {
               finishChatTurn(turn, "failed");
             }
             this.#chatStatus = "failed";
+            this.#activeChat = undefined;
             this.#emit("model", "result", "failed", actionId, "error");
             return {
               ok: false,
               error: { kind: "rejected", message: this.#safe(chatFailureMessage(error)) },
               state: this.snapshot(),
             };
-          } finally {
-            if (generation === this.#chatGeneration) this.#chatController = undefined;
           }
           break;
         }
-        case "chat.cancel": {
+        case "chat.dismissPreview": {
+          const pending = this.#chatDisclosure;
+          if (!pending || pending.identity !== data.identity)
+            throw new Error("Disclosure preview does not match");
           this.#invalidateChat();
-          this.#emit("model", "result", "cancelled");
+          this.#emit("model", "authorization", "denied", pending.identity);
+          break;
+        }
+        case "chat.cancel": {
+          if (!this.#activeChat || this.#activeChat.run.identity !== data.identity)
+            throw new Error("No matching chat to cancel");
+          this.#invalidateChat();
           break;
         }
         case "planning.fromPullRequest": {
@@ -1728,8 +1757,9 @@ export class SessionRouter {
           const generation = this.#generation;
           const controller = new AbortController();
           this.#controller = controller;
-          this.#planningController = controller;
-          this.#emit("planning", "started", "started");
+          const run = { identity: randomUUID(), requestId: id };
+          this.#planningRun = run;
+          this.#emit("planning", "started", "started", run.identity);
           let readError: string | undefined;
           try {
             const access = this.#githubToken
@@ -1811,11 +1841,11 @@ export class SessionRouter {
               this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
             }
           } finally {
-            if (this.#planningController === controller) {
-              this.#planningController = undefined;
+            if (this.#planningRun === run) {
+              this.#planningRun = undefined;
               this.#controller = undefined;
-              if (this.#plan) this.#emit("planning", "result", "created");
-              else this.#emit("planning", "result", "failed", undefined, "error");
+              if (this.#plan) this.#emit("planning", "result", "created", run.identity);
+              else this.#emit("planning", "result", "failed", run.identity, "error");
             }
           }
           if (readError !== undefined)
@@ -1951,6 +1981,9 @@ export class SessionRouter {
         }
         case "planning.preview": {
           const plan = this.#requirePlan();
+          const current = plan.review();
+          if (current?.identity !== data.identity || current?.revision !== data.revision)
+            throw new Error("Plan identity or revision does not match");
           const model = this.#requireModel();
           if (data.instructions !== undefined && typeof data.instructions !== "string")
             throw new Error("instructions must be a string");
@@ -2022,55 +2055,58 @@ export class SessionRouter {
           if (!pending?.authorized || pending.identity !== data.identity)
             throw new Error("Explicit authorization of this disclosure is required");
           this.#invalidateChat();
-          this.#clearExecution();
+          // An unused execution session owns the pinned source for this same planning session.
+          this.#clearExecution(true);
           const plan = this.#requirePlan();
           const generation = ++this.#generation;
           const controller = new AbortController();
           this.#controller = controller;
-          this.#planningController = controller;
+          const run = { identity: randomUUID(), requestId: pending.identity };
+          this.#planningRun = run;
           this.#disclosure = undefined;
-          this.#emit("planning", "started", "started");
+          this.#emit("planning", "started", "started", run.identity);
           try {
             const result = await plan.generate({
               model: model.model,
-              runId: randomUUID(),
+              runId: run.identity,
               signal: controller.signal,
               disclosureIdentity: pending.identity,
               instructions: pending.instructions,
               ...(pending.resolution ? { resolution: pending.resolution } : {}),
               ...(model.config ? { config: model.config } : {}),
             });
-            if (generation !== this.#generation) throw new Error("Planning was superseded");
-            if (!result.ok) {
-              this.#planningController = undefined;
-              this.#controller = undefined;
-              this.#emit("planning", "result", "failed", undefined, "error");
-            }
+            if (generation !== this.#generation || this.#planningRun !== run)
+              throw new Error("Planning was superseded");
             if (!result.ok && result.error.kind === "response")
               throw new Error(
                 "Model returned an invalid plan proposal. Preview and authorize a new request to retry.",
               );
             this.#unwrap(result);
-          } finally {
-            if (this.#planningController === controller) {
-              this.#planningController = undefined;
+          } catch (error) {
+            if (this.#planningRun === run) {
+              this.#planningRun = undefined;
               this.#controller = undefined;
+              this.#emit("planning", "result", "failed", run.identity, "error");
             }
+            throw error;
           }
+          this.#planningRun = undefined;
+          this.#controller = undefined;
           this.#invalidateChat();
-          this.#emit("planning", "result", "completed");
+          this.#emit("planning", "result", "completed", run.identity);
           break;
         }
         case "planning.stop": {
-          const controller = this.#planningController;
-          if (!controller || this.#controller !== controller)
-            throw new Error("No planning operation is running");
+          const run = this.#planningRun;
+          const controller = this.#controller;
+          if (!run || !controller) throw new Error("No planning operation is running");
+          if (run.identity !== data.identity) throw new Error("No matching planning run to stop");
           this.#generation++;
           this.#controller = undefined;
-          this.#planningController = undefined;
+          this.#planningRun = undefined;
           controller.abort();
           this.#plan?.session.revokeModelDisclosure();
-          this.#emit("planning", "result", "cancelled");
+          this.#emit("planning", "result", "cancelled", run.identity);
           break;
         }
         case "planning.confirm": {
@@ -2112,7 +2148,7 @@ export class SessionRouter {
           const model = this.#requireModel();
           if (!this.#workspace) throw new Error("Discover a workspace first");
           if (!this.#sandboxAvailable) throw new Error("Linux bubblewrap is unavailable");
-          if (this.#executionStatus === "running" || this.#planningController)
+          if (this.#executionStatus === "running" || this.#planningRun)
             throw new Error("Another background operation is running");
           this.#clearExecution(true);
           const permissionData = object(data.permission);
@@ -2362,6 +2398,7 @@ export class SessionRouter {
           const runId = randomUUID();
           let terminalReason: WorkflowSessionEvent["reason"] = null;
           let terminalStatus: string | undefined;
+          let observedReviewStatus = "unavailable";
           try {
             const result = await execution.implement({
               model: model.model,
@@ -2385,6 +2422,14 @@ export class SessionRouter {
                   terminalStatus = event.status;
                   return;
                 }
+                if (
+                  event.kind === "review" &&
+                  event.stage === "result" &&
+                  (event.status === "completed" ||
+                    event.status === "failed" ||
+                    event.status === "cancelled")
+                )
+                  observedReviewStatus = event.status;
                 const details: { path?: string; commandIndex?: number } = {};
                 if (
                   event.path &&
@@ -2422,7 +2467,13 @@ export class SessionRouter {
                 this.#candidate.timer.unref();
               } else this.#removeCopy(result.removeWorkspace);
             }
-            const projected = this.#projectResult(result, permission, terminalReason);
+            const projected = this.#projectResult(
+              runId,
+              result,
+              permission,
+              terminalReason,
+              observedReviewStatus,
+            );
             if (current) {
               this.#pendingDiff = result.diff.status === "available" ? result.diff.text : null;
               this.#controller = undefined;
@@ -2441,7 +2492,12 @@ export class SessionRouter {
               this.#workspace = undefined;
               this.#execution = undefined;
               this.#executionStatus = controller.signal.aborted ? "cancelled" : "failed";
-              this.#result = { status: this.#executionStatus, report: null, evidence: null };
+              this.#result = {
+                identity: runId,
+                status: this.#executionStatus,
+                report: null,
+                evidence: null,
+              };
             }
             this.#emit(
               "terminal",
@@ -2495,6 +2551,8 @@ export class SessionRouter {
           )
             throw new Error("Explicit local diff approval is required");
           const result = this.#result as Record<string, unknown>;
+          if (typeof data.identity !== "string" || data.identity !== result.identity)
+            throw new Error("Report identity mismatch");
           const report = object(result.report);
           this.#result = {
             ...result,
@@ -2532,6 +2590,8 @@ export class SessionRouter {
         "Evaluation identity does not match the current planning source",
         "Invalid selected project paths",
         "No matching review to cancel",
+        "No matching chat to cancel",
+        "No matching planning run to stop",
         "Configured model request failed",
         "Invalid bearer credential",
         "API key conflicts with the session protocol",
@@ -2583,6 +2643,7 @@ export class SessionRouter {
         "Offline review uses only the fixed local checker",
         "Review method differs from the host model",
         "Explicit local diff approval is required",
+        "Report identity mismatch",
         "Permission identity mismatch",
         "Plan or workspace is not current",
         "Plan is no longer eligible",

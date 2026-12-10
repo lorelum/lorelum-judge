@@ -9,16 +9,11 @@ import { LumenProvider } from "@lorelum/lumen-ui/themes";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { readEvaluation } from "./evaluation-reading.js";
+import { pullRequestIdentity, readReviewInput } from "./review-input.js";
+import { type ActiveRuns, SubmittedTask, type TaskKind } from "./task-stop.js";
+import { type InventoryPath, WorkspaceInventory } from "./workspace-inventory.js";
 import "./style.css";
 
-type Candidate = {
-  path: string;
-  origin: string;
-  status: string;
-  exclusionReason: string | null;
-  mode: number | null;
-  size: number | null;
-};
 type Plan = {
   identity: string;
   revision: number;
@@ -102,7 +97,7 @@ type WorkspaceState = {
     root: string;
     identity: string;
     gitIdentity: string;
-    candidates: Candidate[];
+    candidates: InventoryPath[];
   } | null;
   diagnostics: unknown;
   model: {
@@ -133,7 +128,7 @@ type WorkspaceState = {
   chatTurns: OrdinaryTurn[];
   suggestions: AnalysisResult;
   plan: Plan | null;
-  planningRunning?: boolean;
+  activeRuns: ActiveRuns;
   disclosure: {
     identity: string;
     recipient: string;
@@ -172,6 +167,7 @@ type WorkspaceState = {
     } | null;
     verification: unknown;
     result: {
+      identity: string;
       status: string;
       reason: string | null;
       workspaceRoot: string | null;
@@ -205,14 +201,6 @@ const lines = (value: string): string[] =>
     .map((item) => item.trim())
     .filter(Boolean);
 const pretty = (value: unknown): string => JSON.stringify(value, null, 2) ?? "未知";
-const pullRequestPattern =
-  /(https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d*)\/?(?:[?#/][^\s]*)?/i;
-
-function pullRequestIdentity(url: string): string | undefined {
-  const match = pullRequestPattern.exec(url);
-  return match?.[0] === url ? match[1]?.toLowerCase() : undefined;
-}
-
 function planTargetsPullRequest(plan: Plan, target: string): boolean {
   return plan.plan.sources.some((source) => {
     if (source.kind !== "reference") return false;
@@ -243,97 +231,6 @@ const analysisStatuses = {
   failed: "未完成",
   cancelled: "已取消",
 };
-
-const urlPattern = /\b(?:[a-z][a-z\d+.-]*:\/\/|www\.)[^\s<>()[\]`"'，。；！？、：]+/gi;
-const inlineCodePattern = /(`+)([\s\S]*?[^`])\1(?!`)/g;
-const suggestionExclusions = [
-  /(?:不需要|不必|不用|不要|别|无需)[^\n，。！？；、,.;!?]{0,8}(?:建议|修改意见)/,
-  /\b(?:no|without|skip)\s+(?:any\s+)?(?:suggestions?|recommendations?)\b/i,
-  /\b(?:don['’]t|do not)\s+(?:suggest\b|(?:offer|give|provide|include|need|want)\s+(?:\w+\s+){0,3}(?:suggestions?|recommendations?))/i,
-];
-const suggestionRequests = [
-  /(?:修改|改进|改善|改良|优化|改动|修复|重构|整改|改写)\s*(?:的\s*)?(?:具体\s*)?(?:建议|意见|方案|方向)/,
-  /(?:给|提|提供|想听|需要|有)[^\n，。！？；、,.;!?]{0,8}(?:建议|修改意见)/,
-  /(?:怎么|怎样|如何)(?:才能|可以)?(?:改|修|优化|重构)|(?:哪些|什么|哪里|哪儿|有何|有没有)[^\n，。！？；、,.;!?]{0,12}(?:改进|优化|修改)|(?:改进|优化|修改)的地方/,
-  /^(?:请\s*)?建议(?:一下)?[呢吗？?。！!]*$/,
-  /\b(?:suggest|recommend)\s+(?:\w+\s+){0,3}(?:improvements?|changes?|fixes|ways|edits?|refactors?|optimizations?|what|how)\b/i,
-  /\b(?:give|provide|offer|share|include|add|make|generate|list|want|need|with|and|any|your)\s+(?:[\w-]+\s+){0,4}(?:suggestions?|recommendations?)\b/i,
-  /\b(?:how|where|ways?)\s+(?:(?:can|could|should|would)\s+\w+\s+|to\s+)(?:improve|fix|refactor|optimi[sz]e|change)\b/i,
-  /\bwhat\s+(?:(?:can|could|should|would)\s+\w+\s+(?:improve|fix|refactor|change)|(?:needs?|could use)\s+(?:improvement|changing))\b/i,
-  /^(?:(?:code|change|improvement|fix|refactor)\s+)?(?:suggestions?|recommendations?)[?.!\s]*$/i,
-];
-
-function wantsSuggestions(request: string): boolean {
-  const prose = request.replace(urlPattern, " ").trim();
-  return (
-    !suggestionExclusions.some((pattern) => pattern.test(prose)) &&
-    suggestionRequests.some((pattern) => pattern.test(prose))
-  );
-}
-
-function startsWithCode(line: string): boolean {
-  return /^(?:import\s+(?:[\w*{]|["'])|(?:export\s+)?(?:async\s+)?(?:function|class|interface|const|let|var|def|fn|func|struct|package)\s+[A-Za-z_$]|(?:SELECT|INSERT INTO|CREATE TABLE)\s|(?:public|private)\s+(?:static\s+)?\w+\s+\w+|#!\/|<\/?[A-Za-z][\w-]*[\s/>]|\{(?:\s*$|\s*"[^"]+"\s*:)|\w+(?:\.\w+)*\s*\([^)]*\);)/.test(
-    line.trim(),
-  );
-}
-
-function readReviewInput(text: string) {
-  const inputLines = text.trim().split(/\r?\n/);
-  const codeStart = inputLines.findIndex(startsWithCode);
-  const intro = inputLines.slice(0, codeStart).join("\n").trim();
-  if (codeStart >= 0 && !/^\s*(?:```|~~~)/m.test(intro) && !pullRequestPattern.test(intro)) {
-    return {
-      request: intro,
-      pullRequests: [],
-      snippet: inputLines.slice(codeStart).join("\n"),
-      unclosedFence: false,
-      includeSuggestions: wantsSuggestions(intro),
-    };
-  }
-  const prose: string[] = [];
-  const snippets: string[] = [];
-  let fence: { marker: string; code: string[] } | null = null;
-  for (const line of text.split(/\r?\n/)) {
-    if (fence) {
-      const closingMarker = line.trim();
-      if (
-        closingMarker.length >= fence.marker.length &&
-        closingMarker[0] === fence.marker[0] &&
-        /^(?:`+|~+)$/.test(closingMarker)
-      ) {
-        snippets.push(fence.code.join("\n"));
-        fence = null;
-      } else {
-        fence.code.push(line);
-      }
-      continue;
-    }
-    const openingMarker = /^ {0,3}(`{3,}(?!`)[^`]*|~{3,}.*)$/.exec(line)?.[1];
-    const marker = openingMarker?.match(/^(`+|~+)/)?.[0];
-    if (marker) {
-      fence = { marker, code: [] };
-      prose.push("");
-    } else {
-      prose.push(line);
-    }
-  }
-  const request = prose.join("\n").trim();
-  const naturalRequest = request.replace(inlineCodePattern, " ");
-  const urls = naturalRequest.match(urlPattern) ?? [];
-  const pullRequests = new Set<string>();
-  for (const url of urls) {
-    const cleanUrl = url.replace(/[.,;:!?]+$/, "");
-    const identity = pullRequestIdentity(cleanUrl);
-    if (identity) pullRequests.add(identity);
-  }
-  return {
-    request,
-    pullRequests: [...pullRequests],
-    snippet: snippets.length ? snippets.join("\n\n") : null,
-    unclosedFence: !!fence,
-    includeSuggestions: wantsSuggestions(naturalRequest),
-  };
-}
 
 // Quote one recorded finding, not each criterion or location it affects.
 function briefFinding(title: string, impact: string): string {
@@ -832,8 +729,20 @@ function App() {
       setSubmittedPlan(null);
     }
   }, [submittedPlan, state, restoreDraft]);
-  const chatCancelRequested = useRef(false);
-  const planningStopRequested = useRef(false);
+  const [localTask, setLocalTask] = useState<SubmittedTask | null>(null);
+  function beginTask(kind: TaskKind, requestId: string) {
+    const task = new SubmittedTask(kind, requestId);
+    setLocalTask(task);
+    return task;
+  }
+  function finishTask(task: SubmittedTask) {
+    task.finish();
+    setLocalTask((current) => (current === task ? null : current));
+  }
+  const activeRuns = state?.activeRuns;
+  useEffect(() => {
+    if (localTask) localTask.observe(activeRuns?.[localTask.kind]);
+  }, [localTask, activeRuns]);
   const stopInFlight = useRef(false);
   const [stopping, setStopping] = useState(false);
 
@@ -871,11 +780,6 @@ function App() {
     if (container && scrollTarget) container.scrollTop = container.scrollHeight;
   }, [scrollTarget]);
 
-  const needsProject = planningMode && executionReview && !state?.workspace;
-  useEffect(() => {
-    if (needsProject) projectDialog.current?.showModal();
-  }, [needsProject]);
-
   useEffect(() => {
     void fetch("/api/bootstrap", { headers: clientHeader })
       .then(async (response) => {
@@ -906,6 +810,10 @@ function App() {
         const response = await fetch("/api/events", { headers, signal: controller.signal });
         if (!response.ok || !response.body) throw new Error("事件流不可用");
         setStream("实时连接");
+        // Actions between bootstrap and subscription are already in this snapshot.
+        void refreshSnapshot(controller.signal).catch(() => {
+          if (!controller.signal.aborted) setStream("状态更新不可用");
+        });
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let pending = "";
@@ -941,7 +849,7 @@ function App() {
       name: string,
       payload: unknown,
       long = false,
-      cancelRequested?: { current: boolean },
+      task?: SubmittedTask,
     ): Promise<WorkspaceState | null> => {
       setError("");
       const dialog = modelDialog.current?.open
@@ -985,7 +893,7 @@ function App() {
         }
         return body.result.state;
       } catch (reason) {
-        if (!cancelRequested?.current) {
+        if (!task?.stopRequested) {
           const message = reason instanceof Error ? reason.message : "操作失败";
           let detail = message;
           if (message.startsWith("Action rejected:")) {
@@ -1065,7 +973,6 @@ function App() {
     }
     const submission = submit();
     setExecutionReview(false);
-    planningStopRequested.current = false;
     const target = targets[0];
     const url =
       target && (newPlan || !state.plan || !planTargetsPullRequest(state.plan, target))
@@ -1085,6 +992,8 @@ function App() {
       }
       setTrackingPlan(true);
       const preview = await action("planning.preview", {
+        identity: state.plan.identity,
+        revision: state.plan.revision,
         instructions: text,
         ...(selectedConflicts.length
           ? {
@@ -1152,8 +1061,9 @@ function App() {
       history.length
         ? JSON.stringify(history)
         : "";
+    const preparation = url ? beginTask("planning", id) : undefined;
     const created = url
-      ? await action("planning.fromPullRequest", { id, text, url }, false, planningStopRequested)
+      ? await action("planning.fromPullRequest", { id, text, url }, false, preparation)
       : hasEvaluation
         ? await action("planning.fromEvaluation", {
             id,
@@ -1195,6 +1105,11 @@ function App() {
               ],
             },
           });
+    if (preparation) finishTask(preparation);
+    if (preparation?.stopRequested) {
+      restoreDraft(submission);
+      return;
+    }
     if (created) {
       setNewPlan(false);
       setTrackingPlan(true);
@@ -1214,7 +1129,6 @@ function App() {
       }
     } else {
       restoreDraft(submission);
-      if (planningStopRequested.current) return;
       setConversation((messages) => [
         ...messages,
         {
@@ -1234,10 +1148,15 @@ function App() {
     const submission =
       submittedPlan?.previewId === pending.identity ? submittedPlan.submission : null;
     setSubmittedPlan(null);
-    planningStopRequested.current = false;
+    const task = beginTask("planning", pending.identity);
     setPlanningBusy(true);
     try {
-      const authorized = await action("planning.authorize", { identity: pending.identity });
+      const authorized = await action(
+        "planning.authorize",
+        { identity: pending.identity },
+        false,
+        task,
+      );
       if (!authorized) {
         if (submission) restoreDraft(submission);
         return;
@@ -1251,14 +1170,20 @@ function App() {
         if (submission) restoreDraft(submission);
         return;
       }
+      if (task.stopRequested) {
+        await action("planning.dismissPreview", { identity: pending.identity });
+        if (submission) restoreDraft(submission);
+        return;
+      }
       const generated = await action(
         "planning.generate",
         { identity: pending.identity },
         true,
-        planningStopRequested,
+        task,
       );
       if (!generated && submission) restoreDraft(submission);
     } finally {
+      finishTask(task);
       setPlanningBusy(false);
     }
   }
@@ -1352,7 +1277,7 @@ function App() {
     executionStatus === "running" ||
     (executionStatus === "authorized" && runRequest === proposalIdentity);
   useEffect(() => {
-    if (!token || !(reviewRunning || chatRunning || watchExecution)) return;
+    if (!token || !(localTask || reviewRunning || chatRunning || watchExecution)) return;
     const controller = new AbortController();
     let pending = false;
     const refresh = async () => {
@@ -1367,13 +1292,13 @@ function App() {
         pending = false;
       }
     };
-    if (reviewRunning || chatRunning) void refresh();
+    if (localTask || reviewRunning || chatRunning) void refresh();
     const interval = window.setInterval(() => void refresh(), 1000);
     return () => {
       window.clearInterval(interval);
       controller.abort();
     };
-  }, [token, reviewRunning, chatRunning, watchExecution, refreshSnapshot]);
+  }, [token, localTask, reviewRunning, chatRunning, watchExecution, refreshSnapshot]);
   useEffect(() => {
     if (!submittedReview) return;
     const turn = state?.reviewTurns.find((item) => item.id === submittedReview.id);
@@ -1427,7 +1352,7 @@ function App() {
             unclosedFence: false,
           }
         : readReviewInput(shortcut ? text : conversationInput);
-    const { snippet, pullRequests, includeSuggestions } = input;
+    const { request, snippet, pullRequests, includeSuggestions } = input;
     if (input.unclosedFence) {
       setError("代码块未关闭，请补上结尾的围栏。");
       return;
@@ -1444,7 +1369,6 @@ function App() {
     const url = pullRequests[0];
     let review: { kind: AnalysisKind; payload: object } | undefined;
     if (url || snippet !== null) {
-      const request = url ? input.request.replace(pullRequestPattern, "").trim() : input.request;
       review = {
         kind: "evaluation",
         payload: {
@@ -1470,7 +1394,7 @@ function App() {
     const turnId = crypto.randomUUID();
     const submission = submit(turnId);
     if (!review) {
-      chatCancelRequested.current = false;
+      const task = beginTask("chat", turnId);
       setChatGenerating("ordinary");
       try {
         const result = await action(
@@ -1482,30 +1406,36 @@ function App() {
             includeRetainedContext: true,
           },
           true,
-          chatCancelRequested,
+          task,
         );
-        if (result?.chat?.status !== "completed") restoreDraft(submission);
+        if (result?.chatTurns.find((turn) => turn.id === turnId)?.status !== "completed")
+          restoreDraft(submission);
       } finally {
+        finishTask(task);
         setChatGenerating(null);
       }
       return;
     }
 
     const { kind, payload } = review;
+    const task = beginTask("review", turnId);
     setAnalysisBusy(kind);
     try {
       const started = await action(
         `${kind}.start`,
         { turnId, selectionId, ...payload, userText: text },
         true,
+        task,
       );
       if (started) {
+        task.observe(started.activeRuns.review);
         if (kind === "evaluation") beforeConversationScope.current = new WeakSet(conversation);
         setSubmittedReview({ ...submission, id: turnId });
       } else {
         restoreDraft(submission);
       }
     } finally {
+      finishTask(task);
       setAnalysisBusy(null);
     }
   }
@@ -1515,9 +1445,11 @@ function App() {
     const { identity } = chatDisclosure;
     const request = JSON.stringify(chatDisclosure.request);
     const selectionId = state?.model?.selectionId;
+    const task = beginTask("chat", identity);
+    setChatGenerating("test");
     setChatBusy(true);
     try {
-      const authorized = await action("chat.authorize", { identity });
+      const authorized = await action("chat.authorize", { identity }, false, task);
       if (!authorized) return;
       if (
         !authorized.chatDisclosure?.authorized ||
@@ -1527,57 +1459,69 @@ function App() {
         setError("连接检查的请求已变化，请重新预览并授权。");
         return;
       }
-      chatCancelRequested.current = false;
-      setChatGenerating("test");
-      const result = await action("chat.generate", { identity }, true, chatCancelRequested);
+      if (task.stopRequested) {
+        await action("chat.dismissPreview", { identity });
+        setTestResult({ selectionId, status: "cancelled" });
+        return;
+      }
+      const result = await action("chat.generate", { identity }, true, task);
       setTestResult({
         selectionId,
         status:
           result?.chat?.status === "completed"
             ? "completed"
-            : chatCancelRequested.current
+            : task.stopRequested
               ? "cancelled"
               : "failed",
       });
     } finally {
+      finishTask(task);
       setChatGenerating(null);
       setChatBusy(false);
     }
   }
 
-  function cancelChat() {
-    chatCancelRequested.current = !!chatGenerating;
-    void action("chat.cancel", {});
+  function dismissChatPreview() {
+    if (chatDisclosure) void action("chat.dismissPreview", { identity: chatDisclosure.identity });
   }
+  const observedTask = activeRuns?.review
+    ? "review"
+    : activeRuns?.planning
+      ? "planning"
+      : activeRuns?.chat
+        ? "chat"
+        : null;
   const stopAction =
     executionStatus === "running" && proposalIdentity
-      ? "execution.cancel"
-      : reviewRunning
-        ? "review.cancel"
-        : state?.planningRunning
-          ? "planning.stop"
-          : state?.chat?.status === "running"
-            ? "chat.cancel"
-            : null;
-  const stopTask = useCallback(async () => {
-    if (!stopAction || stopInFlight.current) return;
-    stopInFlight.current = true;
-    setStopping(true);
-    if (stopAction === "chat.cancel") chatCancelRequested.current = true;
-    if (stopAction === "planning.stop") planningStopRequested.current = true;
-    try {
-      const payload = stopAction === "execution.cancel" ? { identity: proposalIdentity } : {};
-      const result = await action(stopAction, payload, true);
-      if (result && stopAction === "planning.stop" && !result.planningRunning)
-        setConversation((messages) => [
-          ...messages,
-          { role: "assistant", content: "已停止规划。" },
-        ]);
-    } finally {
-      stopInFlight.current = false;
-      setStopping(false);
-    }
-  }, [action, stopAction, proposalIdentity]);
+      ? "execution"
+      : (localTask?.kind ?? observedTask);
+  const stopTask = useCallback(
+    async (kind: TaskKind | "execution" | null = stopAction) => {
+      if (!kind || stopInFlight.current) return;
+      stopInFlight.current = true;
+      setStopping(true);
+      try {
+        const identity =
+          kind === "execution"
+            ? proposalIdentity
+            : kind === localTask?.kind
+              ? await localTask.stop(activeRuns?.[kind])
+              : activeRuns?.[kind]?.identity;
+        if (!identity) return;
+        const name = kind === "planning" ? "planning.stop" : `${kind}.cancel`;
+        const result = await action(name, { identity }, true);
+        if (result && kind === "planning")
+          setConversation((messages) => [
+            ...messages,
+            { role: "assistant", content: "已停止规划。" },
+          ]);
+      } finally {
+        stopInFlight.current = false;
+        setStopping(false);
+      }
+    },
+    [action, stopAction, proposalIdentity, localTask, activeRuns],
+  );
   useEffect(() => {
     if (!stopAction) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1697,14 +1641,7 @@ function App() {
                 </Button>
                 <Button
                   variant="flat"
-                  disabled={
-                    !token ||
-                    busy ||
-                    chatBusy ||
-                    chatRunning ||
-                    !!runningAnalysis ||
-                    state?.model?.mode !== "configured"
-                  }
+                  disabled={!canStart || state?.model?.mode !== "configured"}
                   onClick={() => {
                     setTestResult(null);
                     setChatBusy(true);
@@ -1724,12 +1661,16 @@ function App() {
                         <DisclosureView value={chatDisclosure.request} />
                         <div className="row">
                           <Button
-                            disabled={busy || chatBusy || chatRunning || !!runningAnalysis}
+                            disabled={!canStart}
                             onClick={() => void consentAndRunConnectionTest()}
                           >
                             同意并检查
                           </Button>
-                          <Button variant="flat" disabled={busy || chatBusy} onClick={cancelChat}>
+                          <Button
+                            variant="flat"
+                            disabled={busy || chatBusy}
+                            onClick={dismissChatPreview}
+                          >
                             取消检查
                           </Button>
                         </div>
@@ -1737,7 +1678,11 @@ function App() {
                     ) : (
                       <>
                         <p className="muted">这不是固定测试消息，请取消并重新预览。</p>
-                        <Button variant="flat" disabled={busy || chatBusy} onClick={cancelChat}>
+                        <Button
+                          variant="flat"
+                          disabled={busy || chatBusy}
+                          onClick={dismissChatPreview}
+                        >
                           取消旧请求
                         </Button>
                       </>
@@ -1749,7 +1694,12 @@ function App() {
                     <span className="muted" role="status">
                       正在检查连接…
                     </span>
-                    <Button variant="flat" color="danger" disabled={busy} onClick={cancelChat}>
+                    <Button
+                      variant="flat"
+                      color="danger"
+                      disabled={stopping}
+                      onClick={() => void stopTask("chat")}
+                    >
                       取消连接检查
                     </Button>
                   </div>
@@ -1821,11 +1771,17 @@ function App() {
                 </details>
               </Card>
             </dialog>
-            {planningMode && executionReview && (
+            {planningMode && (
               <>
-                <Button size="sm" variant="flat" onClick={() => projectDialog.current?.showModal()}>
-                  项目设置
-                </Button>
+                {executionReview && state?.workspace && (
+                  <Button
+                    size="sm"
+                    variant="flat"
+                    onClick={() => projectDialog.current?.showModal()}
+                  >
+                    项目设置
+                  </Button>
+                )}
                 <dialog
                   ref={projectDialog}
                   className="settings-dialog"
@@ -1995,10 +1951,7 @@ function App() {
                       <summary>查看本次发送的完整内容</summary>
                       <DisclosureView value={state.disclosure.request} />
                     </details>
-                    <Button
-                      disabled={busy || planningBusy}
-                      onClick={() => void consentAndGeneratePlan()}
-                    >
+                    <Button disabled={!canStart} onClick={() => void consentAndGeneratePlan()}>
                       {state.plan ? "发送意见并修订计划" : "发送意见并拟定计划"}
                     </Button>
                     <Button
@@ -2111,7 +2064,14 @@ function App() {
                       </Button>
                     </div>
                     {state.plan.eligible && !state.disclosure && (
-                      <Button onClick={() => setExecutionReview(true)}>在此执行</Button>
+                      <Button
+                        onClick={() => {
+                          setExecutionReview(true);
+                          if (!state.workspace) projectDialog.current?.showModal();
+                        }}
+                      >
+                        在此执行
+                      </Button>
                     )}
                   </>
                 )}
@@ -2125,36 +2085,13 @@ function App() {
                 <Card className="section workflow-card">
                   <h2>审核执行权限</h2>
                   <p className="muted">勾选允许读写的文件。检查命令可读取整个隔离副本。</p>
-                  <div className="path-list">
-                    {state.workspace?.candidates
-                      .filter((candidate) => !candidate.exclusionReason)
-                      .map((candidate) => (
-                        <div className="permission-path" key={candidate.path}>
-                          <span>{candidate.path}</span>
-                          {(
-                            [
-                              ["读取", readPaths, setReadPaths],
-                              ["写入", writePaths, setWritePaths],
-                            ] as const
-                          ).map(([label, value, setter]) => (
-                            <label className="check" key={label}>
-                              <input
-                                type="checkbox"
-                                checked={lines(value).includes(candidate.path)}
-                                onChange={(event) => {
-                                  const paths = lines(value).filter(
-                                    (path) => path !== candidate.path,
-                                  );
-                                  if (event.target.checked) paths.push(candidate.path);
-                                  setter(paths.join("\n"));
-                                }}
-                              />
-                              {label}
-                            </label>
-                          ))}
-                        </div>
-                      ))}
-                  </div>
+                  <WorkspaceInventory
+                    candidates={state.workspace.candidates}
+                    readPaths={lines(readPaths)}
+                    writePaths={lines(writePaths)}
+                    setReadPaths={setReadPaths}
+                    setWritePaths={setWritePaths}
+                  />
                   <details>
                     <summary>手动指定其他相对路径及命令可写子目录</summary>
                     <label className="field">
@@ -2462,6 +2399,7 @@ function App() {
             {state?.execution.result && (
               <Card className="section workflow-card">
                 <h2>独立检查与评审报告</h2>
+                <p className="muted">执行结果身份：{state.execution.result.identity}</p>
                 <p className="muted">
                   候选副本：{state?.execution.result?.workspaceRoot ?? "尚未创建或不可用"}
                 </p>
@@ -2517,7 +2455,12 @@ function App() {
                 {state?.execution.diffAvailable && !state.execution.diffRevealed && (
                   <Button
                     variant="flat"
-                    onClick={() => void action("report.reveal", { allowFullCandidateDiff: true })}
+                    onClick={() =>
+                      void action("report.reveal", {
+                        identity: state.execution.result?.identity,
+                        allowFullCandidateDiff: true,
+                      })
+                    }
                   >
                     允许本地显示完整差异
                   </Button>

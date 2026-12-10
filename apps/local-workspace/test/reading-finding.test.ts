@@ -44,7 +44,9 @@ const problem: CodeProblem = {
 
 test("uses cited values and keeps historical guidance conditional", () => {
   const text = renderFinding(problem, sources, true);
-  expect(text).toContain("按公开类型和响应示例，建议将 guide.md:10–12 的 mode 写法对齐为 a / b");
+  expect(text).toContain(
+    "按公开类型和响应示例，建议将 guide.md:10–12（修改后） 的 mode 写法对齐为 a / b",
+  );
   expect(text.split("guide.md")).toHaveLength(2);
   expect(text).toContain("改动前已存在");
   expect(text).toContain("可能忽略结果");
@@ -117,7 +119,57 @@ test("uses original line numbers for CR-only excerpts without reading adjacent t
 
 test("keeps the recorded conditional action instead of choosing a side", () => {
   const action = "需先确认调用方是否已切换协议，再决定以哪一侧为准。";
-  const text = renderFinding({ ...problem, rationale: problem.rationale + action }, sources, false);
-  expect(text).toContain(action);
+  const rationale = `${problem.condition}${problem.rationale}${action}`;
+  const text = renderFinding({ ...problem, rationale }, sources, false);
+  expect(text.split(problem.rationale)).toHaveLength(2);
+  expect(text.split(action)).toHaveLength(2);
+  expect(text.split("按 mode: fast 或 mode: slow 读取时")).toHaveLength(2);
   expect(text).not.toContain("写法对齐");
+});
+
+test("same-side context with identical path and range is identified by source ID", () => {
+  const prior: CodeSourceItem = { ...note, id: "prior-context", role: "context" };
+  const later = { ...prior, id: "later-context" };
+  const collection = new Map([prior, later].map((s) => [s.id, s]));
+  const text = renderFinding(
+    {
+      ...problem,
+      evidenceIds: [prior.id, later.id, prior.id],
+      locations: [{ itemId: later.id, startLine: later.startLine, endLine: later.endLine }],
+    },
+    collection,
+    true,
+  );
+  for (const id of [prior.id, later.id]) expect(text.split(id)).toHaveLength(2);
+});
+
+test("a rationale citing an opinion alongside code is not presented as independently verified", () => {
+  const opinion = { ...example, role: "opinion" as const };
+  const text = renderFinding(problem, new Map(sources).set(opinion.id, opinion), true);
+  expect(text).toContain("尚待独立核实");
+  expect(text).toContain(problem.rationale);
+  expect(text).not.toContain("写法对齐");
+});
+
+test("a cited place in the explanation does not hide a different file or a shorter line number", () => {
+  const current: CodeSourceItem = {
+    ...type,
+    path: "reader.ts",
+    side: "current",
+    startLine: 1,
+    endLine: 12,
+  };
+  const rationale = "参见 src/reader.ts:1 和 reader.ts:12。";
+  const text = renderFinding(
+    {
+      ...problem,
+      rationale,
+      evidenceIds: [current.id],
+      locations: [1, 12].map((line) => ({ itemId: current.id, startLine: line, endLine: line })),
+    },
+    new Map([[current.id, current]]),
+    false,
+  );
+  expect(text).toContain(rationale);
+  expect(text.split("位置：")[1]).toBe("reader.ts:1");
 });

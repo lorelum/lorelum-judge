@@ -121,7 +121,10 @@ After the user approves, call `authorizeModelDisclosure(model, preview.identity)
 Pass the returned identity to `generate` with the same model object, instructions,
 configuration and resolution. A grant permits one model call. Changed inputs or
 `revokeModelDisclosure()` invalidate pending previews and grants. Authorizing a different
-recipient invalidates any existing confirmation.
+recipient or generation configuration immediately invalidates the confirmed plan and any
+execution permission based on it. Omitting the configuration selects the port default;
+omitting an individual setting is distinct from explicitly setting a value. Previewing
+a change or authorizing the same recipient and settings does not invalidate confirmation.
 
 `generate({ model, runId, signal, disclosureIdentity, instructions?, config?, resolution? })`
 requests a tool-free proposal, accepts a JSON message or structured response, validates

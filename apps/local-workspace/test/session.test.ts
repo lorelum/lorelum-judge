@@ -12,12 +12,14 @@ import {
   validateWorkflowSessionEvents,
 } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
+import type { ActiveRuns } from "../src/task-stop.js";
 
 type State = {
   sessionId: string;
   sequence: number;
   model: { mode: string; recipient: string; selectionId?: string } | null;
   planningRunning: boolean;
+  activeRuns: ActiveRuns;
   workspace: { identity: string } | null;
   plan: { identity: string; revision: number; status: string; eligible: boolean } | null;
   disclosure: {
@@ -63,7 +65,7 @@ type State = {
     text: string | null;
     issues: unknown;
   };
-  execution: { status: string; proposal: unknown };
+  execution: { status: string; proposal: unknown; result: { identity: string } | null };
 };
 type Response = { ok: boolean; state: State; error?: { message: string } };
 const task = {
@@ -91,10 +93,20 @@ const connectionTestMessages = [{ role: "user", content: "连接检查：请回�
 const call = async (session: SessionRouter, action: string, payload: unknown): Promise<Response> =>
   (await session.dispatch(action, payload)) as Response;
 
-async function createPlan(session: SessionRouter): Promise<State> {
+function planRef({ identity, revision }: NonNullable<State["plan"]>) {
+  return { identity, revision };
+}
+
+async function createPlan(session: SessionRouter, workspaceIdentity?: string): Promise<State> {
   expect((await call(session, "model.offline", offline)).ok).toBe(true);
   expect(
-    (await call(session, "planning.create", { id: "plan", inputs: { task, sources } })).ok,
+    (
+      await call(session, "planning.create", {
+        id: "plan",
+        inputs: { task, sources },
+        ...(workspaceIdentity ? { workspaceIdentity, paths: [offline.targetPath] } : {}),
+      })
+    ).ok,
   ).toBe(true);
   const preview = await call(session, "planning.preview", { instructions: "Keep it focused" });
   expect(preview.ok).toBe(true);
@@ -136,8 +148,15 @@ describe("local workspace session router", () => {
       revision: plan!.revision,
     });
     expect(confirmed.state.plan?.eligible).toBe(true);
-    const first = await call(session, "planning.preview", { instructions: "First revision" });
-    const second = await call(session, "planning.preview", { instructions: "Second revision" });
+    const expected = planRef(plan!);
+    const first = await call(session, "planning.preview", {
+      ...expected,
+      instructions: "First revision",
+    });
+    const second = await call(session, "planning.preview", {
+      ...expected,
+      instructions: "Second revision",
+    });
     const identity = second.state.disclosure!.identity;
     const stale = await call(session, "planning.dismissPreview", {
       identity: first.state.disclosure!.identity,
@@ -213,7 +232,7 @@ describe("local workspace session router", () => {
       const stop = session.subscribe((event) => {
         const state = session.snapshot() as State;
         if (validateWorkflowSessionEvent(event).ok && state.planningRunning)
-          void call(session, "planning.stop", {});
+          void call(session, "planning.stop", { identity: state.activeRuns.planning!.identity });
       });
       expect((await generate(first)).ok).toBe(false);
       stop();
@@ -241,13 +260,18 @@ describe("local workspace session router", () => {
       expect(
         (
           await call(session, "planning.preview", {
+            ...planRef(plan),
             instructions: "Use choice A",
             resolution: { ...resolution, revision: 99 },
           })
         ).ok,
       ).toBe(false);
       const revised = await generate(
-        await call(session, "planning.preview", { instructions: "Use choice A", resolution }),
+        await call(session, "planning.preview", {
+          ...planRef(plan),
+          instructions: "Use choice A",
+          resolution,
+        }),
       );
       expect(revised.ok).toBe(true);
       expect(revised.state.plan).toMatchObject({
@@ -273,7 +297,10 @@ describe("local workspace session router", () => {
       identity: state.plan!.identity,
       revision: state.plan!.revision,
     });
-    const preview = await call(session, "planning.preview", { instructions: "adjust" });
+    const preview = await call(session, "planning.preview", {
+      ...planRef(state.plan!),
+      instructions: "adjust",
+    });
     const old = preview.state.disclosure!.identity;
     const changed = await call(session, "model.offline", { ...offline, replacement: "different" });
     expect(changed.state.plan?.eligible).toBe(false);
@@ -510,8 +537,13 @@ describe("local workspace session router", () => {
         identity: preview.state.chatDisclosure!.identity,
       });
       expect(JSON.stringify(reply)).not.toContain(oldKey);
-      await createPlan(session);
-      const plan = (await call(session, "planning.preview", { instructions: "approve me" })).state;
+      const draft = await createPlan(session);
+      const plan = (
+        await call(session, "planning.preview", {
+          ...planRef(draft.plan!),
+          instructions: "approve me",
+        })
+      ).state;
       await call(session, "planning.authorize", { identity: plan.disclosure!.identity });
       const changed = await call(session, "model.configure", {
         endpoint,
@@ -844,7 +876,9 @@ describe("local workspace session router", () => {
       expect((await send("fail")).ok).toBe(false);
       const stopOnStart = session.subscribe((event) => {
         if (event && typeof event === "object" && "stage" in event && event.stage === "started")
-          void session.dispatch("chat.cancel", {});
+          void session.dispatch("chat.cancel", {
+            identity: (session.snapshot() as State).activeRuns.chat!.identity,
+          });
       });
       const cancelled = await send("cancel");
       stopOnStart();
@@ -898,7 +932,9 @@ describe("local workspace session router", () => {
       ]);
       const stopOnStart = session.subscribe((event) => {
         if (event && typeof event === "object" && "stage" in event && event.stage === "started")
-          void session.dispatch("chat.cancel", {});
+          void session.dispatch("chat.cancel", {
+            identity: (session.snapshot() as State).activeRuns.chat!.identity,
+          });
       });
       const cancelled = await call(session, "chat.send", { selectionId, messages });
       stopOnStart();
@@ -1285,6 +1321,7 @@ describe("local workspace session router", () => {
         }
         const snapshots: [string, string][] = [];
         let cancelled: Promise<Response> | undefined;
+        let stale: Promise<Response> | undefined;
         const unsubscribe = session.subscribe((event) => {
           const current = session.snapshot() as State;
           snapshots.push([current.evaluation.status, current.suggestions.status]);
@@ -1294,8 +1331,14 @@ describe("local workspace session router", () => {
             current.suggestions.status === "running" &&
             checked.ok &&
             checked.value.stage === "started"
-          )
-            cancelled = call(session, "suggestions.cancel", {});
+          ) {
+            stale = call(session, "suggestions.cancel", {
+              identity: startedSuggestions.state.activeRuns.review!.identity,
+            });
+            cancelled = call(session, "suggestions.cancel", {
+              identity: current.activeRuns.review!.identity,
+            });
+          }
         });
         const restarted = await call(session, "evaluation.start", {
           selectionId,
@@ -1315,6 +1358,11 @@ describe("local workspace session router", () => {
         const chained = await next(
           (value) => value.suggestions.status !== "idle" && value.suggestions.status !== "running",
         );
+        if (!partial) {
+          const rejected = await stale;
+          expect(rejected?.ok).toBe(false);
+          expect(rejected?.state.suggestions.status).toBe("running");
+        }
         unsubscribe();
         expect(["completed", "partial"]).toContain(chained.evaluation.status);
         expect(snapshots[0]).toEqual(["running", "idle"]);
@@ -1357,7 +1405,9 @@ describe("local workspace session router", () => {
         checked.ok &&
         checked.value.stage === "started"
       )
-        cancellation = call(session, "evaluation.cancel", {});
+        cancellation = call(session, "evaluation.cancel", {
+          identity: current.activeRuns.review!.identity,
+        });
     });
     const started = await call(session, "evaluation.start", {
       selectionId: selected.state.model?.selectionId,
@@ -1726,7 +1776,10 @@ linux("real workspace authorization", () => {
               diffAvailable: true,
             });
             expect(
-              await call(session, "report.reveal", { allowFullCandidateDiff: true }),
+              await call(session, "report.reveal", {
+                identity: run.state.execution.result!.identity,
+                allowFullCandidateDiff: true,
+              }),
             ).toMatchObject({
               ok: true,
               state: { execution: { result: { report: { diff: expect.any(String) } } } },
@@ -1870,7 +1923,7 @@ linux("real workspace authorization", () => {
       });
       expect(rediscovered.ok).toBe(true);
       proposalInput.permission.workspaceIdentity = rediscovered.state.workspace!.identity;
-      const restored = await createPlan(session);
+      const restored = await createPlan(session, rediscovered.state.workspace!.identity);
       await call(session, "planning.confirm", {
         identity: restored.plan!.identity,
         revision: restored.plan!.revision,
@@ -1919,11 +1972,47 @@ linux("real workspace authorization", () => {
           });
         }
       }
+      const revision = await call(session, "planning.preview", {
+        ...planRef(restored.plan!),
+        instructions: "Keep the edit limited to the note",
+      });
+      expect(revision.ok).toBe(true);
+      const grant = { identity: revision.state.disclosure!.identity };
+      expect((await call(session, "planning.authorize", grant)).ok).toBe(true);
+      const revised = await call(session, "planning.generate", grant);
+      expect(revised).toMatchObject({
+        ok: true,
+        state: {
+          workspace: { identity: rediscovered.state.workspace!.identity },
+          plan: { revision: restored.plan!.revision + 1, status: "draft", eligible: false },
+          execution: { status: "idle", proposal: null },
+        },
+      });
+      expect((await call(session, "execution.run", { identity: nextProposal.identity })).ok).toBe(
+        false,
+      );
+      proposalInput.permission.planIdentity = revised.state.plan!.identity;
+      proposalInput.permission.planRevision = revised.state.plan!.revision;
+      expect((await call(session, "execution.propose", proposalInput)).ok).toBe(false);
+      expect((await call(session, "planning.confirm", planRef(revised.state.plan!))).ok).toBe(true);
+      const reproposed = await call(session, "execution.propose", proposalInput);
+      expect(reproposed.ok).toBe(true);
+      const { identity: fresh } = reproposed.state.execution.proposal as { identity: string };
+      expect((await call(session, "execution.run", { identity: fresh })).ok).toBe(false);
+      expect(
+        (
+          await call(session, "execution.authorize", {
+            identity: fresh,
+            decisionRef: "revised-approval",
+          })
+        ).ok,
+      ).toBe(true);
       type CompletedState = {
         sequence: number;
         execution: {
           status: string;
           result: {
+            identity: string;
             workspaceRoot: string | null;
             report: { checks: string };
             evidence: unknown;
@@ -1936,7 +2025,7 @@ linux("real workspace authorization", () => {
         if (event && typeof event === "object" && "stage" in event && event.stage === "terminal")
           terminalSnapshot = session.snapshot() as CompletedState;
       });
-      const completed = await call(session, "execution.run", { identity: nextProposal.identity });
+      const completed = await call(session, "execution.run", { identity: fresh });
       const final = completed.state as unknown as CompletedState;
       expect(final.execution.status).toBe("completed");
       expect(
@@ -1955,10 +2044,18 @@ linux("real workspace authorization", () => {
       const candidate = final.execution.result.workspaceRoot;
       if (!candidate) throw new Error("Completed execution did not return its private copy");
       expect(await readFile(join(candidate, "note.txt"), "utf8")).toBe(offline.replacement);
-      expect(await call(session, "report.reveal", { allowFullCandidateDiff: true })).toMatchObject({
+      const approvalA = { identity: final.execution.result.identity, allowFullCandidateDiff: true };
+      expect(approvalA.identity).toEqual(expect.any(String));
+      expect(await call(session, "report.reveal", approvalA)).toMatchObject({
         ok: true,
         state: {
-          execution: { result: { report: { diff: expect.stringContaining(offline.replacement) } } },
+          execution: {
+            diffRevealed: true,
+            result: {
+              identity: approvalA.identity,
+              report: { diff: expect.stringContaining(offline.replacement) },
+            },
+          },
         },
       });
       const refreshed = await call(session, "workspace.discover", {
@@ -1967,7 +2064,20 @@ linux("real workspace authorization", () => {
       });
       expect(refreshed.ok).toBe(true);
       expect(refreshed.state.execution).toMatchObject({
-        previousResults: expect.arrayContaining([expect.objectContaining({ workspaceRoot: null })]),
+        result: null,
+        diffAvailable: false,
+        diffRevealed: false,
+        previousResults: expect.arrayContaining([
+          expect.objectContaining({
+            identity: approvalA.identity,
+            workspaceRoot: null,
+            report: expect.objectContaining({ diff: expect.stringContaining(offline.replacement) }),
+          }),
+        ]),
+      });
+      expect(await call(session, "report.reveal", approvalA)).toMatchObject({
+        ok: false,
+        state: { sequence: refreshed.state.sequence, execution: { result: null } },
       });
       expect(existsSync(candidate)).toBe(false);
       expect(await readFile(join(root, "note.txt"), "utf8")).toBe("dirty");
@@ -2014,6 +2124,38 @@ linux("real workspace authorization", () => {
       unsubscribe();
       expect(stopped.execution.status).toBe("cancelled");
       expect(stopped.execution.result.report.checks).toBe("complete");
+      const identityB = stopped.execution.result.identity;
+      expect(identityB).not.toBe(approvalA.identity);
+      for (const rejected of [
+        approvalA,
+        { allowFullCandidateDiff: true },
+        { identity: identityB },
+        { identity: identityB, allowFullCandidateDiff: false },
+      ]) {
+        expect((await call(session, "report.reveal", rejected)).ok).toBe(false);
+        expect(session.snapshot()).toMatchObject({
+          sequence: stopped.sequence,
+          execution: {
+            diffAvailable: true,
+            diffRevealed: false,
+            result: { identity: identityB, report: { diff: null } },
+          },
+        });
+      }
+      expect(
+        await call(session, "report.reveal", { identity: identityB, allowFullCandidateDiff: true }),
+      ).toMatchObject({
+        ok: true,
+        state: {
+          execution: {
+            diffRevealed: true,
+            result: {
+              identity: identityB,
+              report: { diff: expect.stringContaining(offline.replacement) },
+            },
+          },
+        },
+      });
       await session.close();
       for (const candidate of [
         final.execution.result.workspaceRoot,

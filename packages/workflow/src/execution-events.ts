@@ -1,4 +1,9 @@
-import { type ModelPort, type ModelRequest, withAttemptBoundary } from "@lorelum/judge-runtime";
+import {
+  type ModelPort,
+  type ModelRequest,
+  type ModelResponse,
+  withAttemptBoundary,
+} from "@lorelum/judge-runtime";
 import type { ExecutionLifecycleEvent, ImplementationOptions } from "./execution.js";
 import { DisclosureDenied, type ExecutionBudget } from "./execution-budget.js";
 
@@ -13,7 +18,7 @@ function failure(signal: AbortSignal): "failed" | "timed_out" | "cancelled" {
 /** Coordinates the host's per-call disclosure decision with budget checks and lifecycle events. */
 export class ExecutionTrace {
   #sequence = 0;
-  #active: { action: Action; started: boolean } | undefined;
+  #active: { action: Action; allowed: boolean } | undefined;
   constructor(
     private readonly observe: ImplementationOptions["onEvent"],
     private readonly budget: ExecutionBudget,
@@ -40,17 +45,18 @@ export class ExecutionTrace {
         ? { commandIndex: item.index }
         : {}),
     };
-    this.#active = { action, started: false };
+    this.#active = { action, allowed: false };
     this.emit({ ...action, stage: "proposed", status: "proposed" });
     this.budget.guard();
   }
-  startAction(): void {
+  allowAction(): void {
     const active = this.#active!;
+    active.allowed = true;
     this.emit({ ...active.action, stage: "authorization", status: "allowed" });
     this.budget.guard();
-    active.started = true;
-    this.emit({ ...active.action, stage: "started", status: "started" });
-    this.budget.guard();
+  }
+  startAction(): void {
+    this.emit({ ...this.#active!.action, stage: "started", status: "started" });
   }
   finishAction(status: Status): void {
     const active = this.#active!;
@@ -64,8 +70,8 @@ export class ExecutionTrace {
     this.#active = undefined;
     this.emit({
       ...active.action,
-      stage: active.started ? "result" : "authorization",
-      status: active.started ? status : "denied",
+      stage: active.allowed ? "result" : "authorization",
+      status: active.allowed ? status : "denied",
     });
   }
   async model(model: ModelPort, request: ModelRequest) {
@@ -82,15 +88,20 @@ export class ExecutionTrace {
       this.budget.guard();
       signal.throwIfAborted();
       if (!approved) this.budget.denyModelCall();
-      this.budget.charge("modelCalls", 1);
+      if (!this.authorizeModelCall) this.budget.checkCharge("modelCalls", 1);
       allowed = true;
       this.emit({ kind: "model", id, stage: "authorization", status: "allowed" });
       this.budget.guard();
       signal.throwIfAborted();
-      this.emit({ kind: "model", id, stage: "started", status: "started" });
-      this.budget.guard();
-      signal.throwIfAborted();
-      const result = await withAttemptBoundary(model.generate(request), signal);
+      this.budget.charge("modelCalls", 1);
+      let pending: Promise<ModelResponse>;
+      try {
+        pending = model.generate(request);
+      } finally {
+        // A started event observes dispatch, including a port that throws synchronously.
+        this.emit({ kind: "model", id, stage: "started", status: "started" });
+      }
+      const result = await withAttemptBoundary(pending, signal);
       this.budget.guard();
       signal.throwIfAborted();
       this.emit({ kind: "model", id, stage: "result", status: "completed" });

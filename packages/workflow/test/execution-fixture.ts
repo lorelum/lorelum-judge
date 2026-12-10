@@ -73,7 +73,7 @@ export async function confirmedPlan() {
     "test:confirm-file-edit-plan",
   );
   expect(confirmed.ok && confirmed.value.operationAuthorized === false).toBe(true);
-  return { plan, proposal: proposal.value, generate };
+  return { plan, proposal: proposal.value, generate, planningModel: model };
 }
 
 export function actionModel(...actions: JsonValue[]): ModelPort {
@@ -88,6 +88,7 @@ export function actionModel(...actions: JsonValue[]): ModelPort {
 
 export interface ExecutionFixture {
   plan: PlanningSession;
+  planningModel: ModelPort;
   proposal: PlanReview;
   generate: () => Promise<PlanningResult<PlanReview>>;
   workspace: WorkspaceCandidateReview;
