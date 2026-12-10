@@ -222,7 +222,8 @@ async function inspectWorkspace(
   // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
   const parents = new Set<string>();
   for (const path of paths) {
-    if (!safePath(path)) throw new Error("Unsupported Git path (including CR or LF)");
+    if (/[\r\n]/.test(path)) throw new Error("Unsupported Git path (including CR or LF)");
+    if (!safePath(path)) throw new Error("Unsupported Git path");
     if (excluded.has(path)) continue;
     for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
       parents.add(path.slice(0, end));
