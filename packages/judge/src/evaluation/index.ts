@@ -236,7 +236,7 @@ export async function evaluateCode(
       reads > 64 ||
       !Number.isSafeInteger(budget) ||
       budget < 1 ||
-      budget > 180_000
+      budget > 1_000_000
     )
       throw new Error("invalid evaluation limits");
   } catch (error) {

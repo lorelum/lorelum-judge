@@ -357,11 +357,18 @@ test.each(["withheld", "truncated"] as const)(
   inspectSavedConsumer,
 );
 
-test.each(["records", "parts", "ambiguous"] as const)(
-  "an evidence gap without a selector recovers the pinned %s count comparison beyond the preview",
-  async (unit) => {
+test.each([
+  ["records", "absent"],
+  ["parts", "absent"],
+  ["ambiguous", "absent"],
+  ["records", "malformed"],
+  ["records", "malformed-uncited"],
+] as const)(
+  "a %s count comparison with a %s selector recovers only independently cited pinned lines",
+  async (unit, selector) => {
     const target = "https://github.com/up/project/pull/12";
     const head = "b".repeat(40);
+    const requestedPath = selector === "malformed-uncited" ? "lib/checkpoint.ts" : "unrelated.ts";
     const base = "a".repeat(40);
     const collector = new SourceCollector({});
     collector.snapshot.comparisons.push({
@@ -448,9 +455,12 @@ test.each(["records", "parts", "ambiguous"] as const)(
                     criterionId: "behavior",
                     kind: "evidence",
                     question:
-                      "读取 checkpoint.entry_total 时，它与 Record 数还是 Part 数比较？另有 countParts 方法。",
+                      "读取 lib/checkpoint.ts 的 checkpoint.entry_total 时，它与 Record 数还是 Part 数比较？另有 countParts 方法。",
                     reason: "多条明细属于同一记录时，这决定能否重用索引。",
-                    evidenceIds: [id],
+                    evidenceIds: selector === "malformed-uncited" ? [] : [id],
+                    ...(selector === "absent"
+                      ? {}
+                      : { read: { path: requestedPath, side: "new", startLine: 100 } }),
                   },
                 ],
               }),
@@ -462,14 +472,46 @@ test.each(["records", "parts", "ambiguous"] as const)(
     if (!result.ok) throw new Error(JSON.stringify(result.issues));
     expect(result.value.result?.pending[0]?.read).toBeUndefined();
     expect(result.value.result?.verdicts[0]?.verdict).toBe("unknown");
-    expect(supplements).toBe(unit === "ambiguous" ? 0 : 1);
+    if (selector !== "absent") {
+      const attempt = result.value.execution?.attempts[0];
+      expect(result.value.status).toBe("partial");
+      expect(attempt?.status).toBe("partial");
+      expect(attempt?.run).toBeUndefined();
+      expect(attempt?.issues).toContainEqual(
+        expect.objectContaining({ path: "$.pending[0].read" }),
+      );
+      expect(attempt?.rawResult).toMatchObject({ pending: [{ read: { path: requestedPath } }] });
+      expect(result.value.result?.pending[0]?.id).toBe("units");
+    }
+    const recoverable = unit !== "ambiguous" && selector !== "malformed-uncited";
+    expect(supplements).toBe(recoverable ? 1 : 0);
     const supplement = result.value.evidenceRecovery;
-    if (unit === "ambiguous") expect(supplement).toBeUndefined();
+    if (!recoverable) expect(supplement).toBeUndefined();
     else {
       expect(supplement?.observation).toMatchObject({ quote, interpretation });
       expect(supplement?.item.version).toBe(head);
       expect(supplement!.item.startLine).toBeGreaterThan(90);
       expect(supplement!.item.endLine - supplement!.item.startLine).toBeLessThan(24);
+      if (selector === "malformed") {
+        // Even the real excerpt and identities cannot be attached to a
+        // question that merely names the same path but cites no item.
+        const report = result.value;
+        const resultWithoutCitation = {
+          ...report.result!,
+          pending: report.result!.pending.map((gap) => ({ ...gap, evidenceIds: [] })),
+        };
+        const replay = validateCodeEvaluationReport({
+          ...report,
+          result: resultWithoutCitation,
+          execution: {
+            ...report.execution,
+            attempts: [{ ...report.execution!.attempts[0], result: resultWithoutCitation }],
+          },
+        });
+        expect(replay.ok ? [] : replay.issues).toContainEqual(
+          expect.objectContaining({ path: "$.evidenceRecovery" }),
+        );
+      }
       // Even a correctly re-hashed excerpt cannot substitute a guess for
       // the retained lines, or pass already shown lines off as a new read.
       for (const item of [

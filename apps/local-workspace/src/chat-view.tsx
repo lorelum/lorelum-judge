@@ -2,6 +2,7 @@ import { Button } from "@lorelum/lumen-ui/components/button";
 import { Message } from "@lorelum/lumen-ui/pro/message";
 import { PromptInput } from "@lorelum/lumen-ui/pro/prompt-input";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { prEvidenceBudget } from "./review-profile.js";
 import { ReviewResults, reviewRequest, useSubmitReview } from "./review-view.js";
 import { TurnActivity } from "./turn-details.js";
 import {
@@ -203,7 +204,7 @@ export function ChatComposer({
   const [draft, setDraft] = useState({ text: "" });
   const conversationInput = draft.text;
   const [wholeSnippet, setWholeSnippet] = useState(false);
-  const [fastReview, setFastReview] = useState(true);
+  const [fastReview, setFastReview] = useState(false);
   const supportsFastReview = state?.model?.mode === "configured" && state.model.fastReviewAvailable;
   const activeDraft = useRef<Submission | null>(null);
   useEffect(() => {
@@ -324,14 +325,23 @@ export function ChatComposer({
                   快速评价（优先审查关键片段）
                 </label>
                 <p>
-                  快速模式关闭深度思考，PR 正式评价最多使用 36,000
-                  字符证据。取消勾选使用标准模式，按服务方默认推理设置，证据预算为 112,000
-                  字符。两种模式都不保证覆盖全部文件。
+                  快速档关闭深度思考，只抽查关键片段。标准档使用服务方默认推理设置，优先覆盖完整变更。
                 </p>
               </>
             )}
           </details>
         )}
+        {!planning &&
+          !wholeSnippet &&
+          /github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+/i.test(conversationInput) && (
+            <p className="muted">
+              {supportsFastReview && fastReview ? "快速抽查" : "标准 PR 审查"}：最多发送{" "}
+              {prEvidenceBudget[
+                supportsFastReview && fastReview ? "fast" : "standard"
+              ].toLocaleString("en-US")}{" "}
+              个字符的固定版本证据，按实际内容使用。大 PR 会增加模型输入和用时。
+            </p>
+          )}
         <div className="composer-actions">
           <div className="composer-recipient">
             <strong>接收方：</strong>

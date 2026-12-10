@@ -59,6 +59,8 @@ export interface SourceSnapshot {
     base: string;
     head: string;
     mergeBase?: string;
+    /** Number of changed paths from two complete pinned trees; renames count as two paths. */
+    changedPathCount?: number;
     /** Paths whose absence on the opposite side was established by the reader. */
     addedPaths?: string[];
     deletedPaths?: string[];

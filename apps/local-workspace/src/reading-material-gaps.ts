@@ -96,7 +96,11 @@ function addShown(
   }
 }
 
-function recordedRevisions(report: CodeEvaluationReport, project?: ProjectLines) {
+function recordedRevisions(
+  report: CodeEvaluationReport,
+  project?: ProjectLines,
+  includeRecovery = true,
+) {
   const { source, execution, evidenceRecovery: recovery } = report;
   const method = execution?.instrument.method;
   let mode: CodeProjectionMode | undefined;
@@ -188,8 +192,44 @@ function recordedRevisions(report: CodeEvaluationReport, project?: ProjectLines)
     if (uncertain) addShown(rev.possible, item, allowed);
   };
   for (const item of source.items) add(item);
-  if (recovery) add(recovery.item, true);
+  if (includeRecovery && recovery) add(recovery.item, true);
   return byPath;
+}
+
+/** Count paths, not blobs, repetitions, or model-selected fragments. A modified
+ * path needs both pinned versions; a supplemental model is not the formal review. */
+export function changeCoverage(report: CodeEvaluationReport): string | undefined {
+  const [pin] = report.source.comparisons;
+  if (
+    !pin ||
+    pin.changedPathCount === undefined ||
+    !pin.addedPaths ||
+    !pin.deletedPaths ||
+    report.source.comparisons.length !== 1 ||
+    pin.kind !== "pull:merge-base"
+  )
+    return;
+  const targets = new Set(
+    report.source.items.filter((item) => item.role === "target").map((item) => item.path),
+  );
+  const added = new Set(pin.addedPaths);
+  const deleted = new Set(pin.deletedPaths);
+  const versions = recordedRevisions(report, undefined, false);
+  let acquired = 0,
+    visible = 0;
+  for (const path of targets) {
+    const list = versions.get(path) ?? [];
+    const required = [
+      ...(added.has(path)
+        ? []
+        : [list.find((v) => v.side === "old" && v.version === pin.mergeBase)]),
+      ...(deleted.has(path) ? [] : [list.find((v) => v.side === "new" && v.version === pin.head)]),
+    ];
+    if (!required.length || !required.every((v) => v?.whole)) continue;
+    acquired++;
+    if (required.every((v) => v?.shown.length && !missing(v.shown, v.last).length)) visible++;
+  }
+  return `固定 PR 共 ${pin.changedPathCount} 个变更路径；已完整采集 ${acquired} 个，正式模型输入完整展示 ${visible} 个（修改文件计入新旧两侧）。`;
 }
 
 /** The recorded limits of the review, not a conclusion about code or a request to its author. */

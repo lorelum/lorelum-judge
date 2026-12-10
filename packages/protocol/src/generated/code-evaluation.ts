@@ -23,6 +23,7 @@ kind: Text
 base: Text
 head: Text
 mergeBase?: Text
+changedPathCount?: number
 addedPaths?: Strings
 deletedPaths?: Strings
 }[]

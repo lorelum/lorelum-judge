@@ -5,7 +5,7 @@ import {
   type EvidenceItem,
   projectVisibleCodeSource,
 } from "@lorelum/judge-protocol";
-import { concreteMaterialGaps } from "../src/reading-material-gaps.js";
+import { changeCoverage, concreteMaterialGaps } from "../src/reading-material-gaps.js";
 
 function file(id: string, path: string, overrides: Partial<CodeSourceItem> = {}): CodeSourceItem {
   return {
@@ -209,6 +209,38 @@ test("a path omitted during acquisition is not missing once every pinned compari
   expect(concreteMaterialGaps(record)).toContain(
     "src/shared.ts（修改后，two）：第 3–5 行未完整展示",
   );
+});
+
+test("whole-PR coverage counts a modified path only when both fixed sides reach the formal input", () => {
+  const items = [
+    file("new", "modified.ts"),
+    file("old", "modified.ts", { side: "old", version: "base" }),
+    file("added", "added.ts"),
+    file("removed", "removed.ts", { side: "old", version: "base" }),
+    file("context", "unchanged.ts", { role: "context" }),
+  ];
+  const record = report(
+    items,
+    items.map((s) => projected(s.id, s.id === "old" ? "withheld" : "rendered")),
+  );
+  const pin = {
+    kind: "pull:merge-base",
+    source: "PR",
+    base: "base",
+    head: "head",
+    mergeBase: "base",
+    addedPaths: ["added.ts"],
+    deletedPaths: ["removed.ts"],
+  };
+  record.source.comparisons = [pin];
+  expect(changeCoverage(record)).toBeUndefined();
+  record.source.comparisons = [{ ...pin, changedPathCount: 4 }];
+  // Fourth changed path was never acquired; a complete head and a context file cannot fill it.
+  expect(changeCoverage(record)).toContain(
+    "共 4 个变更路径；已完整采集 3 个，正式模型输入完整展示 2 个",
+  );
+  record.execution!.attempts[0]!.evidenceBundle!.items[1] = projected("old", "rendered");
+  expect(changeCoverage(record)).toContain("正式模型输入完整展示 3 个");
 });
 
 test("the host replays the instrument's actual prefix and intersects it with selected lines", () => {

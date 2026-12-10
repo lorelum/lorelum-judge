@@ -447,6 +447,8 @@ export async function collectGithubSource(
       if (hasNew) candidates.push({ path, view: current, priority, sideOrder: 0 });
       if (hasOld) candidates.push({ path, view: old, priority, sideOrder: hasNew ? 2 : 1 });
     }
+    if (recorded && root?.kind === "pull" && old.tree.complete && current.tree.complete)
+      recorded.changedPathCount = changedPaths.size;
     // Within a tier: changed head files, deleted files, then the baseline
     // copies of modified files. All stay discoverable for an exact read.
     candidates.sort(

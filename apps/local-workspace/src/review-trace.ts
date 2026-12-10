@@ -59,7 +59,7 @@ const count = (v: unknown): v is number =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const oneOf = <const T extends string>(v: unknown, ...values: T[]): v is T =>
   values.some((item) => item === v);
-const failure = (v: unknown): v is string =>
+export const isReviewFailureCode = (v: unknown): v is string =>
   typeof v === "string" && (failures.has(v) || /^github_http_[1-5]\d\d$/.test(v));
 
 /** Project, never spread, input. The same boundary is used on live writes and legacy JSON reads. */
@@ -112,7 +112,7 @@ export function sanitizeReviewTrace(value: unknown): ReviewTrace | undefined {
       oneOf(source.finishReason, "stop", "length", "content_filter", "tool_calls", "function_call")
     )
       call.finishReason = source.finishReason;
-    if (failure(source.failureCode)) call.failureCode = source.failureCode;
+    if (isReviewFailureCode(source.failureCode)) call.failureCode = source.failureCode;
     if (typeof source.reason === "string" && reasons.has(source.reason))
       call.reason = source.reason;
     if (typeof source.upstreamCode === "string" && upstreamCodes.has(source.upstreamCode))
@@ -125,7 +125,7 @@ export function sanitizeReviewTrace(value: unknown): ReviewTrace | undefined {
       call.requestId = source.requestId;
     trace.calls.push(call);
   }
-  if (failure(value.failureCode)) trace.failureCode = value.failureCode;
+  if (isReviewFailureCode(value.failureCode)) trace.failureCode = value.failureCode;
   if (
     typeof value.validationPath === "string" &&
     value.validationPath.length <= 256 &&

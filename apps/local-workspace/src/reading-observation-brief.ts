@@ -40,8 +40,10 @@ export function independentText(
 }
 
 const uncertainty =
-  /[?？]|是否|能否|无法(?:判定|确定|确认)|取决于|\b(?:whether|unclear|unknown)\b/i;
-const contrast = /(?:[；;，,。]\s*)(?:但(?:是)?|然而|不过|but\b|however\b)[，,]?\s*/i;
+  /[?？]|是否|能否|无法(?:判定|确定|确认|判断|对.{1,30}下结论)|取决于|尚未(?:核实|确认)|未读到|已读范围之外|\b(?:whether|unclear|unknown|not (?:shown|verified))\b/i;
+const contrast = /[；;，,。]\s*(?:但(?:是)?|然而|不过|but\b|however\b)[，,]?\s*/i;
+const limitation =
+  /(?:^|[。！？.!?；;]\s*)(?:(?:有限)?不足|局限(?:性)?|limitations?|caveats?)\s*[:：]\s*/i;
 const clean =
   /未(?:发现|见到|显示)(?:具体|实际)?(?:.{0,16})(?:缺陷|风险|影响|问题|越权|交错)|没有确认.{0,16}问题|都有明确(?:错误响应|退出码)|\bno (?:evidence of|known|concrete|observed) (?:issues?|defects?|regressions?|risks?)\b/i;
 const qualification =
@@ -58,16 +60,22 @@ function primary(entry: ReviewObservation) {
   );
 }
 
-// Exact repeats need no language model. For paraphrases require *both* a common
-// basis and several shared content words. Apply only to secondary commentary:
-// two structured questions/findings on one file remain independent records.
+// Match a limitation to its authoritative record, never two structured
+// questions to each other. A pending item need not cite any evidence.
 const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
 const incidental =
-  /^(?:是否|能否|如果|可能|需要|无法|确认|核实|取决|没有|发现|问题|材料|代码|审查|所示|the|this|that|with|from|whether|when|could|would|should|does|not|for|and|are|has|may|have|been)$/i;
+  /^(?:是否|能否|如果|可能|需要|无法|确认|核实|取决|没有|发现|问题|材料|代码|审查|所示|已读|未读|尚未|一个|the|this|that|with|from|whether|when|could|would|should|does|not|for|and|are|has|may|have|been)$/i;
 function vocabulary(text: string) {
   const words = new Set<string>();
-  for (const { segment, isWordLike } of segmenter.segment(text.toLowerCase()))
-    if (isWordLike && segment.length > 1 && !incidental.test(segment)) words.add(segment);
+  let previous = "";
+  for (const { segment, isWordLike } of segmenter.segment(text.toLowerCase())) {
+    // ICU sometimes segments the same Chinese technical term as two
+    // one-character words (e.g. 校|验). Keep that adjacent pair as well.
+    const single = isWordLike && segment.length === 1 && /\p{Script=Han}/u.test(segment);
+    const word = single ? previous + segment : segment;
+    if (isWordLike && word.length > 1 && !incidental.test(word)) words.add(word);
+    previous = single ? segment : "";
+  }
   return words;
 }
 
@@ -84,20 +92,27 @@ interface Topic {
   text: string;
   lines: Set<string>;
   words: Set<string>;
-  ids: Set<string>;
+  question: boolean;
 }
-function repeated(text: string, entry: ReviewObservation, owners: Topic[]) {
+function repeated(text: string, question: boolean, owners: Topic[]) {
   let words: Set<string> | undefined;
+  let focus: Set<string> | undefined;
   for (const owner of owners) {
     if (owner.text === text || owner.lines.has(text)) return true;
     // A new explicit question can share an entire setup (file, operation,
     // caller) with a pending item but ask about a different consequence.
     // Only trade indirect commentary for its authoritative question.
-    if (/[?？]/.test(text) || !entry.citations.some((c) => owner.ids.has(c.evidenceId))) continue;
+    if (/[?？]/.test(text) || owner.question !== question) continue;
     words ??= vocabulary(text);
     let common = 0;
     for (const word of words) if (owner.words.has(word)) common++;
-    if (common >= 4 && common >= Math.min(words.size, owner.words.size) / 3) return true;
+    if (common < 4 || common < words.size * (question ? 1 / 3 : 2 / 3)) continue;
+    if (question) {
+      // A long shared setup isn't the question. Check the operative clause
+      // too, so e.g. a question about locking isn't lost to one about rebuilds.
+      focus ??= vocabulary(text.split(/[,，]/).findLast((part) => uncertainty.test(part)) ?? text);
+      for (const term of focus) if (owner.words.has(term)) return true;
+    } else return true;
   }
   return false;
 }
@@ -106,8 +121,35 @@ function topic(entry: ReviewObservation) {
     text: entry.text,
     lines: new Set(sentences(entry.text).map((s) => s.trim())),
     words: vocabulary(entry.text),
-    ids: new Set(entry.citations.map((c) => c.evidenceId)),
+    question: entry.kind === "question",
   };
+}
+
+// Verdicts and unlinked summaries can mix checked facts with several
+// independent limitations. Resolve ownership per clause, not per paragraph:
+// suppressing one echo must never consume its sibling or lend it a citation.
+function commentary(entry: ReviewObservation): ReviewObservation[] {
+  if (primary(entry) || !entry.kind || entry.origin === "followUp" || entry.kind === "conditional")
+    return [entry];
+  const clauses: ReviewObservation[] = [];
+  const parts = entry.text.split(limitation);
+  for (const [i, part] of parts.entries()) {
+    const spans = part.split(contrast);
+    for (const [j, span] of spans.entries()) {
+      const pieces = sentences(span).flatMap((s) => s.split(/(?<=[；;])/));
+      for (const raw of pieces) {
+        const text = raw.trim();
+        if (!text) continue;
+        let kind = entry.kind;
+        if (uncertainty.test(text)) kind = "question";
+        else if (i || j || qualification.test(text)) kind = "concern";
+        else if (kind !== "concern" && (j < spans.length - 1 || i < parts.length - 1)) continue;
+        else if (clean.test(text)) kind = "note";
+        clauses.push({ ...entry, kind, text });
+      }
+    }
+  }
+  return clauses;
 }
 
 function citedPlaces(citations: ReviewObservation["citations"]) {
@@ -118,8 +160,9 @@ function citedPlaces(citations: ReviewObservation["citations"]) {
     if (group) group.add(evidenceId);
     else ids.set(location, new Set([evidenceId]));
   }
-  // Prefer an anchored location, retaining both sides when a comparison was cited.
-  const locations = [...ids.keys()].sort((a, b) => Number(/:\d+/.test(b)) - Number(/:\d+/.test(a)));
+  // Prefer comparable line ranges over an unanchored file on the other side.
+  const anchored = (s: string) => /:\d+/.test(s);
+  const locations = [...ids.keys()].sort((a, b) => Number(anchored(b)) - Number(anchored(a)));
   const first = locations[0];
   if (!first) return "";
   const otherSide = first.includes("（修改后）")
@@ -127,7 +170,12 @@ function citedPlaces(citations: ReviewObservation["citations"]) {
     : first.includes("（修改前）")
       ? "（修改后）"
       : undefined;
-  const second = (otherSide && locations.find((s) => s.includes(otherSide))) || locations[1];
+  const next = locations[1];
+  const second =
+    next &&
+    ((otherSide &&
+      locations.find((s) => s.includes(otherSide) && anchored(s) === anchored(next))) ||
+      next);
   return [first, second]
     .flatMap((location) => {
       if (!location) return [];
@@ -151,7 +199,7 @@ export function observationBrief(entries: ReviewObservation[], scope?: string): 
   // adverse verdict's classification and evidence, regardless of input order.
   const priority = (entry: ReviewObservation) =>
     primary(entry) ? 0 : entry.kind === "concern" || entry.kind === "conditional" ? 1 : 2;
-  for (const entry of entries.sort((a, b) => priority(a) - priority(b))) {
+  for (const entry of entries.flatMap(commentary).sort((a, b) => priority(a) - priority(b))) {
     let text = entry.text;
     let section: Section = entry.kind ?? (text.startsWith("尚待核实：") ? "question" : "note");
     const authoritative = primary(entry);
@@ -168,36 +216,25 @@ export function observationBrief(entries: ReviewObservation[], scope?: string): 
       (section === "question" || section === "note") &&
       entry.origin !== "followUp"
     ) {
-      const split = contrast.exec(text);
-      if (
-        split &&
-        uncertainty.test(text.slice(split.index)) &&
-        !qualification.test(text.slice(0, split.index))
-      )
-        text = text.slice(split.index + split[0].length);
+      // Plain favorable verdict clauses are coverage, not author-facing
+      // questions. Only name the cited files; don't repeat positive preludes.
       if (section === "question" || uncertainty.test(text)) {
         // A historical gap verdict may contain the only surviving description of
         // the missing material. It is not another question or proof of a defect.
         const missing = /(?:未展示|未显示|未读取|未提供)的([^，。；;！？?\n]{2,100})/u.exec(text);
         if (missing) add("materials", `未见${missing[1]}。`);
-        if (!text.includes("\n") && repeated(text, entry, owners)) continue;
+        if (repeated(text, true, owners)) continue;
         if (entry.kind) section = "question";
-      } else if (section === "note" && owners.some((owner) => owner.lines.has(text))) {
+      } else if (section === "note" && repeated(text, false, owners)) {
         continue;
-      } else if (
-        entry.origin === "verdict" &&
-        section === "note" &&
-        (split || qualification.test(text))
-      ) {
-        section = "concern";
       } else if (
         entry.kind &&
         !qualification.test(text) &&
-        ((entry.origin === "verdict" && section === "note" && !split) || clean.test(text))
+        ((entry.origin === "verdict" && section === "note") || clean.test(text))
       ) {
         section = "checked";
       }
-    } else if (!authoritative && section === "concern" && repeated(text, entry, owners)) {
+    } else if (!authoritative && section === "concern" && repeated(text, false, owners)) {
       continue;
     }
     if (seen.has(text)) continue;
@@ -218,7 +255,10 @@ export function observationBrief(entries: ReviewObservation[], scope?: string): 
       places &&
       section !== "materials" &&
       (section !== "note" || entry.origin === "problem" || entry.origin === "followUp");
-    add(section, cite ? `${text}\n依据：${places}` : text);
+    // A rationale's citations describe its reviewed scope; they do not
+    // establish the missing behavior or belong to an uncited pending item.
+    const label = section === "question" && !authoritative ? "该段所引材料" : "依据";
+    add(section, cite ? `${text}\n${label}：${places}` : text);
   }
   const decision = groups.has("finding")
     ? "建议处理已定位的问题后再决定是否合并。"

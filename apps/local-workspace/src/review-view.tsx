@@ -4,6 +4,7 @@ import { Message } from "@lorelum/lumen-ui/pro/message";
 import { memo, useEffect, useMemo, useState } from "react";
 import { readEvaluation } from "./evaluation-reading.js";
 import { readObservations } from "./reading-observations.js";
+import { reviewDiagnostic } from "./review-diagnostic.js";
 import { readReviewInput } from "./review-input.js";
 import { hasEvaluationMismatch, invalidEvaluationMessage } from "./review-validity.js";
 import { CopyReportText, ReportDetails, TurnActivity, TurnDiagnostic } from "./turn-details.js";
@@ -94,38 +95,6 @@ function readAnalysis(
   return { summary: [status, ...[...new Set(issues)].slice(0, 3)].join("\n\n") };
 }
 
-function reviewDiagnostic(result: AnalysisResult): string {
-  const report = result.report as CodeEvaluationReport | CodeSuggestionReport | null;
-  const lines: string[] = [];
-  for (const [label, issues] of [
-    ["宿主错误码", result.issues],
-    ["评价记录", report && "source" in report ? report.issues : null],
-  ] as const) {
-    if (!Array.isArray(issues)) continue;
-    const codes = new Set<string>();
-    for (const issue of issues) if (typeof issue?.code === "string") codes.add(issue.code);
-    if (codes.size) lines.push(`${label}：${[...codes].join(", ")}`);
-  }
-  if (Array.isArray(result.issues)) {
-    for (const issue of result.issues) {
-      if (
-        (issue?.code === "network_error" || issue?.code === "timeout") &&
-        typeof issue.message === "string"
-      )
-        lines.push(`传输诊断：${issue.message}`);
-    }
-  }
-  if (report && "execution" in report) {
-    for (const attempt of report.execution?.attempts ?? []) {
-      if (!attempt.startedAt || !attempt.finishedAt) continue;
-      const ms = Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt);
-      if (Number.isFinite(ms))
-        lines.push(`正式评价：${(ms / 1000).toFixed(1)} 秒（${attempt.status}）`);
-    }
-  }
-  return lines.join("\n");
-}
-
 // Style the reader's headings without parsing its prose as HTML or changing the copied text.
 const ActionBrief = memo(function ActionBrief({ text }: { text: string }) {
   return (
@@ -169,10 +138,15 @@ function AnalysisReply({
     details,
     hideReport,
   } = useMemo(() => readAnalysis(kind, result, progress), [kind, result, progress]);
-  const summary =
+  const summary = [
+    reading,
+    result.changeCoverage,
     savedPullHead && !(kind === "evaluation" && result.report?.result)
-      ? `${reading}\n\n本轮使用已保存的 PR 版本 ${savedPullHead.slice(0, 8)}，GitHub 当前版本未核验。`
-      : reading;
+      ? `本轮使用已保存的 PR 版本 ${savedPullHead.slice(0, 8)}，GitHub 当前版本未核验。`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
   const hasConclusion =
     (!hideReport && !!result.report?.result) ||
     (!result.report && !result.text && !!result.observations?.length);
@@ -252,7 +226,6 @@ export function ReviewResults({
           skippedAdvice(kind, result)
         )
           return null;
-        const diagnostic = result.status !== "completed" && reviewDiagnostic(result);
         return (
           <Message key={kind} from="assistant" className="chat-message assistant">
             <Message.Header className="message-label">{analysisLabels[kind]}</Message.Header>
@@ -273,8 +246,12 @@ export function ReviewResults({
                 用本轮已读取的代码继续评价
               </Button>
             )}
-            {diagnostic && (
-              <ReportDetails title="查看诊断" text={diagnostic} copyLabel="复制诊断" />
+            {result.status !== "completed" && (
+              <ReportDetails
+                title="查看诊断"
+                text={() => reviewDiagnostic(kind, result)}
+                copyLabel="复制诊断"
+              />
             )}
           </Message>
         );

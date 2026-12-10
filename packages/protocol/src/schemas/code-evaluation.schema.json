@@ -85,6 +85,7 @@
               "base": { "$ref": "#/$defs/text" },
               "head": { "$ref": "#/$defs/text" },
               "mergeBase": { "$ref": "#/$defs/text" },
+              "changedPathCount": { "type": "integer", "minimum": 0 },
               "addedPaths": { "$ref": "#/$defs/strings" },
               "deletedPaths": { "$ref": "#/$defs/strings" }
             }
@@ -223,7 +224,7 @@
         "standardsVersion": { "$ref": "#/$defs/text" },
         "definition": { "$ref": "urn:lorelum:judge:measurement-definition:v2" },
         "sourceIdentity": { "$ref": "#/$defs/identity" },
-        "evidenceBudget": { "type": "integer", "minimum": 1, "maximum": 200000 },
+        "evidenceBudget": { "type": "integer", "minimum": 1, "maximum": 1000000 },
         "requirements": {
           "type": "array",
           "items": {

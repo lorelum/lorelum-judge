@@ -18,6 +18,7 @@ export type ReviewState<T = unknown> = {
   observations?: ReviewObservation[];
   /** Collection/projection facts retained before discarding an unusable formal report. */
   materialGaps?: string;
+  changeCoverage?: string;
   issues: readonly ReviewIssue[] | null;
 };
 

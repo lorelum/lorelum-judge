@@ -29,7 +29,7 @@ function citedTail(
   source: SourceSnapshot,
   execution: ReviewExecutionV2,
   budget: number,
-): PendingObservation["read"] {
+): { item: CodeSourceItem; read: NonNullable<PendingObservation["read"]> } | undefined {
   const projected = execution.attempts
     .find((attempt) => attempt.result)
     ?.evidenceBundle?.items.find(
@@ -92,10 +92,13 @@ function citedTail(
     size -= first - start > end - last ? cost(start++) : cost(end--);
   }
   return {
-    path: item.path,
-    side: item.side,
-    startLine: item.startLine + start,
-    endLine: item.startLine + end,
+    item,
+    read: {
+      path: item.path,
+      side: item.side,
+      startLine: item.startLine + start,
+      endLine: item.startLine + end,
+    },
   };
 }
 
@@ -121,11 +124,11 @@ export async function recoverEvidence(
   let recovery: EvidenceRecovery | undefined;
   for (const gap of pending) {
     if (gap.kind !== "evidence") continue;
-    const read =
-      gap.read ??
-      (!used && readsLeft && !signal.aborted
+    const retained =
+      !gap.read && !used && readsLeft > 0 && !signal.aborted
         ? citedTail(gap, source, execution, budget)
-        : undefined);
+        : undefined;
+    const read = gap.read ?? retained?.read;
     if (!read) continue;
     const location = `${read.path}（${read.side === "old" ? "旧侧" : "新侧"} ${(read.side === "old" ? pin.mergeBase : pin.head)?.slice(0, 12)}，${read.startLine}–${read.endLine} 行）`;
     if (used) {
@@ -175,7 +178,9 @@ export async function recoverEvidence(
       record(gap, `${location}：补读预算已用完或本轮已停止。`);
       continue;
     }
-    let item = prior[0];
+    // An inferred range is bound to the specific cited item, not a matching
+    // path or side from another item. Only a validated explicit read permits I/O.
+    let item = retained ? prior.find((entry) => entry === retained.item) : prior[0];
     if (!item && (!gap.read || !session)) {
       record(gap, `${location}：已保存材料未包含这里，不访问当前版本。`);
       continue;

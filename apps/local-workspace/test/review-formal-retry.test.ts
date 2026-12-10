@@ -12,12 +12,12 @@ import { call, nextState, selectedModel } from "./session-fixtures.js";
 const flashModel = "deepseek-v4.1-flash";
 
 test.each([
-  { failure: "network", model: flashModel, requested: undefined, effective: "fast" },
+  { failure: "network", model: flashModel, requested: undefined, effective: "standard" },
   { failure: "429", model: flashModel, requested: "standard", effective: "standard" },
-  { failure: "stream-error", model: flashModel, requested: undefined, effective: "fast" },
-  { failure: "after-first-text", model: flashModel, requested: undefined, effective: "fast" },
-  { failure: "malformed", model: flashModel, requested: undefined, effective: "fast" },
-  { failure: "empty", model: flashModel, requested: undefined, effective: "fast" },
+  { failure: "stream-error", model: flashModel, requested: "fast", effective: "fast" },
+  { failure: "after-first-text", model: flashModel, requested: "fast", effective: "fast" },
+  { failure: "malformed", model: flashModel, requested: "fast", effective: "fast" },
+  { failure: "empty", model: flashModel, requested: "fast", effective: "fast" },
   {
     failure: "network",
     model: `${flashModel}-custom`,

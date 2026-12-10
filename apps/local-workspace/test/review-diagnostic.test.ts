@@ -1,0 +1,71 @@
+import { expect, test } from "bun:test";
+import { reviewDiagnostic } from "../src/review-diagnostic.js";
+import type { AnalysisResult } from "../src/workspace-contract.js";
+
+const limit = { code: "byte_or_file_limit", message: "Source output budget exhausted" };
+const mismatch = {
+  code: "report_mismatch",
+  path: "$.pending[0].read",
+  message: "only an evidence gap may request one ordered range of up to 24 lines",
+};
+const failed: AnalysisResult = { status: "failed", report: null, text: null, issues: null };
+
+test("the saved failed round distinguishes the rejected read, retained observations, and gaps on each revision", () => {
+  const diagnostic = reviewDiagnostic("evaluation", {
+    ...failed,
+    issues: [limit, limit, mismatch],
+    observations: [
+      { kind: "minor", text: "private observation text", citations: [] },
+      { kind: "question", text: "private question", citations: [] },
+    ],
+    materialGaps:
+      "材料范围：src/cache.ts（修改后）：第 63–338 行未完整展示；src/cache.ts（修改前）：第 1–318 行未完整展示。",
+  });
+  expect(diagnostic).toContain("$.pending[0].read");
+  expect(diagnostic).toContain("kind=evidence");
+  expect(diagnostic).toContain("起止行有序、最多 24 行（含首尾）");
+  expect(diagnostic).toContain("记录未区分违反了哪一项");
+  expect(diagnostic).toContain("2 条局部观察");
+  expect(diagnostic).toContain("不是完整评价");
+  expect(diagnostic).toContain("修改后）：第 63–338 行未完整展示");
+  expect(diagnostic).toContain("修改前）：第 1–318 行未完整展示");
+  expect(diagnostic.match(/采集限制：/g)).toHaveLength(1);
+  expect(diagnostic).not.toMatch(/2 个文件|private|Source output budget exhausted/);
+});
+
+test("a collection limit alone does not imply any particular file, projection or rejected read", () => {
+  const diagnostic = reviewDiagnostic("evaluation", { ...failed, issues: [limit] });
+  expect(diagnostic).toContain("本轮记录未指出具体文件或行段");
+  expect(diagnostic).not.toMatch(/第 \d+ 行|pending|24 行|局部观察/);
+});
+
+test("copyable diagnostics keep safe coordinates and transport facts, never rejected text, keys or arbitrary codes", () => {
+  const secret = "private-credential";
+  const diagnostic = reviewDiagnostic("evaluation", {
+    ...failed,
+    text: `rejected body ${secret}`,
+    issues: [
+      { ...mismatch, path: `$.pending[0].${secret}` },
+      { ...mismatch, message: secret },
+      {
+        code: "schema",
+        path: "$.pending[3]",
+        message: "required: must have required property 'kind'",
+      },
+      {
+        code: "schema",
+        path: "$.pending[4]",
+        message: `required: must have required property '${secret}'`,
+      },
+      { code: secret, message: secret },
+      {
+        code: "network_error",
+        message: `模型服务已返回 HTTP 200，但未能读取完整回复（${secret}）。`,
+      },
+    ],
+  });
+  expect(diagnostic).toContain("$.pending[3].kind（缺少必填字段）");
+  expect(diagnostic).toContain("$.pending[0].read（report_mismatch）");
+  expect(diagnostic).toContain("HTTP 200，但未能读取完整回复");
+  expect(diagnostic).not.toMatch(/private-credential|rejected body|required property|24 行/);
+});

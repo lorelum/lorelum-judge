@@ -38,10 +38,11 @@ import {
   retainsVerifiedSource,
   type SavedPublicPull,
 } from "./public-pull-source.js";
-import { concreteMaterialGaps } from "./reading-material-gaps.js";
+import { changeCoverage, concreteMaterialGaps } from "./reading-material-gaps.js";
 import { assessedObservations } from "./reading-observations.js";
 import { ReviewActivity, restoredProgress } from "./review-activity.js";
 import { parsePullRequestUrl } from "./review-input.js";
+import { prEvidenceBudget } from "./review-profile.js";
 import type { ReviewTrace } from "./review-trace.js";
 import { hasEvaluationMismatch, rejectedEvaluation } from "./review-validity.js";
 import type { TaskRun } from "./task-stop.js";
@@ -428,7 +429,7 @@ export class ReviewController {
         }
         const userText = payload.userText ?? (typeof raw === "string" ? raw : raw.text);
         const id = this.deps.turnId(payload.turnId);
-        const mode = payload.reviewMode ?? (selected.fastReviewModel ? "fast" : "standard");
+        const mode = payload.reviewMode ?? "standard";
         if (mode === "fast" && !selected.fastReviewModel)
           throw new WorkspaceRejection("Fast review is unavailable for the selected model");
         const phase = this.#start(
@@ -668,7 +669,12 @@ export class ReviewController {
     const ports = this.#ports(phase, selected);
     const limits = {
       maxContextRounds: 1,
-      evidenceBudget: phase.turn.reviewMode === "fast" ? 36_000 : 112_000,
+      evidenceBudget:
+        typeof target === "string"
+          ? prEvidenceBudget[phase.turn.reviewMode]
+          : phase.turn.reviewMode === "fast"
+            ? 36_000
+            : 112_000,
     };
     if (typeof target !== "string") return evaluateCode(input, { ...ports, limits });
     const githubFetch = observedGitHub(phase, (url) => this.deps.refuseSecrets(url));
@@ -695,6 +701,9 @@ export class ReviewController {
       ...ports,
       limits,
       sources: {
+        ...(phase.turn.reviewMode === "standard"
+          ? { limits: { maxFiles: 256, maxRequests: 384 } }
+          : {}),
         github: {
           repositories: source.repositories,
           fetch: githubFetch,
@@ -730,6 +739,7 @@ export class ReviewController {
     if (this.#active !== phase) return;
     const epoch = this.#modelEpoch;
     let state = await settle(phase, work);
+    const coverage = state.report && changeCoverage(state.report);
     const rejected = rejectedEvaluation(state);
     if (rejected) {
       const report = state.report;
@@ -750,6 +760,7 @@ export class ReviewController {
         ? "action-brief"
         : "model-paragraphs";
     }
+    if (coverage) state.changeCoverage = coverage;
     if (epoch !== this.#modelEpoch) return;
     const { turn } = phase;
     if (phase.controller.signal.aborted) {
