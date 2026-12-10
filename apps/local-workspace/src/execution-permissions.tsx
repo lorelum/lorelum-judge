@@ -167,7 +167,13 @@ export function ExecutionPermissions({
         timeoutMs: commandTimeMs,
         maxOutputBytes: Math.min(8192, Number(maxOutput)),
       }));
-      const proposed = await action("execution.propose", { permission, verification: { checks } });
+      const proposed = await action("execution.propose", {
+        permission,
+        verification: { checks },
+        ...((executionStatus === "proposed" || executionStatus === "authorized") && proposalIdentity
+          ? { replaces: proposalIdentity }
+          : {}),
+      });
       if (proposed?.execution.proposal)
         setPrepared({ identity: proposed.execution.proposal.identity, draft });
     } catch (reason) {

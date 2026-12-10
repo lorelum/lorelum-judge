@@ -356,7 +356,6 @@ export class ControlledExecutionSession {
     permission: ExecutionPermission,
     verification?: VerificationConfiguration,
   ): ExecutionProposal {
-    this.revoke();
     if (this.#state.phase === "used" || this.#state.phase === "closed")
       throw new Error("Execution session is single-use");
     validateCommandShape(permission);
@@ -390,11 +389,12 @@ export class ControlledExecutionSession {
       copiedVerification ? captureVerificationRecord(copiedVerification) : null,
     );
     const proposal = { permission: copy, identity: id(copy) };
+    const receipt = structuredClone(proposal);
     this.#state = {
       phase: "proposed",
       proposal: { ...proposal, plan: plan.plan, record, verification: copiedVerification },
     };
-    return structuredClone(proposal);
+    return receipt;
   }
   /** Only a trusted host may call this after an independent explicit user decision. */
   authorize(

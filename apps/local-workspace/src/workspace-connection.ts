@@ -70,6 +70,7 @@ export function workspaceInteraction({
 
 const clientHeader = { "X-Local-Workspace": "1" };
 type Transport = (url: string, options: RequestInit) => Promise<Response>;
+type SampleSource = "stream" | "poll";
 
 export class WorkspaceConnection {
   #view: ConnectionView = {
@@ -84,6 +85,9 @@ export class WorkspaceConnection {
   #token = "";
   #request = 0;
   #applied = 0;
+  #signal?: AbortSignal;
+  #sampling: Promise<void> | undefined;
+  #queued: SampleSource | undefined;
   constructor(private readonly fetch: Transport = globalThis.fetch.bind(globalThis)) {}
 
   getView = () => this.#view;
@@ -116,14 +120,39 @@ export class WorkspaceConnection {
   #headers() {
     return { ...clientHeader, "X-CSRF-Token": this.#token };
   }
-  refresh = async (signal: AbortSignal) => {
-    const request = ++this.#request;
-    const response = await this.fetch("/api/state", { headers: this.#headers(), signal });
-    if (!response.ok) throw new Error("状态不可用");
-    const data: { state: WorkspaceState } = await response.json();
-    if (!signal.aborted) this.#accept(data.state, request);
-  };
+  refresh(source: SampleSource = "poll") {
+    if (!this.#signal || this.#signal.aborted) return Promise.resolve();
+    if (this.#queued !== "stream") this.#queued = source;
+    this.#sampling ??= this.#drainSamples();
+    return this.#sampling;
+  }
+  async #drainSamples() {
+    try {
+      while (this.#queued && this.#signal && !this.#signal.aborted) {
+        const source = this.#queued;
+        const signal = this.#signal;
+        this.#queued = undefined;
+        const request = ++this.#request;
+        try {
+          const response = await this.fetch("/api/state", { headers: this.#headers(), signal });
+          if (!response.ok) throw new Error("状态不可用");
+          const data: { state: WorkspaceState } = await response.json();
+          if (!signal.aborted) this.#accept(data.state, request);
+        } catch {
+          // A failed sample must not discard an update received while it was in flight.
+          if (source === "stream" && !signal.aborted && !this.#queued)
+            this.#update({ stream: "状态更新不可用" });
+        }
+      }
+    } finally {
+      this.#sampling = undefined;
+      this.#queued = undefined;
+    }
+  }
   async connect(signal: AbortSignal) {
+    // Poll cleanup stops the clock; only connection cleanup aborts a shared sample.
+    this.#signal = signal;
+    this.#queued = undefined;
     try {
       const response = await this.fetch("/api/bootstrap", { headers: clientHeader, signal });
       if (!response.ok) throw new Error("无法连接本地宿主");
@@ -139,12 +168,8 @@ export class WorkspaceConnection {
       const response = await this.fetch("/api/events", { headers: this.#headers(), signal });
       if (!response.ok || !response.body || signal.aborted) return;
       this.#update({ stream: "实时连接" });
-      const sample = () =>
-        void this.refresh(signal).catch(() => {
-          if (!signal.aborted) this.#update({ stream: "状态更新不可用" });
-        });
       // Subscribe first; this sample closes the gap after bootstrap, including other tabs' actions.
-      sample();
+      void this.refresh("stream");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let pending = "";
@@ -159,7 +184,7 @@ export class WorkspaceConnection {
           if (frame.startsWith("data: ")) {
             const event: WorkflowEvent = JSON.parse(frame.slice(6));
             this.#update({ events: [...this.#view.events.slice(-199), event] });
-            sample();
+            void this.refresh("stream");
           }
           boundary = pending.indexOf("\n\n");
         }
@@ -303,26 +328,13 @@ export function useWorkspaceConnection(): WorkspaceConnectionView {
   }, [connection]);
   useEffect(() => {
     if (!policy.poll) return;
-    const controller = new AbortController();
-    let fetching = false;
-    const sample = async () => {
+    const sample = () => {
       setProgressNow(Date.now());
-      if (fetching) return;
-      fetching = true;
-      try {
-        await connection.refresh(controller.signal);
-      } catch {
-        /* A missed sample doesn't end a run. */
-      } finally {
-        fetching = false;
-      }
+      void connection.refresh();
     };
-    void sample();
-    const interval = window.setInterval(() => void sample(), 1000);
-    return () => {
-      controller.abort();
-      window.clearInterval(interval);
-    };
+    sample();
+    const interval = window.setInterval(sample, 1000);
+    return () => window.clearInterval(interval);
   }, [connection, policy.poll]);
   const target = policy.stopTarget;
   const stopTask = useCallback(

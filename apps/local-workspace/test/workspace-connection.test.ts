@@ -31,6 +31,8 @@ test("subscribing samples the bootstrap gap; an older sample cannot undo a stop 
           },
         }),
       );
+    if (url === "/api/action/chat.cancel")
+      return Response.json({ result: { ok: true, state: current } });
     const next = samples.shift();
     if (url !== "/api/state" || !next) throw new Error(`unexpected request: ${url}`);
     return next;
@@ -50,10 +52,9 @@ test("subscribing samples the bootstrap gap; an older sample cannot undo a stop 
       activeRuns: { ...current.activeRuns, chat: { identity: "ended", requestId: "older" } },
     };
     samples.push(stale.promise);
-    const older = connection.refresh(controller.signal);
-    // Progress samples between two lifecycle events can have the same sequence.
-    samples.push(Promise.resolve(Response.json({ state: current })));
-    await connection.refresh(controller.signal);
+    const older = connection.refresh();
+    // A stop can return before a progress sample taken at the same lifecycle sequence.
+    expect(await connection.action("chat.cancel", { identity: "ended" })).not.toBeNull();
     stale.resolve(Response.json({ state: running }));
     await older;
     expect(connection.canSubmit()).toBe(true);
@@ -62,7 +63,7 @@ test("subscribing samples the bootstrap gap; an older sample cannot undo a stop 
       { ...running, sessionId: "foreign" },
     ]) {
       samples.push(Promise.resolve(Response.json({ state })));
-      await connection.refresh(controller.signal);
+      await connection.refresh();
       expect(workspaceInteraction(connection.getView()).stopAction).toBeNull();
     }
     const remote = Promise.withResolvers<void>();
@@ -88,6 +89,84 @@ test("subscribing samples the bootstrap gap; an older sample cannot undo a stop 
     await session.close();
   }
 });
+
+test.each(["success", "failure", "unmount"] as const)(
+  "SSE burst and poll share the gap sample and one trailing snapshot (first sample: %s)",
+  async (outcome) => {
+    const session = new SessionRouter({
+      configuredModel: {
+        endpoint: "https://model.example.invalid/v1",
+        config: { model: "fixture" },
+      },
+    });
+    const bootstrap = session.snapshot();
+    const frames: string[] = [];
+    const unsubscribe = session.subscribe((event) => {
+      frames.push(`data: ${JSON.stringify(event)}\n\n`);
+    });
+    const controller = new AbortController();
+    try {
+      await session.dispatch("model.configured", {});
+      const latest = await session.dispatch("chat.preview", {
+        messages: [{ role: "user", content: "连接检查：请回复“连接成功”。" }],
+      });
+      expect(latest.ok).toBe(true);
+      expect(frames.length).toBeGreaterThan(1);
+      const first = Promise.withResolvers<Response>();
+      const trailing = Promise.withResolvers<Response>();
+      const trailingStarted = Promise.withResolvers<void>();
+      let samples = 0;
+      let active = 0;
+      let peak = 0;
+      let firstSignal: AbortSignal | null | undefined;
+      const connection = new WorkspaceConnection(async (url, options) => {
+        if (url === "/api/bootstrap") return Response.json({ state: bootstrap, token: "local" });
+        if (url === "/api/events") return new Response(frames.join(""));
+        if (url !== "/api/state") throw new Error(`unexpected request: ${url}`);
+        peak = Math.max(peak, ++active);
+        samples++;
+        try {
+          if (samples === 1) {
+            firstSignal = options.signal;
+            return await first.promise;
+          }
+          trailingStarted.resolve();
+          return await trailing.promise;
+        } finally {
+          active--;
+        }
+      });
+      // The finite stream gives a barrier after all its frames, with the gap GET still pending.
+      await connection.connect(controller.signal);
+      const polled = connection.refresh();
+      expect(connection.getView().events.length).toBe(frames.length);
+      expect(samples).toBe(1);
+      if (outcome === "unmount") {
+        controller.abort();
+        expect(firstSignal?.aborted).toBe(true);
+        first.resolve(Response.json({ state: latest.state }));
+        await polled;
+        expect(connection.getView().state?.chatDisclosure).toBeNull();
+        expect(samples).toBe(1);
+      } else {
+        if (outcome === "failure") first.reject(new Error("sample failed"));
+        else first.resolve(Response.json({ state: bootstrap }));
+        await trailingStarted.promise;
+        trailing.resolve(Response.json({ state: latest.state }));
+        await polled;
+        expect(samples).toBe(2);
+        expect(connection.getView().state?.chatDisclosure?.identity).toBe(
+          latest.state.chatDisclosure!.identity,
+        );
+      }
+      expect(peak).toBe(1);
+    } finally {
+      controller.abort();
+      unsubscribe();
+      await session.close();
+    }
+  },
+);
 
 test.each([false, true])(
   "an early Stop follows its click; late failure restores only an untouched draft (edited=%s)",
@@ -156,7 +235,7 @@ test.each([false, true])(
       expect(active.requestId).toBe(payload.turnId);
       // The start response is still waiting for the deterministic provider. The first
       // sample that acknowledges this click must wake the waiting Stop exactly once.
-      await connection.refresh(signal);
+      await connection.refresh();
       await stopped;
       expect(session.snapshot().activeRuns.chat).toBeNull();
       release.resolve();

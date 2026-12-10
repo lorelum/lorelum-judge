@@ -167,6 +167,71 @@ linux("real workspace authorization", () => {
     }
   });
 
+  test("only one replacement can claim a live receipt, and it cannot inherit the old approval", async () => {
+    const session = new SessionRouter();
+    const root = await mkdtemp(join(tmpdir(), "replace-permission-"));
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+      git("init");
+      await writeFile(join(root, offline.targetPath), "original");
+      git("add", offline.targetPath);
+      git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base");
+      const workspace = required(
+        success(await call(session, "workspace.discover", { root, exclusions: [] })).workspace,
+        "workspace",
+      );
+      const plan = required((await createPlan(session, workspace.identity)).plan, "plan");
+      success(await call(session, "planning.confirm", planRef(plan)));
+      const input = offlineProposal(plan, workspace.identity);
+      const a = required(
+        success(await call(session, "execution.propose", input)).execution.proposal,
+        "original proposal",
+      ).identity;
+      success(await call(session, "execution.authorize", { identity: a, decisionRef: "original" }));
+      const replacement = {
+        ...input,
+        replaces: a,
+        permission: { ...input.permission, limits: { ...input.permission.limits, actions: 3 } },
+      };
+      const [winner, stale] = await Promise.all([
+        call(session, "execution.propose", replacement),
+        call(session, "execution.propose", replacement),
+      ]);
+      const proposed = success(winner);
+      const b = required(proposed.execution.proposal, "replacement proposal").identity;
+      expect(b).not.toBe(a);
+      expect(proposed.execution.status).toBe("proposed");
+      expect(stale).toMatchObject({ ok: false, state: proposed });
+      for (const attempt of [
+        await call(session, "execution.propose", input),
+        await call(session, "execution.cancel", { identity: a }),
+        await call(session, "execution.authorize", { identity: a, decisionRef: "stale tab" }),
+        await call(session, "execution.run", { identity: a }),
+        await call(session, "execution.run", { identity: b }),
+      ])
+        expect(attempt).toMatchObject({ ok: false, state: proposed });
+
+      success(await call(session, "execution.authorize", { identity: b, decisionRef: "fresh" }));
+      // The UI explicitly cancels the displayed receipt as soon as its draft changes.
+      const edited = success(await call(session, "execution.cancel", { identity: b }));
+      expect(edited.execution.status).toBe("cancelled");
+      expect(await call(session, "execution.propose", { ...input, replaces: b })).toMatchObject({
+        ok: false,
+        state: edited,
+      });
+      expect(await call(session, "execution.run", { identity: b })).toMatchObject({
+        ok: false,
+        state: edited,
+      });
+      expect(success(await call(session, "execution.propose", input)).execution.status).toBe(
+        "proposed",
+      );
+    } finally {
+      await session.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("configured execution requires a fresh decision for each provider request", async () => {
     let providerCalls = 0;
     let planningMessages: unknown;
@@ -248,7 +313,7 @@ linux("real workspace authorization", () => {
             revision: generated.state.plan!.revision,
           });
           const command = { executable: "/usr/bin/true", args: [], cwd: "." };
-          const proposed = await call(session, "execution.propose", {
+          const input = {
             permission: {
               planIdentity: generated.state.plan!.identity,
               planRevision: generated.state.plan!.revision,
@@ -284,7 +349,8 @@ linux("real workspace authorization", () => {
                 },
               ],
             },
-          });
+          } satisfies ActionPayloads["execution.propose"];
+          const proposed = await call(session, "execution.propose", input);
           expect(proposed.ok).toBe(true);
           const proposal = proposed.state.execution.proposal!;
           expect(
@@ -296,6 +362,46 @@ linux("real workspace authorization", () => {
             ).ok,
           ).toBe(true);
           const baseline = providerCalls;
+          if (decision === "allow") {
+            const authorized = session.snapshot();
+            const permission = input.permission;
+            const check = input.verification.checks[0]!;
+            const replace = (patch: object) =>
+              session.dispatch("execution.propose", {
+                ...input,
+                replaces: proposal.identity,
+                ...patch,
+              });
+            for (const malformed of [
+              { permission: { ...permission, extra: true } },
+              { permission: { ...permission, limits: { ...permission.limits, extra: 1 } } },
+              { permission: { ...permission, commands: [{ ...command, extra: true }] } },
+              { verification: { ...input.verification, extra: true } },
+              { verification: { checks: [{ ...check, extra: true }] } },
+              { verification: { ...input.verification, review: { input: { repetitions: 0 } } } },
+              { verification: { ...input.verification, review: { input: { timeoutMs: -1 } } } },
+            ])
+              expect(await replace(malformed)).toMatchObject({
+                ok: false,
+                error: { code: "invalid_command" },
+                state: authorized,
+              });
+            for (const invalid of [
+              { permission: { ...permission, modelRecipient: "other recipient" } },
+              { permission: { ...permission, workspaceIdentity: "other workspace" } },
+              { permission: { ...permission, planRevision: permission.planRevision + 1 } },
+              { permission: { ...permission, verificationIdentity: permission.planIdentity } },
+              { permission: { ...permission, limits: { ...permission.limits, modelCalls: 0 } } },
+              { verification: { checks: [{ ...check, id: "not-in-plan" }] } },
+              {
+                verification: {
+                  checks: [{ ...check, timeoutMs: permission.limits.commandTimeMs + 1 }],
+                },
+              },
+            ])
+              expect(await replace(invalid)).toMatchObject({ ok: false, state: authorized });
+            expect(providerCalls).toBe(baseline);
+          }
           const seen: string[] = [];
           const observations: {
             recipient: string;

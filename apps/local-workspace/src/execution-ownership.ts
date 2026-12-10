@@ -185,7 +185,7 @@ export class ExecutionOwnership {
       inventory: { identity, root, rootIdentity, gitIdentity, candidates, directories },
     };
   }
-  /** Revise/withdraw a plan or replace a proposal. A started implementation has
+  /** Revise/withdraw a plan. A started implementation has
    * consumed its reader; an unstarted one can still re-propose for the same plan. */
   revokeProposalRetainingUnusedSource(): void {
     const state = this.#state;
@@ -199,28 +199,37 @@ export class ExecutionOwnership {
     plan: PlanningSession,
     permission: ExecutionPermission,
     verification: VerificationConfiguration,
+    replaces: string | undefined,
   ): void {
     const state = this.#state;
+    const live =
+      state.phase === "proposed" || state.phase === "authorized"
+        ? state.receipt.proposal.identity
+        : undefined;
+    if (replaces !== live) throw new WorkspaceRejection("Permission identity mismatch");
     if (state.phase === "discovered") {
       const session = new ControlledExecutionSession(plan, state.reader);
       // Record the transfer even when the subsequent permission proposal is rejected.
       this.#state = { phase: "retained", source: { session, inventory: state.inventory } };
     }
-    if (this.#state.phase !== "retained")
+    if (!("source" in this.#state) || this.#state.phase === "running")
       throw new WorkspaceRejection("Discover a workspace first");
     const { source } = this.#state;
-    const proposal = source.session.propose(permission, verification);
+    // Prepare the public receipt before committing the validated workflow proposal.
+    // Both owners change synchronously; a rejected replacement leaves both grants alone.
+    const identity = randomUUID();
     const {
       checks,
       review: { input, gate, ports },
     } = verification;
+    const proposal = source.session.propose(permission, verification);
     this.#state = {
       phase: "proposed",
       source,
       permissionIdentity: proposal.identity,
       checker: ports.checker,
       receipt: {
-        proposal: { identity: randomUUID(), permission: proposal.permission },
+        proposal: { identity, permission: proposal.permission },
         verification: { checks, review: { input, ...(gate === undefined ? {} : { gate }) } },
       },
     };

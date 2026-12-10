@@ -266,6 +266,11 @@ test.each([false, true])(
       state = await nextState(session, (value) => value.suggestions.status !== "running");
       expect(["completed", "partial"]).toContain(state.suggestions.status);
       expect(state.suggestions.report?.evaluationIdentity).toBe(evaluationIdentity ?? undefined);
+      expect(state.reviewTurns[0]?.evaluation?.identity).toBe(evaluationIdentity);
+      expect(state.reviewTurns[0]?.suggestions).toBeNull();
+      expect(state.reviewTurns[1]?.evaluation).toBeNull();
+      expect(state.reviewTurns[1]?.suggestions).toEqual(state.suggestions);
+      expect(state.evaluation.report).toEqual(evaluationReport);
       expect(JSON.stringify(requests.at(-1))).toContain("limit");
       const withAdvice = await call(session, "planning.fromEvaluation", {
         id: "with-advice",
@@ -295,6 +300,7 @@ test.each([false, true])(
         expect(switched.ok).toBe(false);
         expect(switched.state.evaluation.report).toBeNull();
         expect(switched.state.suggestions.report).toBeNull();
+        expect(switched.state.reviewTurns).toEqual(state.reviewTurns);
         expect(switched.state.disclosure).toBeNull();
       } finally {
         globalThis.fetch = originalFetch;
@@ -365,6 +371,11 @@ test.each([false, true])(
       }
       expect(chained.executionDisclosure).toBeNull();
       expect(JSON.stringify(state)).not.toContain("review-test-private-key");
+      const reselected = await call(session, "model.configured", {});
+      expect(selectedModel(reselected.state).selectionId).not.toBe(selectionId);
+      expect(reselected.state.evaluation).toEqual(chained.evaluation);
+      expect(reselected.state.suggestions).toEqual(chained.suggestions);
+      expect(reselected.state.reviewTurns).toEqual(chained.reviewTurns);
     } finally {
       server.stop(true);
     }

@@ -149,13 +149,8 @@ function chatFailureMessage(error: unknown): string {
 type ChatDisclosure = Omit<NonNullable<WorkspaceState["chatDisclosure"]>, "authorized"> & {
   requestId: string | null;
 };
-const emptyReview = <T = never>(): AnalysisResult<T> => ({
-  status: "idle",
-  report: null,
-  text: null,
-  issues: null,
-});
-const emptyEvaluation = (): WorkspaceState["evaluation"] => ({ ...emptyReview(), identity: null });
+const idleReview = { status: "idle", report: null, text: null, issues: null } as const;
+const idleEvaluation = { ...idleReview, identity: null };
 function newProgress(): ReviewProgress {
   return {
     startedAt: Date.now(),
@@ -182,14 +177,13 @@ type ActiveReview = {
   readonly controller: AbortController;
   readonly actionId: string;
   readonly suggestionsActionId?: string;
-  readonly progress: ReviewProgress;
-  retainCancelledReport?: boolean;
+  readonly turn: ReviewTurn;
   modelIssue?: { code: string; message: string };
 };
 
 function skippedSuggestions(cancelled: boolean): AnalysisResult<CodeSuggestionReport> {
   return {
-    ...emptyReview(),
+    ...idleReview,
     status: cancelled ? "cancelled" : "failed",
     issues: [
       {
@@ -235,8 +229,8 @@ export class SessionRouter {
   #plan: { session: PlanningSession; workspaceIdentity: string | undefined } | undefined;
   #disclosure: PendingDisclosure | undefined;
   #chatDisclosure: ChatDisclosure | undefined;
-  #evaluation = emptyEvaluation();
-  #suggestions: AnalysisResult<CodeSuggestionReport> = emptyReview();
+  #evaluationTurn: ReviewTurn | undefined;
+  #latestReviewTurn: ReviewTurn | undefined;
   #review: ActiveReview | undefined;
   #chatModel: ConfiguredSelection | undefined;
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
@@ -461,9 +455,10 @@ export class SessionRouter {
               : [],
           status: this.#chatStatus,
         },
-        evaluation: this.#evaluation,
-        suggestions: this.#suggestions,
-        reviewProgress: this.#reviewTurns.at(-1)?.progress ?? null,
+        evaluation: this.#evaluationTurn?.evaluation ?? idleEvaluation,
+        // Advice belongs to the latest turn, but only while its evaluation is selected.
+        suggestions: (this.#evaluationTurn && this.#latestReviewTurn?.suggestions) ?? idleReview,
+        reviewProgress: this.#latestReviewTurn?.progress ?? null,
         reviewTurns: this.#reviewTurns,
         chatTurns: this.#chatTurns,
         execution: {
@@ -515,7 +510,6 @@ export class SessionRouter {
   #invalidate(preserveReviewedPlan = false): void {
     this.#generation++;
     this.#cancelReview();
-    this.#review = undefined;
     this.#invalidateChat();
     this.#resources.abandonExecution();
     this.#stopPlanning();
@@ -568,26 +562,21 @@ export class SessionRouter {
       model,
     };
   }
-  #cancelReview(preserveResult = false): void {
+  #cancelReview(): void {
     const review = this.#review;
     if (!review) return;
     this.#review = undefined;
-    review.retainCancelledReport = preserveResult;
+    const { turn } = review;
+    const { progress } = turn;
     review.controller.abort();
-    review.progress.endedAt = Date.now();
-    for (const operation of review.progress.operations)
+    progress.endedAt = Date.now();
+    for (const operation of progress.operations)
       if (operation.status === "running") {
-        operation.durationMs = Math.max(0, review.progress.endedAt - operation.startedAt);
+        operation.durationMs = Math.max(0, progress.endedAt - operation.startedAt);
         operation.status = "cancelled";
       }
-    if (review.kind === "evaluation") {
-      this.#evaluation.status = "cancelled";
-      if (review.suggestionsActionId) {
-        this.#suggestions = skippedSuggestions(true);
-        const turn = this.#reviewTurns.at(-1);
-        if (turn) turn.suggestions = this.#suggestions;
-      }
-    } else this.#suggestions.status = "cancelled";
+    turn[review.kind]!.status = "cancelled";
+    if (review.suggestionsActionId) turn.suggestions = skippedSuggestions(true);
     this.#emit("model", "result", "cancelled", review.actionId);
     if (review.suggestionsActionId)
       this.#emit("model", "result", "cancelled", review.suggestionsActionId);
@@ -668,29 +657,28 @@ export class SessionRouter {
       },
       { preconnect: fetch.preconnect },
     );
+    const kind = "target" in input ? "evaluation" : "suggestions";
+    const turn: ReviewTurn = {
+      id: turnId,
+      userText,
+      kind,
+      progress,
+      evaluation: kind === "evaluation" ? { ...idleEvaluation, status: "running" } : null,
+      suggestions: kind === "suggestions" ? { ...idleReview, status: "running" } : null,
+    };
     const review: ActiveReview = {
       run: { identity: randomUUID(), requestId: turnId },
       controller,
-      kind: "target" in input ? "evaluation" : "suggestions",
+      kind,
       actionId: turnId,
-      progress,
+      turn,
       ...("target" in input && input.includeSuggestions
         ? { suggestionsActionId: randomUUID() }
         : {}),
     };
     this.#review = review;
-    if (review.kind === "evaluation") {
-      this.#evaluation = { ...emptyEvaluation(), status: "running" };
-      this.#suggestions = emptyReview();
-    } else this.#suggestions = { ...emptyReview(), status: "running" };
-    const turn: ReviewTurn = {
-      id: review.actionId,
-      userText,
-      kind: review.kind,
-      progress,
-      evaluation: review.kind === "evaluation" ? this.#evaluation : null,
-      suggestions: review.kind === "suggestions" ? this.#suggestions : null,
-    };
+    if (kind === "evaluation") this.#evaluationTurn = turn;
+    this.#latestReviewTurn = turn;
     if (this.#reviewTurns.length === 40) this.#reviewTurns.shift();
     this.#reviewTurns.push(turn);
     let queue = Promise.resolve();
@@ -776,7 +764,7 @@ export class SessionRouter {
           : { status: "failed", report: null, text: null, issues: result.issues };
       } catch {
         state = {
-          ...emptyReview(),
+          ...idleReview,
           status: "failed",
           issues: [
             {
@@ -801,7 +789,7 @@ export class SessionRouter {
         (state) => {
           if (signal.aborted || this.#review !== phase) return;
           progress.endedAt = Date.now();
-          turn.suggestions = this.#suggestions = state;
+          phase.turn.suggestions = state;
           this.#review = undefined;
           emitResult(state, phase.actionId);
         },
@@ -811,16 +799,12 @@ export class SessionRouter {
       if (signal.aborted) {
         // Only attach settled facts to their original record. Its cancelled status and
         // null identity remain final, even if another evaluation now owns the session.
-        if (
-          phase.retainCancelledReport &&
-          state.report &&
-          turn.evaluation &&
-          this.#reviewTurns.includes(turn)
-        ) {
-          turn.evaluation.report = state.report;
-          turn.evaluation.text = state.text;
-          turn.evaluation.issues = state.issues;
-          emitResult(turn.evaluation, phase.actionId);
+        if (state.report && this.#reviewTurns.includes(turn)) {
+          const cancelled = turn.evaluation!;
+          cancelled.report = state.report;
+          cancelled.text = state.text;
+          cancelled.issues = state.issues;
+          emitResult(cancelled, phase.actionId);
         }
         return;
       }
@@ -832,37 +816,33 @@ export class SessionRouter {
         evaluation.source.items.some((item) => item.role === "target")
           ? codeEvaluationReportIdentity(evaluation)
           : null;
-      this.#evaluation = {
+      turn.evaluation = {
         ...state,
         identity: identity?.ok ? identity.identity : null,
       };
-      turn.evaluation = this.#evaluation;
       const suggestionsActionId = phase.suggestionsActionId;
       const next: ActiveReview | undefined =
-        suggestionsActionId && this.#evaluation.identity && evaluation
+        suggestionsActionId && turn.evaluation.identity && evaluation
           ? {
               kind: "suggestions",
               run: phase.run,
               actionId: suggestionsActionId,
               controller,
-              progress,
+              turn,
             }
           : undefined;
       this.#review = next;
       if (!next) progress.endedAt = Date.now();
-      let suggestionState: AnalysisResult<CodeSuggestionReport> | undefined;
-      if (suggestionsActionId) {
-        suggestionState = next
-          ? { ...emptyReview(), status: "running" }
+      if (suggestionsActionId)
+        turn.suggestions = next
+          ? { ...idleReview, status: "running" }
           : skippedSuggestions(state.status === "cancelled");
-        turn.suggestions = this.#suggestions = suggestionState;
-      }
       emitResult(state, phase.actionId);
       if (next && evaluation && this.#review === next && !controller.signal.aborted) {
         this.#emit("model", "started", "started", next.actionId);
         await runSuggestions(next, evaluation);
-      } else if (suggestionsActionId && suggestionState && !next) {
-        emitResult(suggestionState, suggestionsActionId);
+      } else if (suggestionsActionId && turn.suggestions && !next) {
+        emitResult(turn.suggestions, suggestionsActionId);
       }
     };
 
@@ -1113,14 +1093,14 @@ export class SessionRouter {
       }
       if (action === "suggestions.start") {
         const selected = this.#requireConfiguredSelection(data.selectionId);
-        const evaluation = this.#evaluation.report;
-        if (!evaluation || !this.#evaluation.identity)
+        const evaluation = this.#evaluationTurn?.evaluation;
+        if (!evaluation?.report || !evaluation.identity)
           throw new WorkspaceRejection("A usable evaluation is required for suggestions");
-        if (data.evaluationIdentity !== this.#evaluation.identity)
+        if (data.evaluationIdentity !== evaluation.identity)
           throw new WorkspaceRejection("Evaluation identity does not match the current report");
         this.#startReview(
           selected,
-          { evaluation },
+          { evaluation: evaluation.report },
           data.userText ?? "生成修改建议",
           this.#turnId(data.turnId),
         );
@@ -1138,7 +1118,7 @@ export class SessionRouter {
           (action !== "review.cancel" && action !== `${this.#review.kind}.cancel`)
         )
           throw new WorkspaceRejection("No matching review to cancel");
-        this.#cancelReview(this.#review.kind === "evaluation");
+        this.#cancelReview();
         return { ok: true, state: this.snapshot() };
       }
       switch (action) {
@@ -1425,8 +1405,7 @@ export class SessionRouter {
           const materials = data.materials ?? "";
           this.#invalidate();
           this.#plan = undefined;
-          this.#evaluation = emptyEvaluation();
-          this.#suggestions = emptyReview();
+          this.#evaluationTurn = undefined;
           const generation = this.#generation;
           const { run, controller } = this.#startPlanning(id);
           let readError: string | undefined;
@@ -1531,20 +1510,20 @@ export class SessionRouter {
             throw new WorkspaceRejection(
               "A pull request must be read as the planning source, not paired with a previous evaluation",
             );
-          const report = this.#evaluation.report;
-          if (!report || !this.#evaluation.identity)
+          const evaluation = this.#evaluationTurn?.evaluation;
+          if (!evaluation?.report || !evaluation.identity)
             throw new WorkspaceRejection("A usable evaluation is required for planning");
+          const report = evaluation.report;
           if (data.evaluationId !== report.id || data.sourceIdentity !== report.sourceIdentity)
             throw new WorkspaceRejection(
               "Evaluation identity does not match the current planning source",
             );
-          const evaluationIdentity = this.#evaluation.identity;
-          const advice = this.#suggestions.report;
+          const suggestions = this.#latestReviewTurn?.suggestions;
           const linkedAdvice =
-            advice &&
-            ["completed", "partial"].includes(this.#suggestions.status) &&
-            advice.evaluationIdentity === evaluationIdentity
-              ? advice
+            suggestions?.report &&
+            (suggestions.status === "completed" || suggestions.status === "partial") &&
+            suggestions.report.evaluationIdentity === evaluation.identity
+              ? suggestions.report
               : null;
           const projectSource = this.#resources.selectedPathsForNewPlan(
             data.paths,
@@ -1826,26 +1805,7 @@ export class SessionRouter {
             throw new WorkspaceRejection("Linux bubblewrap is unavailable");
           if (this.#resources.running || this.#planning)
             throw new WorkspaceRejection("Another background operation is running");
-          this.#resources.revokeProposalRetainingUnusedSource();
           let { permission } = data;
-          const permissionKeys = [
-            "planIdentity",
-            "planRevision",
-            "workspaceIdentity",
-            "readPaths",
-            "commandReadPaths",
-            "writePaths",
-            "writablePaths",
-            "commands",
-            "disclosures",
-            "modelRecipient",
-            "limits",
-            "expiresAt",
-            "isolation",
-            "verificationIdentity",
-          ];
-          if (Object.keys(permission).some((key) => !permissionKeys.includes(key)))
-            throw new WorkspaceRejection("Unsupported permission or resource limit");
           if (permission.modelRecipient !== model.recipient)
             throw new WorkspaceRejection("Model recipient does not match selected model");
           let verification: VerificationConfiguration;
@@ -2010,7 +1970,7 @@ export class SessionRouter {
               throw new WorkspaceRejection("Verification identity does not match configuration");
             permission = { ...permission, verificationIdentity: identity };
           }
-          this.#resources.propose(plan, permission, verification);
+          this.#resources.propose(plan, permission, verification, data.replaces);
           this.#emit("execution", "proposed", "proposed");
           break;
         }

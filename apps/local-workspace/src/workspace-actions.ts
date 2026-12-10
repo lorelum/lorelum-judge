@@ -17,6 +17,7 @@ type Checked<F extends Fields> = { [K in keyof F]: F[K] extends Guard<infer T> ?
 const string = (v: unknown): v is string => typeof v === "string";
 const text = (v: unknown): v is string => string(v) && !!v.trim();
 const integer = (v: unknown): v is number => Number.isSafeInteger(v);
+const positiveInteger = (v: unknown): v is number => integer(v) && v > 0;
 const finiteNumber = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 const identity = (v: unknown): v is Identity => string(v) && SHA256_IDENTITY.test(v);
 const boolean = (v: unknown): v is boolean => typeof v === "boolean";
@@ -82,21 +83,26 @@ const permission = fields(
     commandReadPaths: paths,
     writePaths: paths,
     writablePaths: paths,
-    commands: array(fields(commandFields)),
+    commands: array(fields(commandFields, undefined, true)),
     disclosures: array(oneOf("plan", "file-content", "command-output", "review")),
     modelRecipient: text,
-    limits: fields({
-      totalTimeMs: integer,
-      commandTimeMs: integer,
-      modelCalls: integer,
-      actions: integer,
-      commands: integer,
-      outputBytes: integer,
-    }),
+    limits: fields(
+      {
+        totalTimeMs: integer,
+        commandTimeMs: integer,
+        modelCalls: integer,
+        actions: integer,
+        commands: integer,
+        outputBytes: integer,
+      },
+      undefined,
+      true,
+    ),
     expiresAt: integer,
     isolation: oneOf("bubblewrap-no-network"),
   },
   { verificationIdentity: identity },
+  true,
 );
 // Method equality, review/gate validity and resource limits remain domain decisions.
 // Only JSON is accepted; ports and the actual method are supplied by the host.
@@ -111,9 +117,9 @@ const review = fields(
         method: fields(
           {
             kind: oneOf("llm"),
-            provider: fields({ protocol: text, adapterVersion: text }),
+            provider: fields({ protocol: text, adapterVersion: text }, undefined, true),
             endpointIdentity: text,
-            model: fields({ provider: text, name: text }, { version: text }),
+            model: fields({ provider: text, name: text }, { version: text }, true),
           },
           {
             decoding: fields(
@@ -124,11 +130,13 @@ const review = fields(
                 maxTokens: integer,
                 seed: integer,
               },
+              true,
             ),
           },
+          true,
         ),
-        repetitions: integer,
-        timeoutMs: integer,
+        repetitions: positiveInteger,
+        timeoutMs: positiveInteger,
       },
       true,
     ),
@@ -140,7 +148,11 @@ const review = fields(
   },
   true,
 );
-const verification = fields({ checks: array(validated(validateWorkflowCheckSpec)) }, { review });
+const verification = fields(
+  { checks: array(validated(validateWorkflowCheckSpec)) },
+  { review },
+  true,
+);
 
 type ActionDefinition<K extends string, P> = {
   name: K;
@@ -231,7 +243,7 @@ const actions = [
   action("planning.confirm", revision),
   action("planning.reject", revision),
   action("planning.revokeDisclosure", empty),
-  action("execution.propose", fields({ permission, verification })),
+  action("execution.propose", fields({ permission, verification }, { replaces: text })),
   action("execution.authorize", fields({ identity: text, decisionRef: text })),
   action("execution.run", ref),
   action("execution.cancel", ref),

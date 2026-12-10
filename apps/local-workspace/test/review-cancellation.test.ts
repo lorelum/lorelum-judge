@@ -179,6 +179,14 @@ async function cancelDuringVerification(restart: boolean) {
     } else {
       expect(original.evaluation).toEqual(state.evaluation);
       expect(original.suggestions).toEqual(state.suggestions);
+      const planning = await call(session, "planning.fromEvaluation", {
+        id: "cancelled-report",
+        text: "Plan a fix",
+        evaluationId: original.evaluation!.report!.id,
+        sourceIdentity: original.evaluation!.report!.sourceIdentity,
+      });
+      expect(planning.ok).toBe(false);
+      expect(planning.error?.message).toBe("A usable evaluation is required for planning");
     }
     expect(suggestionRequests).toBe(0);
     expect(state.executionDisclosure).toBeNull();
