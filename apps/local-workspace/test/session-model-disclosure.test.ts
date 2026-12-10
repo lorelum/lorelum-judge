@@ -94,7 +94,8 @@ test("page configuration selects a real provider only after disclosure authoriza
     expect(requests).toHaveLength(0);
     await call(session, "chat.authorize", approval);
     const reply = await call(session, "chat.generate", approval);
-    expect(reply.state.chat).toEqual({ status: "completed", messages: [] });
+    expect(reply.state.chat.status).toBe("completed");
+    expect(reply.state.chatTurns).toEqual([]);
     expect(requests).toEqual([
       {
         authorization: `Bearer ${secret}`,
@@ -233,7 +234,7 @@ test("reconfiguration revokes chat and plan authority and redacts prior credenti
       messages: [{ role: "user", content: "hello" }],
     });
     expect(reply.ok).toBe(true);
-    expect(reply.state.chat.messages.at(-1)?.content).toBe("response with [redacted]");
+    expect(reply.state.chatTurns.at(-1)?.reply).toBe("response with [redacted]");
     const preview = await call(session, "chat.preview", { messages: connectionTestMessages });
     const chatApproval = approvalFor(preview.state.chatDisclosure!.identity);
     await call(session, "chat.authorize", chatApproval);
@@ -255,10 +256,10 @@ test("reconfiguration revokes chat and plan authority and redacts prior credenti
     expect(changed.ok).toBe(true);
     expect(changed.state.plan?.eligible).toBe(false);
     expect(changed.state.disclosure).toBeNull();
-    expect(changed.state.chat.messages).toEqual([]);
     expect(changed.state).toMatchObject({
       chatTurns: [
         {
+          selectionId,
           userText: "hello",
           reply: "response with [redacted]",
           status: "completed",
@@ -309,7 +310,7 @@ test("reconfiguration aborts a running chat before its provider request", async 
   expect((await replacement)?.ok).toBe(true);
   expect(interrupted.ok).toBe(false);
   expect(interrupted.state.chat.status).toBe("idle");
-  expect(interrupted.state.chat.messages).toEqual([]);
+  expect(interrupted.state.chatTurns).toMatchObject([{ status: "cancelled", reply: null }]);
   expect((await call(session, "chat.send", { selectionId, messages })).ok).toBe(false);
 });
 

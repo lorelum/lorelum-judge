@@ -144,17 +144,12 @@ export async function runImplementation(input: {
       budget.guard();
       if (!permission.disclosures.includes("plan"))
         throw new Error("Plan disclosure not authorized");
-      if (review.kind !== "none") {
-        if (
-          !permission.disclosures.includes("review") ||
-          !permission.disclosures.includes("command-output")
-        )
-          throw new Error("Review configuration or disclosure not authorized");
-        // Permission validation already established unique check IDs and proposal
-        // construction established membership. The execution must cover them all.
-        if (review.checks.length !== plan.checks.length)
-          throw new Error("Verification checks do not match the confirmed plan");
-      }
+      if (
+        review.kind !== "none" &&
+        (!permission.disclosures.includes("review") ||
+          !permission.disclosures.includes("command-output"))
+      )
+        throw new Error("Review configuration or disclosure not authorized");
       snapshot = await createWorkspaceSnapshot(input.workspace, budget.guard, budget.signal);
       await runActions(snapshot.root, plan, permission, options.runId, dispatch, observations);
       budget.guard();

@@ -52,8 +52,8 @@ export type ReviewTurn = {
   userText: string;
   kind: AnalysisKind;
   progress: ReviewProgress;
-  evaluation: WorkspaceState["evaluation"] | null;
-  suggestions: WorkspaceState["suggestions"] | null;
+  evaluation: (AnalysisResult<CodeEvaluationReport> & { identity: Identity | null }) | null;
+  suggestions: AnalysisResult<CodeSuggestionReport> | null;
 };
 export type OrdinaryTurn = {
   id: string;
@@ -145,10 +145,13 @@ export interface WorkspaceState {
     recipient: string;
     request: { messages: ModelRequest["messages"]; config: ModelGenerationConfig };
   } | null;
-  chat: { messages: ChatMessage[]; status: "idle" | "running" | "completed" | "failed" };
-  evaluation: AnalysisResult<CodeEvaluationReport> & { identity: Identity | null };
-  suggestions: AnalysisResult<CodeSuggestionReport>;
-  reviewProgress: ReviewProgress | null;
+  chat: { status: "idle" | "running" | "completed" | "failed" };
+  evaluation: {
+    status: AnalysisResult["status"];
+    identity: Identity | null;
+    reportId: CodeEvaluationReport["id"] | null;
+    sourceIdentity: CodeEvaluationReport["sourceIdentity"] | null;
+  } | null;
   reviewTurns: ReviewTurn[];
   chatTurns: OrdinaryTurn[];
   execution: {

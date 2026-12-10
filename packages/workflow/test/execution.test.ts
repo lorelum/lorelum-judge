@@ -190,12 +190,17 @@ linux("controlled execution", () => {
   });
 
   test("requires explicit authorization of the exact program checker", () => {
-    const configuration: VerificationConfiguration = { checks: [], review: programReview };
+    const configuration: VerificationConfiguration = {
+      checks: [approvedCheck],
+      review: programReview,
+    };
     const { session, permission } = fixture;
     const proposal = session.propose(
       {
         ...permission,
-        disclosures: ["plan", "file-content", "review"],
+        commands: [command],
+        commandReadPaths: ["."],
+        disclosures: ["plan", "file-content", "command-output", "review"],
         verificationIdentity: verificationIdentity(configuration),
       },
       configuration,
@@ -687,6 +692,55 @@ linux("execution deadlines", () => {
     kind: "message" as const,
     content: JSON.stringify({ verdicts: [passingVerdict] }),
   };
+
+  test("rejecting an incomplete replacement leaves the approved checks runnable", async () => {
+    const { session, permission } = await fixture(await confirmedPlan(["check", "unit"]));
+    const model: ModelPort = {
+      async generate({ runId }) {
+        return runId === "implement"
+          ? { kind: "structured", value: { type: "done" } }
+          : passingResponse;
+      },
+    };
+    const { review } = llmReview(model);
+    const propose = (...ids: string[]) => {
+      const verification = { checks: ids.map((id) => ({ ...checks[0]!, id })), review };
+      return session.propose(
+        {
+          ...permission,
+          limits: { ...permission.limits, commands: 3 },
+          verificationIdentity: verificationIdentity(verification),
+        },
+        verification,
+      );
+    };
+    try {
+      session.authorize(propose("unit", "check").identity, model, "approve both checks");
+      expect(() => propose("check")).toThrow("do not match the confirmed plan");
+      expect(() => propose()).toThrow("do not match the confirmed plan");
+      expect(() => propose("check", "unit", "extra")).toThrow("unknown plan check");
+      expect(() => propose("check", "check")).toThrow("duplicate check id");
+      const result = await session.implement({
+        model,
+        sandbox: {
+          async run() {
+            return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+          },
+        },
+        runId: "implement",
+        signal: new AbortController().signal,
+      });
+      copy = result.workspaceRoot;
+      expect(result.status).toBe("completed");
+      expect(result.usage.commands).toBe(2);
+      expect(result.evidence?.checks.map(({ spec, result }) => [spec.id, result.status])).toEqual([
+        ["unit", "passed"],
+        ["check", "passed"],
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
 
   test.each(["disclosure", "provider"] as const)(
     "passive observation preserves dispatch, usage and results across a Judge timeout during %s",

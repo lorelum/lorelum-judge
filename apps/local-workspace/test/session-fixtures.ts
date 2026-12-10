@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { createHash } from "node:crypto";
 import type { SessionRouter } from "../src/session.js";
 import type { ActionPayloads, WorkspaceAction } from "../src/workspace-actions.js";
 import type { ActionResult, WorkspaceState } from "../src/workspace-contract.js";
@@ -41,6 +41,44 @@ export function nextState(
     }
   });
   return promise;
+}
+
+export function pullRequestRoutes(): Record<string, unknown> {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const merge = "c".repeat(40);
+  const repo = { full_name: "up/project", private: false };
+  const blob = (content: string) => {
+    const bytes = Buffer.from(content);
+    return {
+      sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
+      size: bytes.length,
+      encoding: "base64",
+      content: bytes.toString("base64"),
+    };
+  };
+  const old = blob("export const value = 0;\n");
+  const current = blob("export const value = 1;\n");
+  const tree = (item: typeof old) => ({
+    tree: [{ path: "a.ts", type: "blob", mode: "100644", sha: item.sha, size: item.size }],
+    truncated: false,
+  });
+  return {
+    "/repos/up/project/pulls/3": {
+      title: "Change",
+      body: "",
+      base: { sha: base, repo },
+      head: { sha: head, repo },
+    },
+    [`/repos/up/project/compare/${base}...${head}`]: { merge_base_commit: { sha: merge } },
+    [`/repos/up/project/git/trees/${merge}?recursive=1`]: tree(old),
+    [`/repos/up/project/git/trees/${head}?recursive=1`]: tree(current),
+    [`/repos/up/project/git/blobs/${old.sha}`]: old,
+    [`/repos/up/project/git/blobs/${current.sha}`]: current,
+    "/repos/up/project/issues/3/comments?per_page=100&page=1": [],
+    "/repos/up/project/pulls/3/reviews?per_page=100&page=1": [],
+    "/repos/up/project/pulls/3/comments?per_page=100&page=1": [],
+  };
 }
 
 export const task = {
@@ -90,8 +128,6 @@ export async function createPlan(session: SessionRouter, workspaceIdentity?: str
   );
   const disclosure = required(preview.disclosure, "planning disclosure");
   const approval = approvalFor(disclosure.identity);
-  expect(disclosure.request.instructions).toBe("Keep it focused");
-  expect((await call(session, "planning.generate", approval)).ok).toBe(false);
   success(await call(session, "planning.authorize", approval));
   return success(await call(session, "planning.generate", approval));
 }

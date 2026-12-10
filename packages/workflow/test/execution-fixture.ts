@@ -13,7 +13,7 @@ import {
   type WorkspaceCandidateReview,
 } from "../src/index.js";
 
-export async function confirmedPlan() {
+export async function confirmedPlan(checkIds = ["check"]) {
   const task = {
     schema: "lorelum.judge.task-contract/v1" as const,
     id: "task",
@@ -46,7 +46,7 @@ export async function confirmedPlan() {
           goal: "Edit",
           scope: ["file"],
           steps: [{ id: "step", description: "Edit", acceptanceIds: ["a"] }],
-          checks: [{ id: "check", description: "Inspect", acceptanceIds: ["a"] }],
+          checks: checkIds.map((id) => ({ id, description: "Inspect", acceptanceIds: ["a"] })),
           nonGoals: ["delivery"],
           missing: [],
           conflicts: [],

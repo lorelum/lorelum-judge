@@ -14,6 +14,19 @@ const disclosureFields = [
   ["command-output", "命令输出"],
   ["review", "评审资料"],
 ] as const;
+const pathFields = [
+  ["readPaths", "可读取文件（每行一个）"],
+  ["writePaths", "可写文件（每行一个）"],
+  ["writablePaths", "命令可写子目录（每行一个，可留空）"],
+] as const;
+const limitFields = [
+  ["seconds", "总时间 / 秒"],
+  ["commandSeconds", "单命令时间 / 秒"],
+  ["maxCalls", "模型调用次数"],
+  ["maxActions", "动作次数"],
+  ["maxCommands", "命令次数"],
+  ["maxOutput", "输出预算 / 字节"],
+] as const;
 
 const defaultDraft = {
   readPaths: "",
@@ -194,27 +207,12 @@ export function ExecutionPermissions({
       />
       <details>
         <summary>手动指定其他相对路径及命令可写子目录</summary>
-        <label className="field">
-          可读取文件（每行一个）
-          <Textarea
-            value={readPaths}
-            onChange={(event) => update("readPaths", event.target.value)}
-          />
-        </label>
-        <label className="field">
-          可写文件（每行一个）
-          <Textarea
-            value={writePaths}
-            onChange={(event) => update("writePaths", event.target.value)}
-          />
-        </label>
-        <label className="field">
-          命令可写子目录（每行一个，可留空）
-          <Textarea
-            value={writablePaths}
-            onChange={(event) => update("writablePaths", event.target.value)}
-          />
-        </label>
+        {pathFields.map(([key, label]) => (
+          <label className="field" key={key}>
+            {label}
+            <Textarea value={draft[key]} onChange={(event) => update(key, event.target.value)} />
+          </label>
+        ))}
       </details>
       <p className="muted">
         请选择真实的检查程序和参数；同一命令将用于计划中的每项独立检查。运行后才会显示实际结果，不代表模型已经执行过检查。
@@ -244,54 +242,16 @@ export function ExecutionPermissions({
       <details>
         <summary>调整资源限制</summary>
         <div className="grid2">
-          <label className="field">
-            总时间 / 秒
-            <Input
-              type="number"
-              value={seconds}
-              onChange={(event) => update("seconds", event.target.value)}
-            />
-          </label>
-          <label className="field">
-            单命令时间 / 秒
-            <Input
-              type="number"
-              value={commandSeconds}
-              onChange={(event) => update("commandSeconds", event.target.value)}
-            />
-          </label>
-          <label className="field">
-            模型调用次数
-            <Input
-              type="number"
-              value={maxCalls}
-              onChange={(event) => update("maxCalls", event.target.value)}
-            />
-          </label>
-          <label className="field">
-            动作次数
-            <Input
-              type="number"
-              value={maxActions}
-              onChange={(event) => update("maxActions", event.target.value)}
-            />
-          </label>
-          <label className="field">
-            命令次数
-            <Input
-              type="number"
-              value={maxCommands}
-              onChange={(event) => update("maxCommands", event.target.value)}
-            />
-          </label>
-          <label className="field">
-            输出预算 / 字节
-            <Input
-              type="number"
-              value={maxOutput}
-              onChange={(event) => update("maxOutput", event.target.value)}
-            />
-          </label>
+          {limitFields.map(([key, label]) => (
+            <label className="field" key={key}>
+              {label}
+              <Input
+                type="number"
+                value={draft[key]}
+                onChange={(event) => update(key, event.target.value)}
+              />
+            </label>
+          ))}
         </div>
       </details>
       <p className="muted">

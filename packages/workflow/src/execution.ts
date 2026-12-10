@@ -377,17 +377,19 @@ export class ControlledExecutionSession {
       plan.revision !== copy.planRevision
     )
       throw new Error("Plan or workspace is not current");
-    if (
-      copiedVerification?.checks.some(
-        (check) => !plan.plan.checks.some(({ id }) => id === check.id),
-      )
-    )
-      throw new TypeError("Verification configuration references an unknown plan check");
     const record = capturePermissionRecord(
       copy,
       this.#workspaceRecord.identity,
       copiedVerification ? captureVerificationRecord(copiedVerification) : null,
     );
+    if (record.verification) {
+      const planIds = new Set(plan.plan.checks.map(({ id }) => id));
+      const { checks } = record.verification; // The permission record guarantees unique IDs.
+      if (checks.some(({ id }) => !planIds.has(id)))
+        throw new TypeError("Verification configuration references an unknown plan check");
+      if (checks.length !== planIds.size)
+        throw new TypeError("Verification checks do not match the confirmed plan");
+    }
     const proposal = { permission: copy, identity: id(copy) };
     const receipt = structuredClone(proposal);
     this.#state = {

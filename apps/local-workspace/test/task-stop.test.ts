@@ -88,8 +88,16 @@ test.each(["ordinary", "connection"])(
       release.resolve();
       expect((await first).ok).toBe(false);
       expect((await second).ok).toBe(false);
-      expect(session.snapshot().chat.messages).toEqual([]);
-      expect(session.snapshot().activeRuns.chat).toBeNull();
+      const stopped = session.snapshot();
+      expect(stopped.chatTurns.map(({ status, reply }) => [status, reply])).toEqual(
+        kind === "ordinary"
+          ? [
+              ["cancelled", null],
+              ["cancelled", null],
+            ]
+          : [],
+      );
+      expect(stopped.activeRuns.chat).toBeNull();
       if (kind === "connection") {
         const preview = await prepare("third");
         const dismissed = await call(session, "chat.dismissPreview", {

@@ -23,7 +23,6 @@ import type {
   OrdinaryTurn,
   Plan,
   ReviewTurn,
-  WorkspaceState,
 } from "./workspace-contract.js";
 import { ModelSettings, ProjectSettings } from "./workspace-settings.js";
 import "./style.css";
@@ -102,39 +101,30 @@ function briefFinding(title: string, impact: string): string {
 function readAnalysis(
   kind: AnalysisKind,
   result: AnalysisResult,
-  progress: WorkspaceState["reviewProgress"],
+  progress: ReviewTurn["progress"],
 ): { summary: string; details?: string } {
   const report = kind === "evaluation" ? (result.report as CodeEvaluationReport | null) : null;
   if (report?.result) return readEvaluation(report);
-  const recordedIssues = Array.isArray(result.issues) ? result.issues : [];
-  const timedOut = recordedIssues.some((issue) => issue?.code === "review_timeout");
-  const issues = recordedIssues
-    .filter((issue) => issue?.code !== "review_timeout" && typeof issue?.message === "string")
-    .map((issue) => issue.message as string);
-  const status = timedOut
-    ? `${analysisLabels[kind]}超时（3 分钟）。`
-    : `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
+  const issues = (result.issues ?? []).map((issue) => issue.message);
+  const status = `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
   if (kind === "evaluation") {
     if (result.status !== "running") {
-      const lastModel = progress?.operations?.findLast((call) => call.kind === "model");
-      const lastError = progress?.operations?.findLast((call) => call.status === "failed");
+      const lastModel = progress.operations.findLast((call) => call.kind === "model");
+      const lastError = progress.operations.findLast((call) => call.status === "failed");
       const files = new Set(
         report?.source.items.filter((item) => item.role === "target").map((item) => item.path),
       );
       const context: string[] = [];
-      if (progress?.githubRequests && files.size)
+      if (progress.githubRequests && files.size)
         context.push(`已从 GitHub 读到 ${files.size} 个目标文件的内容。`);
-      else if (report?.source.comparisons.length && progress?.githubRequests)
+      else if (report?.source.comparisons.length && progress.githubRequests)
         context.push("已取得 PR 的版本对比。");
       if (lastModel?.status === "cancelled")
-        context.push(`第 ${progress?.modelRequests} 次模型请求在返回前被取消。`);
-      else if (progress?.githubRequests && !progress.modelRequests)
+        context.push(`第 ${progress.modelRequests} 次模型请求在返回前被取消。`);
+      else if (progress.githubRequests && !progress.modelRequests)
         context.push("任务停在读取 PR 资料这一步，还没开始模型评价。");
-      const reason = timedOut
-        ? "审查达到 3 分钟时限，未能得出结论。"
-        : result.status === "cancelled"
-          ? "审查已停止，未能得出结论。"
-          : "这次审查未能得出结论。";
+      const reason =
+        result.status === "cancelled" ? "审查已停止，未能得出结论。" : "这次审查未能得出结论。";
       const detail = issues.at(-1);
       if (detail) context.push(detail);
       else if (lastError?.httpStatus !== undefined)
@@ -143,12 +133,6 @@ function readAnalysis(
         );
       if (lastError?.kind === "github" && lastError.httpStatus === 404)
         context.push("请核对 PR 链接，并确认基础仓库和来源仓库均可公开访问。");
-      if (timedOut)
-        context.push(
-          progress?.githubRequests
-            ? "可以贴出最关心的那段 diff，先审这部分。"
-            : "可以稍后重新发送这段代码，再试一次。",
-        );
       return { summary: [reason, context.join("")].filter(Boolean).join("\n\n") };
     }
   } else {
@@ -592,14 +576,14 @@ function App() {
       appendMessage("assistant", "正在读取这个公开 PR，作为讨论修改方案的依据。");
     }
     const id = crypto.randomUUID();
-    const evaluation = state.evaluation.report;
+    const { reportId, sourceIdentity } = state.evaluation ?? {};
     const hasEvaluation =
       !newPlan &&
       (/(?:按|根据|基于|结合|参考).{0,12}(?:评价|评审|修改建议)/.test(text) ||
         /(?:based on|use) (?:the |this )?(?:review|findings)/i.test(text)) &&
-      !!evaluation?.id &&
-      !!evaluation.sourceIdentity &&
-      ["completed", "partial"].includes(state.evaluation.status);
+      !!reportId &&
+      !!sourceIdentity &&
+      (state.evaluation?.status === "completed" || state.evaluation?.status === "partial");
     const history = conversation
       .filter(
         (message) =>
@@ -634,8 +618,8 @@ function App() {
           ? await action("planning.fromEvaluation", {
               id,
               text,
-              evaluationId: evaluation.id,
-              sourceIdentity: evaluation.sourceIdentity,
+              evaluationId: reportId,
+              sourceIdentity,
               ...(conversationContext ? { conversation: conversationContext } : {}),
             })
           : await action("planning.create", {
@@ -827,8 +811,8 @@ function App() {
         },
       };
     } else if (includeSuggestions) {
-      const evaluationIdentity = state.evaluation.identity;
-      if (!evaluationIdentity || !["completed", "partial"].includes(state.evaluation.status)) {
+      const evaluationIdentity = state.evaluation?.identity;
+      if (!evaluationIdentity) {
         setError("请先贴上代码或公开 GitHub PR 链接，评价后才能给出修改建议。");
         return;
       }
@@ -1357,7 +1341,7 @@ function App() {
                   {!planningMode &&
                     canStart &&
                     !conversationInput &&
-                    state?.evaluation.identity && (
+                    state?.evaluation?.identity && (
                       <Button
                         type="button"
                         size="sm"

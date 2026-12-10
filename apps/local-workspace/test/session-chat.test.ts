@@ -53,10 +53,8 @@ test("chat directly sends only explicit ordinary messages; the isolated connecti
     const first = await call(session, "chat.send", { selectionId, messages: firstMessages });
     expect(first.ok).toBe(true);
     expect(first.state.chatDisclosure).toBeNull();
-    expect(first.state.chat.messages).toEqual([
-      ...firstMessages,
-      { role: "assistant", content: "Hello back" },
-    ]);
+    expect(first.state.chat).toEqual({ status: "completed" });
+    expect(first.state.chatTurns).toMatchObject([{ userText: "Hello", reply: "Hello back" }]);
     const observed: { event: WorkflowEvent; state: WorkspaceState }[] = [];
     const unsubscribe = session.subscribe((event) => {
       observed.push({ event, state: session.snapshot() });
@@ -85,18 +83,20 @@ test("chat directly sends only explicit ordinary messages; the isolated connecti
     expect(validateWorkflowSessionEvents(observed.map(({ event }) => event)).ok).toBe(true);
     expect(reply.ok).toBe(true);
     expect(reply.state.chat).toEqual(first.state.chat);
+    expect(reply.state.chatTurns).toEqual(first.state.chatTurns);
     expect((await call(session, "chat.generate", approval)).ok).toBe(false);
     const secondMessages = [
-      ...reply.state.chat.messages,
+      ...firstMessages,
+      { role: "assistant", content: "Hello back" },
       { role: "user", content: "Continue" },
     ] as const;
     const continued = await call(session, "chat.send", {
       selectionId,
       messages: secondMessages,
     });
-    expect(continued.state.chat.messages).toEqual([
-      ...secondMessages,
-      { role: "assistant", content: "Second answer" },
+    expect(continued.state.chatTurns).toMatchObject([
+      { userText: "Hello", reply: "Hello back" },
+      { userText: "Continue", reply: "Second answer" },
     ]);
     expect(requests).toEqual([
       { model: "local-chat", messages: firstMessages, stream: false, temperature: 0.5 },
@@ -118,14 +118,16 @@ test("chat directly sends only explicit ordinary messages; the isolated connecti
 
 test("ordinary continuation sends only retained successful turns from the current selection", async () => {
   let received: ChatMessage[] = [];
+  let calls = 0;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      calls++;
       const body = (await request.json()) as { messages: ChatMessage[] };
       received = body.messages;
       const prompt = received.at(-1)!.content;
-      if (prompt === "fail") return new Response(null, { status: 503 });
+      if (prompt === "fail") return new Response("private failure", { status: 503 });
       return Response.json({ choices: [{ message: { content: `reply: ${prompt}` } }] });
     },
   });
@@ -154,84 +156,54 @@ test("ordinary continuation sends only retained successful turns from the curren
       expect(result.ok).toBe(true);
       expect(received).toEqual(retained);
       retained.push({ role: "assistant", content: `reply: ${prompt}` });
-      expect(result.state.chat.messages).toEqual(retained);
     }
+    expect(
+      session.snapshot().chatTurns.flatMap(({ userText, reply }) => [userText, reply]),
+    ).toEqual(retained.map(({ content }) => content));
 
     selectionId = selectedModel(success(await call(session, "model.configured", {}))).selectionId;
-    expect((await send("new selection")).ok).toBe(true);
+    const { sequence } = success(await send("new selection"));
     expect(received).toEqual([{ role: "user", content: "new selection" }]);
-    expect((await send("fail")).ok).toBe(false);
-    const stopOnStart = session.subscribe((event) => {
-      if (event.stage === "started")
+
+    const callsBeforeFailure = calls;
+    const published: [number, WorkspaceState["chat"]["status"]][] = [];
+    const unsubscribe = session.subscribe((event) => {
+      const state = session.snapshot();
+      published.push([state.sequence, state.chat.status]);
+      if (event.stage === "started" && state.chatTurns.at(-1)?.userText === "cancel")
         void session.dispatch("chat.cancel", {
-          identity: session.snapshot().activeRuns.chat!.identity,
+          identity: state.activeRuns.chat!.identity,
         });
     });
+    const failed = await send("fail");
+    expect(failed.ok).toBe(false);
+    expect(failed.error?.message).toContain("HTTP 503");
+    expect(JSON.stringify(failed)).not.toContain("private failure");
+    expect(failed.state.chat.status).toBe("failed");
     const cancelled = await send("cancel");
-    stopOnStart();
+    unsubscribe();
     expect(cancelled.ok).toBe(false);
+    expect(cancelled.error?.message).toBe("Chat was superseded");
+    expect(cancelled.state.chat.status).toBe("idle");
+    expect(published).toEqual([
+      [sequence + 1, "running"],
+      [sequence + 2, "failed"],
+      [sequence + 3, "running"],
+      [sequence + 4, "idle"],
+    ]);
+    expect(calls).toBe(callsBeforeFailure + 1);
+
     const preview = await call(session, "chat.preview", { messages: connectionTestMessages });
     const approval = approvalFor(preview.state.chatDisclosure!.identity);
     await call(session, "chat.authorize", approval);
     expect((await call(session, "chat.generate", approval)).ok).toBe(true);
+    expect(received).toEqual([...connectionTestMessages]);
     expect((await send("continue")).ok).toBe(true);
     expect(received).toEqual([
       { role: "user", content: "new selection" },
       { role: "assistant", content: "reply: new selection" },
       { role: "user", content: "continue" },
     ]);
-  } finally {
-    server.stop(true);
-  }
-});
-
-test("chat failure and reentrant cancellation publish state without sending a cancelled request", async () => {
-  let calls = 0;
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch() {
-      calls++;
-      return new Response("private failure", { status: 503 });
-    },
-  });
-  try {
-    const session = new SessionRouter({
-      configuredModel: {
-        endpoint: `http://127.0.0.1:${server.port}/v1`,
-        config: { model: "local-chat" },
-      },
-    });
-    const selected = await call(session, "model.configured", {});
-    const selectionId = selectedModel(selected.state).selectionId;
-    const messages = [{ role: "user", content: "Hello" }] as const;
-    const snapshots: WorkspaceState[] = [];
-    const unsubscribe = session.subscribe(() => snapshots.push(session.snapshot()));
-    const failed = await call(session, "chat.send", { selectionId, messages });
-    expect(failed.ok).toBe(false);
-    expect(failed.error?.message).toContain("HTTP 503");
-    expect(failed.error?.message).not.toContain("private failure");
-    expect(failed.state.chat.status).toBe("failed");
-    expect(snapshots.map((state) => state.chat.status)).toEqual(["running", "failed"]);
-    expect(snapshots.map((state) => state.sequence)).toEqual([
-      selected.state.sequence + 1,
-      selected.state.sequence + 2,
-    ]);
-    const stopOnStart = session.subscribe((event) => {
-      if (event.stage === "started")
-        void session.dispatch("chat.cancel", {
-          identity: session.snapshot().activeRuns.chat!.identity,
-        });
-    });
-    const cancelled = await call(session, "chat.send", { selectionId, messages });
-    stopOnStart();
-    unsubscribe();
-    expect(cancelled.ok).toBe(false);
-    expect(cancelled.error?.message).toBe("Chat was superseded");
-    expect(cancelled.state.chat.status).toBe("idle");
-    expect(snapshots.slice(-2).map((state) => state.chat.status)).toEqual(["running", "idle"]);
-    expect(snapshots.at(-1)!.sequence).toBe(snapshots.at(-2)!.sequence + 1);
-    expect(calls).toBe(1);
   } finally {
     server.stop(true);
   }
@@ -292,7 +264,9 @@ test("a superseded chat cannot overwrite the current conversation", async () => 
     const stale = await generating;
     expect(stale.ok).toBe(false);
     expect(stale.state.chat.status).toBe("idle");
-    expect(stale.state.chat.messages).toEqual([]);
+    expect(stale.state.chatTurns).toMatchObject([
+      { userText: "First", reply: null, status: "cancelled" },
+    ]);
     expect(stale.state.chatDisclosure?.identity).toBe(replacement.state.chatDisclosure?.identity);
   } finally {
     responseReleased.resolve();

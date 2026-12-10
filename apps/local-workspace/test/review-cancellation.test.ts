@@ -1,46 +1,11 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { SessionRouter } from "../src/session.js";
-import { call, nextState, selectedModel } from "./session-fixtures.js";
+import { call, nextState, pullRequestRoutes, selectedModel } from "./session-fixtures.js";
 
 async function cancelDuringVerification(restart: boolean) {
   const originalFetch = globalThis.fetch;
-  const base = "a".repeat(40),
-    head = "b".repeat(40),
-    merge = "c".repeat(40);
-  const blob = (content: string) => {
-    const bytes = Buffer.from(content);
-    return {
-      sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
-      size: bytes.length,
-      encoding: "base64",
-      content: bytes.toString("base64"),
-    };
-  };
-  const old = blob("export const value = 0;\n");
-  const current = blob("export const value = 1;\n");
+  const routes = pullRequestRoutes();
   const githubToken = "fixture-github-credential";
-  const pull = {
-    title: "Change",
-    body: "",
-    base: { sha: base, repo: { full_name: "up/project", private: false } },
-    head: { sha: head, repo: { full_name: "up/project", private: false } },
-  };
-  const tree = (item: typeof old) => ({
-    tree: [{ path: "a.ts", type: "blob", mode: "100644", sha: item.sha, size: item.size }],
-    truncated: false,
-  });
-  const routes: Record<string, unknown> = {
-    "/repos/up/project/pulls/3": pull,
-    [`/repos/up/project/compare/${base}...${head}`]: { merge_base_commit: { sha: merge } },
-    [`/repos/up/project/git/trees/${merge}?recursive=1`]: tree(old),
-    [`/repos/up/project/git/trees/${head}?recursive=1`]: tree(current),
-    [`/repos/up/project/git/blobs/${old.sha}`]: old,
-    [`/repos/up/project/git/blobs/${current.sha}`]: current,
-    "/repos/up/project/issues/3/comments?per_page=100&page=1": [],
-    "/repos/up/project/pulls/3/reviews?per_page=100&page=1": [],
-    "/repos/up/project/pulls/3/comments?per_page=100&page=1": [],
-  };
   const verificationStarted = Promise.withResolvers<void>();
   const releaseVerification = Promise.withResolvers<void>();
   const releaseReplacement = Promise.withResolvers<void>();
@@ -133,9 +98,11 @@ async function cancelDuringVerification(restart: boolean) {
     const originalRun = started.state.activeRuns.review!;
     expect(originalRun.requestId).toBe("original");
     const cancelled = await call(session, "evaluation.cancel", { identity: originalRun.identity });
-    expect(cancelled.state.evaluation.status).toBe("cancelled");
-    expect(cancelled.state.suggestions.status).toBe("cancelled");
-    expect(cancelled.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
+    expect(cancelled.state.evaluation?.status).toBe("cancelled");
+    expect(cancelled.state.reviewTurns[0]?.suggestions).toMatchObject({
+      status: "cancelled",
+      issues: [{ code: "evaluation_cancelled" }],
+    });
     expect(verificationSignal?.aborted).toBe(true);
     if (restart) {
       const replacement = await call(session, "evaluation.start", {
@@ -144,7 +111,7 @@ async function cancelDuringVerification(restart: boolean) {
         target: { kind: "snippet", text: "export const second = 2;" },
       });
       expect(replacement.ok).toBe(true);
-      expect(replacement.state.evaluation.status).toBe("running");
+      expect(replacement.state.evaluation?.status).toBe("running");
       expect(replacement.state.activeRuns.review?.requestId).toBe("replacement");
       for (const action of ["evaluation.cancel", "review.cancel"] as const) {
         const stale = await call(session, action, { identity: originalRun.identity });
@@ -166,19 +133,22 @@ async function cancelDuringVerification(restart: boolean) {
     expect(original.evaluation?.text).toBeTruthy();
     expect(original.suggestions?.status).toBe("cancelled");
     if (restart) {
-      expect(state.evaluation.status).toBe("running");
-      expect(state.evaluation.report).toBeNull();
-      expect(state.suggestions.status).toBe("idle");
+      expect(state.evaluation).toEqual({
+        status: "running",
+        identity: null,
+        reportId: null,
+        sourceIdentity: null,
+      });
+      expect(state.reviewTurns[1]?.suggestions).toBeNull();
       releaseReplacement.resolve();
-      const finished = await nextState(session, (value) => value.evaluation.status !== "running");
-      expect(["completed", "partial"]).toContain(finished.evaluation.status);
-      expect(finished.evaluation.identity).toBeTruthy();
+      const finished = await nextState(session, (value) => value.evaluation?.status !== "running");
+      expect(finished.evaluation?.status).toMatch(/^(completed|partial)$/);
+      expect(finished.evaluation?.identity).toBeTruthy();
       expect(finished.reviewTurns[1]?.id).toBe("replacement");
-      expect(finished.reviewTurns[1]?.evaluation).toEqual(finished.evaluation);
+      expect(finished.reviewTurns[1]?.evaluation?.identity).toBe(finished.evaluation?.identity);
       expect(finished.reviewTurns[0]).toEqual(original);
     } else {
-      expect(original.evaluation).toEqual(state.evaluation);
-      expect(original.suggestions).toEqual(state.suggestions);
+      expect(state.evaluation).toMatchObject({ status: "cancelled", identity: null });
       const planning = await call(session, "planning.fromEvaluation", {
         id: "cancelled-report",
         text: "Plan a fix",

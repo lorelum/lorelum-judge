@@ -89,7 +89,8 @@ test.each([false, true])(
           };
         } else {
           const current = session.snapshot();
-          const problem = current.evaluation.report?.result?.problems[0];
+          const problem = current.reviewTurns.findLast((turn) => turn.evaluation)?.evaluation
+            ?.report?.result?.problems[0];
           if (!problem) throw new Error("Missing evaluated problem");
           response = {
             schema: "lorelum.judge.code-suggestion-result/v1",
@@ -163,21 +164,28 @@ test.each([false, true])(
         context: [{ kind: "snippet", text: "unselected-extra-context" }],
       });
       expect(started.ok).toBe(true);
-      expect(started.state.evaluation.status).toBe("running");
+      expect(started.state.evaluation?.status).toBe("running");
       expect(started.state.executionDisclosure).toBeNull();
-      let state = await nextState(session, (value) => value.evaluation.status !== "running");
+      let state = await nextState(session, (value) => value.evaluation?.status !== "running");
       expect(state.executionDisclosure).toBeNull();
       expect(requests[0]).toMatchObject({ model: "review-model", temperature: 0.3 });
       expect(JSON.stringify(requests[0])).toContain("function list");
       expect(JSON.stringify(requests)).not.toContain("ordinary-chat-unrelated-to-review");
       expect(JSON.stringify(requests)).not.toContain("unselected-extra-context");
       expect(JSON.stringify(requests)).not.toContain("package.json");
-      expect(["completed", "partial"]).toContain(state.evaluation.status);
-      expect(state.evaluation.report?.result?.problems).toHaveLength(1);
-      const evaluationReport = required(state.evaluation.report, "evaluation report");
-      const evaluationIdentity = required(state.evaluation.identity, "evaluation identity");
-      expect(evaluationIdentity).toBeTruthy();
-      if (partial) expect(state.evaluation.status).toBe("partial");
+      const evaluation = required(state.reviewTurns[0]?.evaluation, "evaluation turn result");
+      const evaluationReport = required(evaluation.report, "evaluation report");
+      const evaluationIdentity = required(evaluation.identity, "evaluation identity");
+      expect(["completed", "partial"]).toContain(evaluation.status);
+      expect(evaluationReport.result?.problems).toHaveLength(1);
+      if (partial) expect(evaluation.status).toBe("partial");
+      const selection = {
+        status: evaluation.status,
+        identity: evaluationIdentity,
+        reportId: evaluationReport.id,
+        sourceIdentity: evaluationReport.sourceIdentity,
+      };
+      expect(state.evaluation).toEqual(selection);
       const wrongTarget = await call(session, "planning.fromEvaluation", {
         id: "wrong-target",
         evaluationId: evaluationReport.id,
@@ -245,7 +253,6 @@ test.each([false, true])(
         limitations: evaluationReport.limitations,
       });
       expect(requests).toHaveLength(2);
-      expect(state.evaluation.text).toBeTruthy();
       expect(
         (await call(session, "suggestions.start", { selectionId, evaluationIdentity: "stale" })).ok,
       ).toBe(false);
@@ -255,7 +262,7 @@ test.each([false, true])(
         evaluationIdentity,
       });
       expect(startedSuggestions.ok).toBe(true);
-      expect(startedSuggestions.state.suggestions.status).toBe("running");
+      expect(startedSuggestions.state.reviewTurns[1]?.suggestions?.status).toBe("running");
       expect(startedSuggestions.state.plan).toBeNull();
       expect(startedSuggestions.state.disclosure).toBeNull();
       expect(
@@ -263,14 +270,30 @@ test.each([false, true])(
           .ok,
       ).toBe(false);
       expect(startedSuggestions.state.executionDisclosure).toBeNull();
-      state = await nextState(session, (value) => value.suggestions.status !== "running");
-      expect(["completed", "partial"]).toContain(state.suggestions.status);
-      expect(state.suggestions.report?.evaluationIdentity).toBe(evaluationIdentity ?? undefined);
-      expect(state.reviewTurns[0]?.evaluation?.identity).toBe(evaluationIdentity);
+      state = await nextState(
+        session,
+        (value) => value.reviewTurns[1]?.suggestions?.status !== "running",
+      );
+      const advice = required(state.reviewTurns[1]?.suggestions, "standalone suggestions");
+      expect(["completed", "partial"]).toContain(advice.status);
+      expect(advice.report?.evaluationIdentity).toBe(evaluationIdentity);
+      expect(state.evaluation).toEqual(selection);
       expect(state.reviewTurns[0]?.suggestions).toBeNull();
       expect(state.reviewTurns[1]?.evaluation).toBeNull();
-      expect(state.reviewTurns[1]?.suggestions).toEqual(state.suggestions);
-      expect(state.evaluation.report).toEqual(evaluationReport);
+      expect(state.reviewTurns[0]?.evaluation?.report).toEqual(evaluationReport);
+      const wire = JSON.stringify(state);
+      for (const value of [
+        evaluationReport,
+        required(evaluation.text, "rendered evaluation"),
+        required(advice.report, "suggestions report"),
+        required(advice.text, "rendered suggestions"),
+        state.reviewTurns[0]!.progress,
+        state.reviewTurns[1]!.progress,
+        "ordinary-chat-unrelated-to-review",
+        "Ordinary reply",
+      ]) {
+        expect(wire.split(JSON.stringify(value))).toHaveLength(2);
+      }
       expect(JSON.stringify(requests.at(-1))).toContain("limit");
       const withAdvice = await call(session, "planning.fromEvaluation", {
         id: "with-advice",
@@ -286,7 +309,7 @@ test.each([false, true])(
         (source) => source.id === "suggestions",
       );
       expect(adviceSource?.kind).toBe("reference");
-      expect(JSON.parse(adviceSource!.content).result).toEqual(state.suggestions.report?.result);
+      expect(JSON.parse(adviceSource!.content).result).toEqual(advice.report?.result);
       expect(requests).toHaveLength(3);
       const originalFetch = globalThis.fetch;
       try {
@@ -298,23 +321,23 @@ test.each([false, true])(
           url: "https://github.com/other/project/pull/9",
         });
         expect(switched.ok).toBe(false);
-        expect(switched.state.evaluation.report).toBeNull();
-        expect(switched.state.suggestions.report).toBeNull();
+        expect(switched.state.evaluation).toBeNull();
         expect(switched.state.reviewTurns).toEqual(state.reviewTurns);
         expect(switched.state.disclosure).toBeNull();
       } finally {
         globalThis.fetch = originalFetch;
       }
-      const snapshots: [string, string][] = [];
+      const snapshots: [string | undefined, string | undefined][] = [];
       let cancelled: Promise<ActionResult> | undefined;
       let stale: Promise<ActionResult> | undefined;
       const unsubscribe = session.subscribe((event) => {
         const current = session.snapshot();
-        snapshots.push([current.evaluation.status, current.suggestions.status]);
+        const suggestionsStatus = current.reviewTurns.at(-1)?.suggestions?.status;
+        snapshots.push([current.evaluation?.status, suggestionsStatus]);
         const checked = validateWorkflowSessionEvent(event);
         if (
           !partial &&
-          current.suggestions.status === "running" &&
+          suggestionsStatus === "running" &&
           checked.ok &&
           checked.value.stage === "started"
         ) {
@@ -345,28 +368,29 @@ test.each([false, true])(
       expect(restarted.ok).toBe(true);
       const chained = await nextState(
         session,
-        (value) => value.suggestions.status !== "idle" && value.suggestions.status !== "running",
+        (value) => value.reviewTurns.at(-1)?.progress.endedAt !== undefined,
       );
       if (!partial) {
         const rejected = await stale;
         expect(rejected?.ok).toBe(false);
-        expect(rejected?.state.suggestions.status).toBe("running");
+        expect(rejected?.state.reviewTurns.at(-1)?.suggestions?.status).toBe("running");
       }
       unsubscribe();
-      expect(["completed", "partial"]).toContain(chained.evaluation.status);
-      expect(snapshots[0]).toEqual(["running", "idle"]);
-      expect(snapshots[1]).toEqual([chained.evaluation.status, "running"]);
-      expect(snapshots[2]).toEqual([chained.evaluation.status, "running"]);
+      const chainedEvaluation = required(chained.evaluation, "selected evaluation");
+      const chainedAdvice = required(chained.reviewTurns.at(-1)?.suggestions, "chained advice");
+      expect(["completed", "partial"]).toContain(chainedEvaluation.status);
+      expect(snapshots[0]).toEqual(["running", undefined]);
+      expect(snapshots[1]).toEqual([chainedEvaluation.status, "running"]);
+      expect(snapshots[2]).toEqual([chainedEvaluation.status, "running"]);
       if (partial) {
-        expect(["partial", "completed"]).toContain(chained.suggestions.status);
-        const chainedIdentity = chained.evaluation.identity;
-        if (!chainedIdentity) throw new Error("Expected a chained evaluation identity");
-        expect(chained.suggestions.report?.evaluationIdentity).toBe(chainedIdentity);
+        expect(["partial", "completed"]).toContain(chainedAdvice.status);
+        const chainedIdentity = required(chainedEvaluation.identity, "chained evaluation identity");
+        expect(chainedAdvice.report?.evaluationIdentity).toBe(chainedIdentity);
         expect(requests).toHaveLength(6);
       } else {
         expect((await cancelled)?.ok).toBe(true);
-        expect(chained.suggestions.status).toBe("cancelled");
-        expect(chained.evaluation.identity).toBeTruthy();
+        expect(chainedAdvice.status).toBe("cancelled");
+        expect(chainedEvaluation.identity).toBeTruthy();
         expect(requests).toHaveLength(5);
       }
       expect(chained.executionDisclosure).toBeNull();
@@ -374,8 +398,17 @@ test.each([false, true])(
       const reselected = await call(session, "model.configured", {});
       expect(selectedModel(reselected.state).selectionId).not.toBe(selectionId);
       expect(reselected.state.evaluation).toEqual(chained.evaluation);
-      expect(reselected.state.suggestions).toEqual(chained.suggestions);
       expect(reselected.state.reviewTurns).toEqual(chained.reviewTurns);
+      const rotated = await call(session, "model.configure", {
+        endpoint: `http://127.0.0.1:${server.port}/v1`,
+        model: "review-model",
+        apiKey: "problems",
+      });
+      expect(rotated.ok).toBe(true);
+      const raw =
+        rotated.state.reviewTurns[0]?.evaluation?.report?.execution?.attempts[0]?.rawResult;
+      expect(raw).toMatchObject({ "[redacted]": [{ id: "limit" }] });
+      expect(raw).not.toHaveProperty("problems");
     } finally {
       server.stop(true);
     }
@@ -394,7 +427,7 @@ test("review cancellation emits terminal statuses before the first model call", 
   const unsubscribe = session.subscribe((event) => {
     const current = session.snapshot();
     const checked = validateWorkflowSessionEvent(event);
-    if (current.evaluation.status === "running" && checked.ok && checked.value.stage === "started")
+    if (current.evaluation?.status === "running" && checked.ok && checked.value.stage === "started")
       cancellation = call(session, "evaluation.cancel", {
         identity: current.activeRuns.review!.identity,
       });
@@ -407,16 +440,14 @@ test("review cancellation emits terminal statuses before the first model call", 
   const cancelled = await cancellation;
   expect(started.ok).toBe(true);
   expect(cancelled?.ok).toBe(true);
-  expect(cancelled?.state.evaluation.status).toBe("cancelled");
-  expect(cancelled?.state.suggestions.status).toBe("cancelled");
-  expect(cancelled?.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
+  expect(cancelled?.state.evaluation?.status).toBe("cancelled");
   expect(cancelled?.state.executionDisclosure).toBeNull();
   expect(cancelled?.state).toMatchObject({
     reviewTurns: [
       {
         userText: "const x = 1;",
         evaluation: { status: "cancelled" },
-        suggestions: { status: "cancelled" },
+        suggestions: { status: "cancelled", issues: [{ code: "evaluation_cancelled" }] },
         progress: { operations: [] },
       },
     ],
@@ -445,7 +476,7 @@ test("failed evaluation terminates chained suggestions without a pending approva
     const finished = Promise.withResolvers<void>();
     const unsubscribe = session.subscribe(() => {
       const state = session.snapshot();
-      if (state.suggestions.status === "failed") finished.resolve();
+      if (state.reviewTurns[0]?.suggestions?.status === "failed") finished.resolve();
     });
     const started = await call(session, "evaluation.start", {
       selectionId: selectedModel(selected.state).selectionId,
@@ -455,18 +486,16 @@ test("failed evaluation terminates chained suggestions without a pending approva
     expect(started.ok).toBe(true);
     await finished.promise;
     const result = session.snapshot();
-    expect(result.evaluation.report?.status).toBe("failed");
-    expect(result.evaluation.identity).toBeNull();
+    expect(result.reviewTurns[0]?.evaluation?.report?.status).toBe("failed");
+    expect(result.evaluation?.identity).toBeNull();
     expect(result.executionDisclosure).toBeNull();
-    expect(result.suggestions.status).toBe("failed");
-    expect(result.suggestions.issues).toMatchObject([{ code: "evaluation_unusable" }]);
     expect(JSON.stringify(result)).toContain("HTTP 503");
     expect(JSON.stringify(result)).not.toContain("private provider review failure");
     expect(result).toMatchObject({
       reviewTurns: [
         {
           kind: "evaluation",
-          evaluation: { text: result.evaluation.text },
+          suggestions: { status: "failed", issues: [{ code: "evaluation_unusable" }] },
           progress: { operations: [{ kind: "model", status: "failed", httpStatus: 503 }] },
         },
       ],

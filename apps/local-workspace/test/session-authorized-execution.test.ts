@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionRouter } from "../src/session.js";
-import type { ActionPayloads } from "../src/workspace-actions.js";
+import { type ActionPayloads, decodeWorkspaceCommand } from "../src/workspace-actions.js";
 import type { WorkspaceState } from "../src/workspace-contract.js";
 import {
   approvalFor,
@@ -19,7 +19,7 @@ import {
   task,
 } from "./session-fixtures.js";
 
-function offlineProposal(plan: NonNullable<WorkspaceState["plan"]>, workspaceIdentity: string) {
+function offlineProposal(plan: ActionPayloads["planning.confirm"], workspaceIdentity: string) {
   const command = { executable: "/usr/bin/true", args: [], cwd: "." };
   return {
     permission: {
@@ -60,6 +60,25 @@ function offlineProposal(plan: NonNullable<WorkspaceState["plan"]>, workspaceIde
   } satisfies ActionPayloads["execution.propose"];
 }
 
+test("execution proposal decoder rejects malformed permission and verification fields", () => {
+  const plan = { identity: `sha256:${"a".repeat(64)}`, revision: 1 } as const;
+  const input = offlineProposal(plan, "workspace");
+  const { permission, verification } = input;
+  const decode = (patch: object) =>
+    decodeWorkspaceCommand("execution.propose", { ...input, ...patch });
+  expect(decode({})?.action).toBe("execution.propose");
+  for (const patch of [
+    { permission: { ...permission, extra: true } },
+    { permission: { ...permission, limits: { ...permission.limits, extra: 1 } } },
+    { permission: { ...permission, commands: [{ ...permission.commands[0], extra: true }] } },
+    { verification: { ...verification, extra: true } },
+    { verification: { checks: [{ ...verification.checks[0], extra: true }] } },
+    { verification: { ...verification, review: { input: { repetitions: 0 } } } },
+    { verification: { ...verification, review: { input: { timeoutMs: -1 } } } },
+  ])
+    expect(decode(patch), JSON.stringify(patch)).toBeNull();
+});
+
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("real workspace authorization", () => {
   test("withdrawing a bound plan revokes an unused execution approval without losing its source", async () => {
@@ -97,35 +116,7 @@ linux("real workspace authorization", () => {
       expect((await call(session, "execution.propose", input)).ok).toBe(false);
       expect((await call(session, "planning.confirm", draft)).ok).toBe(false);
 
-      const preview = await call(session, "planning.preview", {
-        ...draft,
-        instructions: "Revise the note",
-      });
-      const grant = approvalFor(preview.state.disclosure!.identity);
-      expect((await call(session, "planning.authorize", grant)).ok).toBe(true);
-      const revised = (await call(session, "planning.generate", grant)).state.plan!;
-      expect(revised.revision).toBe(draft.revision + 1);
-      const replacement = offlineProposal(revised, workspaceIdentity);
-      expect((await call(session, "execution.propose", replacement)).ok).toBe(false);
-      expect((await call(session, "planning.confirm", planRef(revised))).ok).toBe(true);
-      expect((await call(session, "execution.propose", input)).ok).toBe(false);
-      const next = await call(session, "execution.propose", replacement);
-      expect(next.ok).toBe(true);
-      const { identity: fresh } = next.state.execution.proposal!;
-      expect(
-        (await call(session, "execution.authorize", { identity: old, decisionRef: "stale" })).ok,
-      ).toBe(false);
-      expect(
-        (await call(session, "execution.authorize", { identity: fresh, decisionRef: "revised" }))
-          .ok,
-      ).toBe(true);
-      expect(await call(session, "execution.run", { identity: old })).toMatchObject({
-        ok: false,
-        state: { execution: { status: "authorized", result: null } },
-      });
-
-      // The unused session can propose again for this plan, but it cannot give its
-      // pinned reader to a different plan. Reject before destroying the current one.
+      // The unused session retains its pinned reader; a different plan cannot claim it.
       const newPlan = {
         id: "other-plan",
         inputs: { task, sources },
@@ -204,17 +195,33 @@ linux("real workspace authorization", () => {
       expect(stale).toMatchObject({ ok: false, state: proposed });
       for (const attempt of [
         await call(session, "execution.propose", input),
-        await call(session, "execution.cancel", { identity: a }),
         await call(session, "execution.authorize", { identity: a, decisionRef: "stale tab" }),
-        await call(session, "execution.run", { identity: a }),
         await call(session, "execution.run", { identity: b }),
       ])
         expect(attempt).toMatchObject({ ok: false, state: proposed });
 
-      success(await call(session, "execution.authorize", { identity: b, decisionRef: "fresh" }));
+      const authorized = success(
+        await call(session, "execution.authorize", { identity: b, decisionRef: "fresh" }),
+      );
+      for (const action of ["execution.run", "execution.cancel"] as const) {
+        expect(await call(session, action, { identity: a })).toMatchObject({
+          ok: false,
+          error: { message: "Permission identity mismatch" },
+          state: authorized,
+        });
+        expect(await session.dispatch(action, {})).toMatchObject({
+          ok: false,
+          error: { code: "invalid_command" },
+          state: authorized,
+        });
+      }
       // The UI explicitly cancels the displayed receipt as soon as its draft changes.
       const edited = success(await call(session, "execution.cancel", { identity: b }));
       expect(edited.execution.status).toBe("cancelled");
+      expect(await call(session, "execution.cancel", { identity: b })).toMatchObject({
+        ok: false,
+        state: edited,
+      });
       expect(await call(session, "execution.propose", { ...input, replaces: b })).toMatchObject({
         ok: false,
         state: edited,
@@ -372,20 +379,11 @@ linux("real workspace authorization", () => {
                 replaces: proposal.identity,
                 ...patch,
               });
-            for (const malformed of [
-              { permission: { ...permission, extra: true } },
-              { permission: { ...permission, limits: { ...permission.limits, extra: 1 } } },
-              { permission: { ...permission, commands: [{ ...command, extra: true }] } },
-              { verification: { ...input.verification, extra: true } },
-              { verification: { checks: [{ ...check, extra: true }] } },
-              { verification: { ...input.verification, review: { input: { repetitions: 0 } } } },
-              { verification: { ...input.verification, review: { input: { timeoutMs: -1 } } } },
-            ])
-              expect(await replace(malformed)).toMatchObject({
-                ok: false,
-                error: { code: "invalid_command" },
-                state: authorized,
-              });
+            expect(await replace({ permission: { ...permission, extra: true } })).toMatchObject({
+              ok: false,
+              error: { code: "invalid_command" },
+              state: authorized,
+            });
             for (const invalid of [
               { permission: { ...permission, modelRecipient: "other recipient" } },
               { permission: { ...permission, workspaceIdentity: "other workspace" } },
@@ -501,10 +499,7 @@ linux("real workspace authorization", () => {
         "excluded",
       );
       const plan = await createPlan(session);
-      await call(session, "planning.confirm", {
-        identity: plan.plan!.identity,
-        revision: plan.plan!.revision,
-      });
+      success(await call(session, "planning.confirm", planRef(plan.plan!)));
       const proposalInput = offlineProposal(plan.plan!, workspace.identity);
       const invalidProposal = await call(session, "execution.propose", {
         ...proposalInput,
@@ -515,90 +510,46 @@ linux("real workspace authorization", () => {
       const proposal = await call(session, "execution.propose", proposalInput);
       expect(proposal.ok).toBe(true);
       const proposed = proposal.state.execution.proposal!;
-      expect((await call(session, "execution.run", { identity: proposed.identity })).ok).toBe(
-        false,
+      success(
+        await call(session, "execution.authorize", {
+          identity: proposed.identity,
+          decisionRef: "user-approved",
+        }),
       );
-      expect(
-        (
-          await call(session, "execution.authorize", {
-            identity: proposed.identity,
-            decisionRef: "user-approved",
-          })
-        ).state.execution.status,
-      ).toBe("authorized");
       const reconfigured = await call(session, "model.configure", {
         endpoint: "http://127.0.0.1:1234/v1",
         model: "new-model",
         apiKey: "execution-replacement-key",
       });
-      expect(reconfigured.ok).toBe(true);
-      expect(reconfigured.state.execution.status).toBe("idle");
-      expect(reconfigured.state.execution.proposal).toBeNull();
-      expect(reconfigured.state.plan?.eligible).toBe(false);
+      expect(reconfigured).toMatchObject({
+        ok: true,
+        state: {
+          workspace: null,
+          execution: { status: "idle", proposal: null },
+          plan: { eligible: false },
+        },
+      });
       expect((await call(session, "execution.run", { identity: proposed.identity })).ok).toBe(
         false,
       );
-      expect(reconfigured.state.workspace).toBeNull();
       const rediscovered = await call(session, "workspace.discover", {
         root,
         exclusions: [{ path: "secret.txt", reason: "private" }],
       });
-      expect(rediscovered.ok).toBe(true);
-      proposalInput.permission.workspaceIdentity = rediscovered.state.workspace!.identity;
-      const restored = await createPlan(session, rediscovered.state.workspace!.identity);
-      await call(session, "planning.confirm", {
-        identity: restored.plan!.identity,
-        revision: restored.plan!.revision,
-      });
-      proposalInput.permission.planIdentity = restored.plan!.identity;
-      proposalInput.permission.planRevision = restored.plan!.revision;
-      const restoredProposal = await call(session, "execution.propose", proposalInput);
-      const restoredIdentity = restoredProposal.state.execution.proposal!;
-      expect(
-        (
-          await call(session, "execution.authorize", {
-            identity: restoredIdentity.identity,
-            decisionRef: "restored-approval",
-          })
-        ).ok,
-      ).toBe(true);
-      const cancelled = await call(session, "execution.cancel", {
-        identity: restoredIdentity.identity,
-      });
-      expect(cancelled.state.execution.status).toBe("cancelled");
-      const repeated = await call(session, "execution.cancel", {
-        identity: restoredIdentity.identity,
-      });
-      expect(repeated).toMatchObject({ ok: false, state: { sequence: cancelled.state.sequence } });
-      expect(
-        (await call(session, "execution.run", { identity: restoredIdentity.identity })).ok,
-      ).toBe(false);
-      const second = await call(session, "execution.propose", proposalInput);
-      const nextProposal = second.state.execution.proposal!;
-      expect(
-        (
-          await call(session, "execution.authorize", {
-            identity: nextProposal.identity,
-            decisionRef: "second-approval",
-          })
-        ).ok,
-      ).toBe(true);
-      for (const action of ["execution.run", "execution.cancel"]) {
-        for (const stale of [{ identity: restoredIdentity.identity }, {}]) {
-          expect(await session.dispatch(action, stale)).toMatchObject({
-            ok: false,
-            error:
-              "identity" in stale
-                ? { message: "Permission identity mismatch" }
-                : { code: "invalid_command" },
-            state: {
-              execution: { status: "authorized", proposal: { identity: nextProposal.identity } },
-            },
-          });
-        }
-      }
+      const restoredWorkspace = required(success(rediscovered).workspace, "rediscovered workspace");
+      const restored = required(
+        (await createPlan(session, restoredWorkspace.identity)).plan,
+        "plan",
+      );
+      success(await call(session, "planning.confirm", planRef(restored)));
+      const restoredInput = offlineProposal(restored, restoredWorkspace.identity);
+      const restoredProposal = success(await call(session, "execution.propose", restoredInput));
+      const original = required(restoredProposal.execution.proposal, "proposal").identity;
+      success(
+        await call(session, "execution.authorize", { identity: original, decisionRef: "restored" }),
+      );
       const revision = await call(session, "planning.preview", {
-        ...planRef(restored.plan!),
+        ...planRef(restored),
         instructions: "Keep the edit limited to the note",
       });
       expect(revision.ok).toBe(true);
@@ -608,30 +559,23 @@ linux("real workspace authorization", () => {
       expect(revised).toMatchObject({
         ok: true,
         state: {
-          workspace: { identity: rediscovered.state.workspace!.identity },
-          plan: { revision: restored.plan!.revision + 1, status: "draft", eligible: false },
+          workspace: { identity: restoredWorkspace.identity },
+          plan: { revision: restored.revision + 1, status: "draft", eligible: false },
           execution: { status: "idle", proposal: null },
         },
       });
-      expect((await call(session, "execution.run", { identity: nextProposal.identity })).ok).toBe(
-        false,
-      );
-      proposalInput.permission.planIdentity = revised.state.plan!.identity;
-      proposalInput.permission.planRevision = revised.state.plan!.revision;
-      expect((await call(session, "execution.propose", proposalInput)).ok).toBe(false);
-      expect((await call(session, "planning.confirm", planRef(revised.state.plan!))).ok).toBe(true);
-      const reproposed = await call(session, "execution.propose", proposalInput);
-      expect(reproposed.ok).toBe(true);
-      const { identity: fresh } = reproposed.state.execution.proposal!;
+      expect((await call(session, "execution.run", { identity: original })).ok).toBe(false);
+      const draft = required(revised.state.plan, "revised draft");
+      const revisedInput = offlineProposal(draft, restoredWorkspace.identity);
+      expect((await call(session, "execution.propose", revisedInput)).ok).toBe(false);
+      success(await call(session, "planning.confirm", planRef(draft)));
+      expect((await call(session, "execution.propose", restoredInput)).ok).toBe(false);
+      const reproposed = success(await call(session, "execution.propose", revisedInput));
+      const fresh = required(reproposed.execution.proposal, "revised proposal").identity;
       expect((await call(session, "execution.run", { identity: fresh })).ok).toBe(false);
-      expect(
-        (
-          await call(session, "execution.authorize", {
-            identity: fresh,
-            decisionRef: "revised-approval",
-          })
-        ).ok,
-      ).toBe(true);
+      success(
+        await call(session, "execution.authorize", { identity: fresh, decisionRef: "revised" }),
+      );
 
       let terminalSnapshot: WorkspaceState | undefined;
 
@@ -698,31 +642,22 @@ linux("real workspace authorization", () => {
       expect(await readFile(join(root, "note.txt"), "utf8")).toBe("dirty");
       const refreshedWorkspace = required(refreshed.state.workspace, "refreshed workspace");
 
-      const refreshedPlan = await createPlan(session);
-      if (!refreshedPlan.plan) throw new Error("missing refreshed plan");
-      await call(session, "planning.confirm", {
-        identity: refreshedPlan.plan.identity,
-        revision: refreshedPlan.plan.revision,
-      });
-      const stoppedProposal = await call(session, "execution.propose", {
-        ...proposalInput,
-        permission: {
-          ...proposalInput.permission,
-          planIdentity: refreshedPlan.plan.identity,
-          planRevision: refreshedPlan.plan.revision,
-          workspaceIdentity: refreshedWorkspace.identity,
-          expiresAt: Date.now() + 30000,
-        },
-      });
-      const stopIdentity = stoppedProposal.state.execution.proposal!;
-      expect(
-        (
-          await call(session, "execution.authorize", {
-            identity: stopIdentity.identity,
-            decisionRef: "stop-after-check",
-          })
-        ).ok,
-      ).toBe(true);
+      const refreshedPlan = required((await createPlan(session)).plan, "refreshed plan");
+      success(await call(session, "planning.confirm", planRef(refreshedPlan)));
+      const stoppedProposal = success(
+        await call(
+          session,
+          "execution.propose",
+          offlineProposal(refreshedPlan, refreshedWorkspace.identity),
+        ),
+      );
+      const stopIdentity = required(stoppedProposal.execution.proposal, "proposal to cancel");
+      success(
+        await call(session, "execution.authorize", {
+          identity: stopIdentity.identity,
+          decisionRef: "stop-after-check",
+        }),
+      );
       const unsubscribe = session.subscribe((event) => {
         if (event.stage === "check" && event.status === "passed")
           void call(session, "execution.cancel", { identity: stopIdentity.identity });

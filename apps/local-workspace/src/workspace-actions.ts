@@ -242,7 +242,6 @@ const actions = [
   action("planning.stop", ref),
   action("planning.confirm", revision),
   action("planning.reject", revision),
-  action("planning.revokeDisclosure", empty),
   action("execution.propose", fields({ permission, verification }, { replaces: text })),
   action("execution.authorize", fields({ identity: text, decisionRef: text })),
   action("execution.run", ref),

@@ -18,6 +18,7 @@ import {
   validateWorkflowSessionEvent,
   type WorkflowDecision,
   type WorkflowSessionEvent,
+  type WorkflowSource,
 } from "@lorelum/judge-protocol";
 import {
   isModelPortError,
@@ -100,6 +101,40 @@ type ModelSelection =
     };
 const CONNECTION_TEST_MESSAGE = "连接检查：请回复“连接成功”。";
 const MAX_ACTION_HISTORY = 200;
+
+function planningInputs(
+  { id, text, materials }: { id: string; text: string; materials?: string },
+  projectSource: WorkflowSource | undefined,
+  reference: WorkflowSource,
+  related?: WorkflowSource,
+) {
+  const sources: WorkflowSource[] = [
+    {
+      id: "request",
+      kind: "user",
+      locator: "user",
+      version: "1",
+      content: text,
+      status: "available",
+    },
+    reference,
+  ];
+  if (related) sources.push(related);
+  if (materials)
+    sources.push({
+      id: "material",
+      kind: "reference",
+      locator: "local-user-material",
+      version: "1",
+      content: materials,
+      status: "available",
+    });
+  if (projectSource) sources.push(projectSource);
+  return {
+    task: { schema: "lorelum.judge.task-contract/v1", id, taskClass: "code", text } as const,
+    sources,
+  };
+}
 
 function chatMessages(messages: readonly ChatMessage[]): readonly ChatMessage[] {
   if (!messages.length) throw new WorkspaceRejection("Chat messages must be a nonempty array");
@@ -230,7 +265,6 @@ export class SessionRouter {
   #disclosure: PendingDisclosure | undefined;
   #chatDisclosure: ChatDisclosure | undefined;
   #evaluationTurn: ReviewTurn | undefined;
-  #latestReviewTurn: ReviewTurn | undefined;
   #review: ActiveReview | undefined;
   #chatModel: ConfiguredSelection | undefined;
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
@@ -392,6 +426,7 @@ export class SessionRouter {
     const model = this.#model;
     const planning = this.#disclosure;
     const chat = this.#chatDisclosure;
+    const evaluation = this.#evaluationTurn?.evaluation;
     return projectWorkspaceState(
       {
         sessionId: this.#id,
@@ -448,17 +483,15 @@ export class SessionRouter {
             }
           : null,
         executionDisclosure: this.#resources.disclosure,
-        chat: {
-          messages:
-            this.#model?.mode === "configured"
-              ? this.#retainedMessages(this.#model.selectionId)
-              : [],
-          status: this.#chatStatus,
-        },
-        evaluation: this.#evaluationTurn?.evaluation ?? idleEvaluation,
-        // Advice belongs to the latest turn, but only while its evaluation is selected.
-        suggestions: (this.#evaluationTurn && this.#latestReviewTurn?.suggestions) ?? idleReview,
-        reviewProgress: this.#latestReviewTurn?.progress ?? null,
+        chat: { status: this.#chatStatus },
+        evaluation: evaluation
+          ? {
+              status: evaluation.status,
+              identity: evaluation.identity,
+              reportId: evaluation.report?.id ?? null,
+              sourceIdentity: evaluation.report?.sourceIdentity ?? null,
+            }
+          : null,
         reviewTurns: this.#reviewTurns,
         chatTurns: this.#chatTurns,
         execution: {
@@ -678,7 +711,6 @@ export class SessionRouter {
     };
     this.#review = review;
     if (kind === "evaluation") this.#evaluationTurn = turn;
-    this.#latestReviewTurn = turn;
     if (this.#reviewTurns.length === 40) this.#reviewTurns.shift();
     this.#reviewTurns.push(turn);
     let queue = Promise.resolve();
@@ -1386,7 +1418,7 @@ export class SessionRouter {
           break;
         }
         case "planning.fromPullRequest": {
-          const { id, text: instruction, url } = data;
+          const { id, url } = data;
           if (
             !/^https:\/\/github\.com\/(?!\.{1,2}\/)[\w.-]+\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d*\/?$/i.test(
               url,
@@ -1402,7 +1434,6 @@ export class SessionRouter {
             data.paths,
             data.workspaceIdentity,
           );
-          const materials = data.materials ?? "";
           this.#invalidate();
           this.#plan = undefined;
           this.#evaluationTurn = undefined;
@@ -1443,50 +1474,20 @@ export class SessionRouter {
               const identity = identityOf(snapshot.schema, snapshot);
               if (!identity.ok)
                 throw new WorkspaceRejection("Pull request source identity unavailable");
-              const plan = new PlanningSession(id, {
-                task: {
-                  schema: "lorelum.judge.task-contract/v1",
-                  id,
-                  taskClass: "code",
-                  text: instruction,
-                },
-                sources: [
-                  {
-                    id: "request",
-                    kind: "user",
-                    locator: "user",
-                    version: "1",
-                    content: instruction,
-                    status: "available",
-                  },
-                  {
-                    id: "pull-request",
-                    kind: "reference",
-                    locator: url,
-                    version: identity.identity,
-                    content: JSON.stringify(snapshot),
-                    status:
-                      snapshot.omitted.length ||
-                      snapshot.items.some((item) => !item.complete) ||
-                      snapshot.issues.length
-                        ? "truncated"
-                        : "available",
-                  },
-                  ...(materials
-                    ? [
-                        {
-                          id: "material",
-                          kind: "reference" as const,
-                          locator: "local-user-material",
-                          version: "1",
-                          content: materials,
-                          status: "available" as const,
-                        },
-                      ]
-                    : []),
-                  ...(projectSource ? [projectSource] : []),
-                ],
+              const inputs = planningInputs(data, projectSource, {
+                id: "pull-request",
+                kind: "reference",
+                locator: url,
+                version: identity.identity,
+                content: JSON.stringify(snapshot),
+                status:
+                  snapshot.omitted.length ||
+                  snapshot.items.some((item) => !item.complete) ||
+                  snapshot.issues.length
+                    ? "truncated"
+                    : "available",
               });
+              const plan = new PlanningSession(id, inputs);
               this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
             }
           } finally {
@@ -1518,7 +1519,7 @@ export class SessionRouter {
             throw new WorkspaceRejection(
               "Evaluation identity does not match the current planning source",
             );
-          const suggestions = this.#latestReviewTurn?.suggestions;
+          const suggestions = this.#reviewTurns.at(-1)?.suggestions;
           const linkedAdvice =
             suggestions?.report &&
             (suggestions.status === "completed" || suggestions.status === "partial") &&
@@ -1529,87 +1530,54 @@ export class SessionRouter {
             data.paths,
             data.workspaceIdentity,
           );
-          const conversation = data.conversation ?? "";
-          const materials = data.materials ?? "";
-          const plan = new PlanningSession(id, {
-            task: {
-              schema: "lorelum.judge.task-contract/v1",
-              id,
-              taskClass: "code",
-              text: instruction,
+          const inputs = planningInputs(
+            data,
+            projectSource,
+            {
+              id: "evaluation",
+              kind: "reference",
+              locator: `evaluation:${report.id}`,
+              version: report.sourceIdentity,
+              content: JSON.stringify({
+                status: report.status,
+                request: report.request,
+                source: report.source,
+                result: report.result,
+                issues: report.issues,
+                limitations: report.limitations,
+              }),
+              status:
+                report.source.omitted.length > 0 ||
+                report.source.items.some((item) => !item.complete)
+                  ? "truncated"
+                  : "available",
             },
-            sources: [
-              {
-                id: "request",
-                kind: "user",
-                locator: "user",
-                version: "1",
-                content: instruction,
-                status: "available",
-              },
-              {
-                id: "evaluation",
-                kind: "reference",
-                locator: `evaluation:${report.id}`,
-                version: report.sourceIdentity,
-                content: JSON.stringify({
-                  status: report.status,
-                  request: report.request,
-                  source: report.source,
-                  result: report.result,
-                  issues: report.issues,
-                  limitations: report.limitations,
-                }),
-                status:
-                  report.source.omitted.length > 0 ||
-                  report.source.items.some((item) => !item.complete)
-                    ? "truncated"
-                    : "available",
-              },
-              ...(linkedAdvice
-                ? [
-                    {
-                      id: "suggestions",
-                      kind: "reference" as const,
-                      locator: "evaluation-suggestions",
-                      version: linkedAdvice.evaluationIdentity,
-                      content: JSON.stringify({
-                        status: linkedAdvice.status,
-                        result: linkedAdvice.result,
-                        gaps: linkedAdvice.gaps,
-                        limitations: linkedAdvice.limitations,
-                      }),
-                      status: "available" as const,
-                    },
-                  ]
-                : []),
-              ...(materials
-                ? [
-                    {
-                      id: "material",
-                      kind: "reference" as const,
-                      locator: "local-user-material",
-                      version: "1",
-                      content: materials,
-                      status: "available" as const,
-                    },
-                  ]
-                : []),
-              ...(projectSource ? [projectSource] : []),
-              ...(conversation
-                ? [
-                    {
-                      id: "conversation",
-                      kind: "reference" as const,
-                      locator: "visible-conversation",
-                      version: "1",
-                      content: conversation,
-                      status: "available" as const,
-                    },
-                  ]
-                : []),
-            ],
-          });
+            linkedAdvice
+              ? {
+                  id: "suggestions",
+                  kind: "reference",
+                  locator: "evaluation-suggestions",
+                  version: linkedAdvice.evaluationIdentity,
+                  content: JSON.stringify({
+                    status: linkedAdvice.status,
+                    result: linkedAdvice.result,
+                    gaps: linkedAdvice.gaps,
+                    limitations: linkedAdvice.limitations,
+                  }),
+                  status: "available",
+                }
+              : undefined,
+          );
+          if (data.conversation)
+            inputs.sources.push({
+              id: "conversation",
+              kind: "reference",
+              locator: "visible-conversation",
+              version: "1",
+              content: data.conversation,
+              status: "available",
+            });
+          const plan = new PlanningSession(id, inputs);
           this.#invalidate();
           this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
           this.#emit("planning", "result", "created");
@@ -1789,11 +1757,6 @@ export class SessionRouter {
           this.#invalidateChat();
           this.#disclosure = undefined;
           this.#emit("planning", "authorization", "denied");
-          break;
-        }
-        case "planning.revokeDisclosure": {
-          this.#invalidate();
-          this.#emit("disclosure", "authorization", "denied");
           break;
         }
         case "execution.propose": {

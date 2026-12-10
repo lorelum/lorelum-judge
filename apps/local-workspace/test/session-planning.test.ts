@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { validateWorkflowSessionEvent } from "@lorelum/judge-protocol";
 import { SessionRouter } from "../src/session.js";
 import type { ActionResult } from "../src/workspace-contract.js";
@@ -8,6 +7,7 @@ import {
   call,
   createPlan,
   planRef,
+  pullRequestRoutes,
   required,
   sources,
   task,
@@ -190,41 +190,7 @@ test("a dismissed or invalid proposal can be retried; resolving one displayed co
 
 test("planning from a pull request binds the actual verified source without sending it to the model", async () => {
   const originalFetch = globalThis.fetch;
-  const base = "a".repeat(40);
-  const head = "b".repeat(40);
-  const merge = "c".repeat(40);
-  const blob = (content: string) => {
-    const bytes = Buffer.from(content);
-    return {
-      sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
-      size: bytes.length,
-      encoding: "base64",
-      content: bytes.toString("base64"),
-    };
-  };
-  const old = blob("export const value = 0;\n");
-  const current = blob("export const value = 1;\n");
-  const pull = {
-    title: "Change",
-    body: "",
-    base: { sha: base, repo: { full_name: "up/project" } },
-    head: { sha: head, repo: { full_name: "up/project" } },
-  };
-  const tree = (item: typeof old) => ({
-    tree: [{ path: "a.ts", type: "blob", mode: "100644", sha: item.sha, size: item.size }],
-    truncated: false,
-  });
-  const routes: Record<string, unknown> = {
-    "/repos/up/project/pulls/3": pull,
-    [`/repos/up/project/compare/${base}...${head}`]: { merge_base_commit: { sha: merge } },
-    [`/repos/up/project/git/trees/${merge}?recursive=1`]: tree(old),
-    [`/repos/up/project/git/trees/${head}?recursive=1`]: tree(current),
-    [`/repos/up/project/git/blobs/${old.sha}`]: old,
-    [`/repos/up/project/git/blobs/${current.sha}`]: current,
-    "/repos/up/project/issues/3/comments?per_page=100&page=1": [],
-    "/repos/up/project/pulls/3/reviews?per_page=100&page=1": [],
-    "/repos/up/project/pulls/3/comments?per_page=100&page=1": [],
-  };
+  const routes = pullRequestRoutes();
   let requests = 0;
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
@@ -250,6 +216,7 @@ test("planning from a pull request binds the actual verified source without send
     expect(created.ok).toBe(true);
     const preview = await call(session, "planning.preview", {
       identity: required(created.state.planningSessionIdentity, "planning session identity"),
+      instructions: "Keep scope to the changed declaration.",
     });
     const source = preview.state.disclosure?.request.sources.find(
       (item) => item.id === "pull-request",
@@ -261,7 +228,20 @@ test("planning from a pull request binds the actual verified source without send
     expect(preview.state.disclosure?.request.sources.some((item) => item.id === "evaluation")).toBe(
       false,
     );
-    expect(preview.state.disclosure?.authorized).toBe(false);
+    expect(preview.state.disclosure).toMatchObject({
+      authorized: false,
+      request: { instructions: "Keep scope to the changed declaration." },
+    });
+    const unapproved = await call(
+      session,
+      "planning.generate",
+      approvalFor(preview.state.disclosure!.identity),
+    );
+    expect(unapproved).toMatchObject({
+      ok: false,
+      error: { message: "Explicit authorization of this disclosure is required" },
+      state: { plan: null },
+    });
     expect(requests).toBe(0);
     delete routes["/repos/up/project/pulls/3"];
     const failed = await call(session, "planning.fromPullRequest", {

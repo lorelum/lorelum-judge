@@ -1,4 +1,3 @@
-import type { CodeEvaluationReport } from "@lorelum/judge-protocol";
 import type { ModelRequest } from "@lorelum/judge-runtime";
 import { WorkspaceRejection, type WorkspaceState } from "./workspace-contract.js";
 
@@ -107,9 +106,8 @@ export function secretMask(secrets: ReadonlySet<string>): (value: string) => str
   };
 }
 
-/** The router supplies only serializable views, not capabilities. Clone once, including shared
- * review/progress records. Field names belong to those views; only keys in opaque JSON or
- * dictionaries come from the user/model and need masking alongside their values. */
+/** The router supplies only serializable views, not capabilities. Field names belong to those
+ * views; only keys in opaque JSON or dictionaries need masking alongside their values. */
 export function projectWorkspaceState(
   view: WorkspaceState,
   secrets: ReadonlySet<string>,
@@ -120,14 +118,12 @@ export function projectWorkspaceState(
   const mark = (value: unknown) => {
     if (value !== null && typeof value === "object") opaque.add(value);
   };
-  const markEvaluation = (report: CodeEvaluationReport | null | undefined) => {
-    const execution = report?.execution;
-    if (!execution) return;
+  for (const turn of state.reviewTurns) {
+    const execution = turn.evaluation?.report?.execution;
+    if (!execution) continue;
     mark(execution.shownLines);
     for (const attempt of execution.attempts) mark(attempt.rawResult);
-  };
-  markEvaluation(state.evaluation.report);
-  for (const turn of state.reviewTurns) markEvaluation(turn.evaluation?.report);
+  }
   const verification = state.execution.verification?.review;
   mark(verification?.input.definition);
   mark(verification?.gate?.policy);
