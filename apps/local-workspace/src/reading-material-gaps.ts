@@ -196,9 +196,36 @@ function recordedRevisions(
   return byPath;
 }
 
+export type ChangeCoverage = { total: number; acquired: number; visible: number };
+
+export function coverageDiagnostic(coverage: ChangeCoverage | string): string {
+  if (typeof coverage === "string") return coverage;
+  return `固定 PR 共 ${coverage.total} 个变更路径；已完整采集 ${coverage.acquired} 个，正式模型输入完整展示 ${coverage.visible} 个（修改文件计入新旧两侧）。`;
+}
+
+export function staticReviewFooter(coverage?: ChangeCoverage | string): string {
+  if (typeof coverage === "string") {
+    // Older display-only snapshots retained this host sentence instead of the counters.
+    const counts =
+      /^固定 PR 共 (\d+) 个变更路径；已完整采集 (\d+) 个，正式模型输入完整展示 (\d+) 个（修改文件计入新旧两侧）。$/.exec(
+        coverage,
+      );
+    coverage = counts
+      ? { total: Number(counts[1]), acquired: Number(counts[2]), visible: Number(counts[3]) }
+      : undefined;
+  }
+  if (!coverage || !coverage.total) return "本次仅静态阅读，未运行代码或测试。";
+  const { visible, total } = coverage;
+  const reach =
+    visible === total
+      ? `已覆盖全部 ${total} 个变更文件`
+      : `${total} 个变更文件中完整覆盖 ${visible} 个`;
+  return `本次仅静态阅读（${reach}，未运行代码或测试）。`;
+}
+
 /** Count paths, not blobs, repetitions, or model-selected fragments. A modified
  * path needs both pinned versions; a supplemental model is not the formal review. */
-export function changeCoverage(report: CodeEvaluationReport): string | undefined {
+export function changeCoverage(report: CodeEvaluationReport): ChangeCoverage | undefined {
   const [pin] = report.source.comparisons;
   if (
     !pin ||
@@ -229,7 +256,7 @@ export function changeCoverage(report: CodeEvaluationReport): string | undefined
     acquired++;
     if (required.every((v) => v?.shown.length && !missing(v.shown, v.last).length)) visible++;
   }
-  return `固定 PR 共 ${pin.changedPathCount} 个变更路径；已完整采集 ${acquired} 个，正式模型输入完整展示 ${visible} 个（修改文件计入新旧两侧）。`;
+  return { total: pin.changedPathCount, acquired, visible };
 }
 
 /** The recorded limits of the review, not a conclusion about code or a request to its author. */

@@ -236,11 +236,9 @@ test("whole-PR coverage counts a modified path only when both fixed sides reach 
   expect(changeCoverage(record)).toBeUndefined();
   record.source.comparisons = [{ ...pin, changedPathCount: 4 }];
   // Fourth changed path was never acquired; a complete head and a context file cannot fill it.
-  expect(changeCoverage(record)).toContain(
-    "共 4 个变更路径；已完整采集 3 个，正式模型输入完整展示 2 个",
-  );
+  expect(changeCoverage(record)).toEqual({ total: 4, acquired: 3, visible: 2 });
   record.execution!.attempts[0]!.evidenceBundle!.items[1] = projected("old", "rendered");
-  expect(changeCoverage(record)).toContain("正式模型输入完整展示 3 个");
+  expect(changeCoverage(record)).toEqual({ total: 4, acquired: 3, visible: 3 });
 });
 
 test("the host replays the instrument's actual prefix and intersects it with selected lines", () => {

@@ -150,9 +150,11 @@ test("a normal PR paste uses only matching public source, the new request and th
     const original = await paste(live, "OLD PRIVATE REQUEST");
     const report = original.reviewTurns.at(-1)!.evaluation!.report!;
     expect(report.result?.summary[0]?.text).toBe(answer);
-    expect(original.reviewTurns.at(-1)!.evaluation?.changeCoverage).toContain(
-      "共 1 个变更路径；已完整采集 1 个，正式模型输入完整展示 1 个",
-    );
+    expect(original.reviewTurns.at(-1)!.evaluation?.changeCoverage).toEqual({
+      total: 1,
+      acquired: 1,
+      visible: 1,
+    });
     expect(original.reviewTurns.at(-1)!.evaluation).toMatchObject({ bodyFormat: "action-brief" });
     const identity = codeEvaluationReportIdentity(report);
     if (!identity.ok) throw new Error("Invalid test report");

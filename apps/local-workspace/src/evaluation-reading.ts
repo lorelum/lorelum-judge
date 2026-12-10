@@ -1,6 +1,15 @@
 import type { CodeEvaluationReport, CodeProblem } from "@lorelum/judge-protocol";
+import { authorAction } from "./reading-author-actions.js";
 import { renderFinding } from "./reading-finding.js";
-import { concreteMaterialGaps, identifiers, mentioned } from "./reading-material-gaps.js";
+import {
+  type ChangeCoverage,
+  changeCoverage,
+  concreteMaterialGaps,
+  identifiers,
+  mentioned,
+  staticReviewFooter,
+} from "./reading-material-gaps.js";
+import { verdictConcern } from "./reading-verdict-concern.js";
 import {
   hasEvaluationMismatch,
   invalidEvaluationMessage,
@@ -64,6 +73,17 @@ function findingParagraphs(result: Result, sources: Sources) {
 type Pending = Result["pending"][number];
 const unresolved = (v: Result["verdicts"][number]) =>
   v.verdict === "unknown" || v.verdict === "insufficient";
+
+// A platform experiment and an unread test file are different next actions.
+function runtimeGap(p: Pending): boolean {
+  if (p.kind !== "coverage" || p.read) return false;
+  const text = `${p.question}\n${p.reason}`;
+  if (/未(?:读|展示|提供)|未取得|\b(?:unread|not (?:shown|read|provided))\b/i.test(text))
+    return false;
+  return /实测|运行时覆盖|未(?:运行|执行|验证)|(?:测试|验证)(?:尚未|未|没有)覆盖|(?:需要|需在|尚未在).{0,24}(?:运行|复现|验证)|\b(?:runtime validation|not (?:run|exercised|tested)|untested|reproduc(?:e|tion))\b/i.test(
+    text,
+  );
+}
 
 // A missing file is not a blocker. For historical records without a mandatory
 // criterion, require the reviewer to have recorded both a premise and a consequence.
@@ -138,7 +158,10 @@ function checkText(
 }
 
 /** Reader text for the stored report, independent of the formal renderer and of live session state. */
-export function readEvaluation(report: CodeEvaluationReport): { summary: string; details: string } {
+export function readEvaluation(
+  report: CodeEvaluationReport,
+  coverage?: ChangeCoverage | string,
+): { summary: string; details: string } {
   const result = report.result;
   const stopped =
     report.status === "cancelled"
@@ -179,6 +202,9 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   const priorities = new Map<string, Set<string>>();
   const review = new Map<string, Set<string>>();
   const author = new Map<string, Set<string>>();
+  const runtime = new Map<string, Set<string>>();
+  const contract = new Map<string, Set<string>>();
+  const deferred = new Set<string>();
   const used = new Set(
     result.problems.flatMap((p) =>
       [p.title, p.condition, p.impact, p.rationale].map((s) => s.trim()),
@@ -195,7 +221,24 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
         /^(?:需要作者确认|作者决定|作者需确认|author decision|required author decision)\s*[：:]/im.test(
           `${q}\n${why}`,
         ));
-    const group = authorDecision ? author : decisionGap(p, report, sources) ? priorities : review;
+    const action = authorDecision && !stopped ? authorAction(p, changes, sources) : undefined;
+    if (action?.kind === "contract") {
+      const actions = contract.get(action.problemId) ?? new Set<string>();
+      actions.add(action.action);
+      contract.set(action.problemId, actions);
+      continue;
+    }
+    if (action?.kind === "scope") {
+      deferred.add(action.action);
+      continue;
+    }
+    const group = authorDecision
+      ? author
+      : runtimeGap(p)
+        ? runtime
+        : decisionGap(p, report, sources)
+          ? priorities
+          : review;
     const reasons = group.get(q) ?? new Set<string>();
     if (why && why !== q) reasons.add(why);
     if (p.read) {
@@ -249,13 +292,9 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       if (v.verdict === "weak" || v.verdict === "unmet" || v.verdict === "worse") {
         concerns.add(reason);
       } else {
-        // An adequate verdict may explicitly qualify a positive observation. Keep the
-        // recorded trade-off together with its uncertainty; never infer a defect from it.
-        const contrast = /[；;，,。]\s*(?:但(?:是)?|然而|不过|\bbut\b|\bhowever\b)[，,]?\s*/i.exec(
-          reason,
-        );
-        if (contrast) {
-          concerns.add(reason.slice(contrast.index + contrast[0].length));
+        const concern = verdictConcern(reason);
+        if (concern) {
+          concerns.add(concern);
         } else {
           const statedQuestions = reason
             .split(/[；;]/)
@@ -281,16 +320,23 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     else if (basis === "material") observations.add(text);
   }
 
-  const major = changes.filter((p) => p.severity !== "low");
-  const minor = changes.filter((p) => p.severity === "low");
-  const high = major.some((p) => p.severity === "high");
+  const remaining = changes.filter((p) => !contract.has(p.id));
+  const major = remaining.filter((p) => p.severity !== "low");
+  const minor = remaining.filter((p) => p.severity === "low");
+  const high = changes.some((p) => p.severity === "high");
   const limited =
     report.status !== "completed" || !!scope || pending.length || result.verdicts.some(unresolved);
   let decision: string;
   if (stopped) decision = `${stopped}以下仅是停止前取得的观察。`;
   else if (comparison && priorities.size) decision = "暂不建议合并，先核实下列风险。";
   else if (comparison && high) decision = "暂不建议合并，先处理已定位的高优先级问题。";
-  else if (priorities.size || checks.length) decision = "建议补审后再作判断。";
+  else if (comparison && contract.size) {
+    const steps = ["确认契约并对齐实现与测试"];
+    if (checks.length) steps.push("核实尚缺的依据");
+    if (runtime.size) steps.push("补做运行验证");
+    decision = `建议先${steps.join("，")}，再合并。`;
+  } else if (priorities.size || checks.length) decision = "建议补审后再作判断。";
+  else if (comparison && runtime.size) decision = "建议先验证下列运行条件，再决定是否合并。";
   else if (changes.length)
     decision = major.length ? "建议先处理以下问题。" : "已定位的问题优先级较低。";
   else if (limited || references.length) decision = "结论限于已检查的材料。";
@@ -319,9 +365,17 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   const describe = (p: CodeProblem) =>
     renderFinding(p, sources, comparison, paragraphs?.get(p.id) ?? undefined);
   const details: string[] = [];
-  if (!priorities.size && !major.length && !concerns.size && checks.length)
+  if (!priorities.size && !major.length && !contract.size && !concerns.size && checks.length)
     summary.push(`审查方还需核实：${checks.shift()}`);
+  if (contract.size) {
+    const findings = changes.flatMap((p) => {
+      const actions = contract.get(p.id);
+      return actions ? [[describe(p), ...actions].join("\n")] : [];
+    });
+    summary.push(section("需要确认或修复", findings));
+  }
   if (major.length) summary.push(section("建议处理", major.map(describe)));
+  if (runtime.size) summary.push(section("需要运行验证", entries(runtime)));
   if (concerns.size) summary.push(section("需要关注", concerns));
   if (minor.length) {
     const compact = !!(major.length || priorities.size || concerns.size);
@@ -356,11 +410,14 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     freshness = "来源已变化，结论只对应当时检查的版本。";
   else if (report.issues.some((issue) => issue.code === "verification_unavailable"))
     freshness = "未能确认当前版本是否仍与审查时一致。";
-  const scopeLine = `${[...scopeNotes].join("")}${scope}${freshness}本次仅静态阅读，未运行代码或测试。`;
-  if (priorities.size && (scope || scopeNotes.size)) summary.splice(2, 0, scopeLine);
-  else summary.push(scopeLine);
+  const scopeLine = `${[...scopeNotes].join("")}${scope}${freshness}`;
+  if (scopeLine) {
+    if (priorities.size && (scope || scopeNotes.size)) summary.splice(2, 0, scopeLine);
+    else summary.push(scopeLine);
+  }
   details.push(section("还需核实", checks));
   details.push(section("需要作者决定的事项", entries(author)));
+  details.push(section("范围建议", deferred));
   details.push(section("其他问题（与本次改动的关系见归因）", other.map(describe)));
   details.push(section("有待独立核实的发现", references.map(describe)));
   details.push(section("引用了意见或要求，尚待独立核实", reported));
@@ -386,6 +443,8 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       }),
     ),
   );
+  const footer = staticReviewFooter(coverage ?? changeCoverage(report));
+  (details.some(Boolean) ? details : summary).push(footer);
   return {
     summary: summary
       .map((line) => (line === quoteLine ? line : authorRevisions(report, line)))

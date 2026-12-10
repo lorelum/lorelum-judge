@@ -3,6 +3,7 @@ import { Button } from "@lorelum/lumen-ui/components/button";
 import { Message } from "@lorelum/lumen-ui/pro/message";
 import { memo, useEffect, useMemo, useState } from "react";
 import { readEvaluation } from "./evaluation-reading.js";
+import { staticReviewFooter } from "./reading-material-gaps.js";
 import { readObservations } from "./reading-observations.js";
 import { reviewDiagnostic } from "./review-diagnostic.js";
 import { readReviewInput } from "./review-input.js";
@@ -47,7 +48,7 @@ function readAnalysis(
           ? readObservations(result.observations, result.issues, result.materialGaps)
           : invalidEvaluationMessage,
     };
-  if (report?.result) return readEvaluation(report);
+  if (report?.result) return readEvaluation(report, result.changeCoverage);
   const issues = (result.issues ?? []).map((issue) => issue.message);
   const status = `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
   if (kind === "evaluation") {
@@ -140,9 +141,11 @@ function AnalysisReply({
   } = useMemo(() => readAnalysis(kind, result, progress), [kind, result, progress]);
   const summary = [
     reading,
-    result.changeCoverage,
     savedPullHead && !(kind === "evaluation" && result.report?.result)
       ? `本轮使用已保存的 PR 版本 ${savedPullHead.slice(0, 8)}，GitHub 当前版本未核验。`
+      : "",
+    hideReport && !result.report && !result.text && result.observations?.length
+      ? staticReviewFooter(result.changeCoverage)
       : "",
   ]
     .filter(Boolean)

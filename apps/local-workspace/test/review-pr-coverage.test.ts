@@ -104,9 +104,7 @@ test("an ordinary PR send shows every changed side even past the old file and pr
       await nextState(session, (s) => s.evaluation?.status !== "running")
     ).reviewTurns.at(-1)!;
     expect(shown.sort()).toEqual(paths.flatMap((p) => sides.map((s) => `${p}:${s}`)).sort());
-    expect(turn.evaluation?.changeCoverage).toContain(
-      "共 40 个变更路径；已完整采集 40 个，正式模型输入完整展示 40 个",
-    );
+    expect(turn.evaluation?.changeCoverage).toEqual({ total: 40, acquired: 40, visible: 40 });
   } finally {
     globalThis.fetch = original;
     await session.close();

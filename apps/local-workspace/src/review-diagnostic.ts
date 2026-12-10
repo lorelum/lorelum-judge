@@ -1,4 +1,4 @@
-import { concreteMaterialGaps } from "./reading-material-gaps.js";
+import { concreteMaterialGaps, coverageDiagnostic } from "./reading-material-gaps.js";
 import { isReviewFailureCode, reviewFieldPath } from "./review-trace.js";
 import { hasEvaluationMismatch } from "./review-validity.js";
 import type { AnalysisKind, AnalysisResult } from "./workspace-contract.js";
@@ -79,7 +79,7 @@ export function reviewDiagnostic(kind: AnalysisKind, result: AnalysisResult): st
       details.add(`第 ${index + 1} 次正式评价：${(ms / 1000).toFixed(1)} 秒（${attempt.status}）`);
   }
   if (kind === "evaluation") {
-    if (result.changeCoverage) details.add(result.changeCoverage);
+    if (result.changeCoverage) details.add(coverageDiagnostic(result.changeCoverage));
     if (hasEvaluationMismatch(evaluation, result.issues)) {
       const retained = !report && !result.text ? result.observations?.length : 0;
       details.add(

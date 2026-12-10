@@ -134,6 +134,74 @@ function verdict(
   };
 }
 
+test("a linked contract choice changes the lead and accompanies the finding, not an unrelated release decision", () => {
+  const problem = {
+    ...mismatch,
+    title: "lookupEntry 对空记录抛错而不按约定返回 fallbackEntry",
+    condition: "记录没有 payload 时。",
+    impact: "lookupEntry 拒绝本应返回 fallbackEntry 的请求。",
+    rationale: "现有测试断言抛错，与 spec 的返回约定相反。",
+  };
+  const decision = {
+    id: "choice",
+    criterionId: problem.criterionId,
+    kind: "author" as const,
+    question: "lookupEntry 对空记录应按 spec 返回 fallbackEntry，还是继续抛错？",
+    reason: "现有实现和测试选择抛错，需决定是修 lookupEntry 还是改契约与测试。",
+    evidenceIds: problem.evidenceIds,
+  };
+  const independent = {
+    ...decision,
+    id: "release",
+    question: "中间迁移是否已在生产运行？",
+    reason: "已经发布的迁移必须保留。",
+  };
+  const runtime = {
+    ...pendingRanking,
+    kind: "coverage" as const,
+    question: "Windows 上覆盖文件能否成功？",
+    reason: "现有测试没有覆盖该交错。",
+  };
+  const { summary, details } = readEvaluation(
+    stored({ problems: [problem], pending: [decision, independent, runtime] }),
+  );
+  const lead = summary.split("\n")[0]!;
+  expect(lead).toContain("契约");
+  expect(lead).toContain("运行验证");
+  expect(lead).not.toContain("补审");
+  expect(summary).toContain(`需要确认或修复\n• 本次改动引入：${problem.title}`);
+  expect(summary).toContain(problem.impact);
+  expect(summary).not.toContain("低优先级");
+  expect(details).toContain(independent.question);
+  expect(details).not.toContain("lookupEntry");
+});
+
+test("a runtime-only gap calls for verification, not another source review; copy ends with the static scope", () => {
+  const platform = {
+    ...pendingRanking,
+    kind: "coverage" as const,
+    question: "有打开的数据库句柄时，Windows 上能否替换文件？",
+    reason: "现有测试没有覆盖该交错；若替换被拒绝，发布会失败。",
+  };
+  const report = stored({ pending: [platform] });
+  const legacy =
+    "固定 PR 共 62 个变更路径；已完整采集 62 个，正式模型输入完整展示 62 个（修改文件计入新旧两侧）。";
+  const { summary, details } = readEvaluation(report, legacy);
+  const text = [summary, details].filter(Boolean).join("\n\n");
+  expect(text.split("\n")[0]).toContain("验证");
+  expect(text).toContain(`需要运行验证\n• ${platform.question}`);
+  expect(text).not.toMatch(/建议补审|固定 PR|正式模型输入/);
+  expect(text.endsWith("本次仅静态阅读（已覆盖全部 62 个变更文件，未运行代码或测试）。")).toBe(
+    true,
+  );
+  // Seeing every changed file does not mean an external caller was reviewed.
+  report.result!.pending = [{ ...platform, reason: "未读取外部调用方，现有测试没有覆盖该交错。" }];
+  const incomplete = readEvaluation(report, { total: 62, acquired: 62, visible: 54 });
+  expect(incomplete.summary.split("\n")[0]).toContain("补审");
+  expect(incomplete.summary + incomplete.details).toContain("完整覆盖 54 个");
+  expect(incomplete.summary + incomplete.details).not.toContain("已覆盖全部");
+});
+
 test("historical results lead with the limits of the review and relevant missing revisions", () => {
   const record = stored({
     problems: [mismatch],
@@ -208,7 +276,7 @@ test("historical results lead with the limits of the review and relevant missing
     expect(scope).toContain(name);
   expect(details).toContain("规格和协议");
   expect(scope).not.toContain("reader.test.ts");
-  expect(scope).toContain("未运行代码或测试");
+  expect(details.endsWith("本次仅静态阅读，未运行代码或测试。")).toBe(true);
   expect(summary).toContain(mismatch.condition);
   expect(summary).toContain("design.md:55–63");
   expect(details).toContain(pendingRanking.question);
@@ -429,7 +497,7 @@ test("a completed static review retains supported observations, not approval or 
   report.status = "completed";
   const { summary, details } = readEvaluation(report);
   expect(summary).toContain("序列化只输出声明的字段");
-  expect(summary).toContain("未运行代码或测试");
+  expect(details.endsWith("本次仅静态阅读，未运行代码或测试。")).toBe(true);
   expect(summary + details).not.toMatch(/负载测试|建议批准|可以合并/);
   expect(details).toContain("只有传入旧格式时才适用");
 });

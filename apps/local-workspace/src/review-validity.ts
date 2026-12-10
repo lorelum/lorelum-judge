@@ -1,4 +1,5 @@
 import type { CodeEvaluationReport } from "@lorelum/judge-protocol";
+import type { ChangeCoverage } from "./reading-material-gaps.js";
 
 type ReviewIssue = { code: string; message: string; path?: string };
 export type ReviewObservation = {
@@ -18,7 +19,7 @@ export type ReviewState<T = unknown> = {
   observations?: ReviewObservation[];
   /** Collection/projection facts retained before discarding an unusable formal report. */
   materialGaps?: string;
-  changeCoverage?: string;
+  changeCoverage?: ChangeCoverage | string;
   issues: readonly ReviewIssue[] | null;
 };
 
