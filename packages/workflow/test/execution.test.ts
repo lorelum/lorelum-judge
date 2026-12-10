@@ -524,6 +524,58 @@ linux("execution deadlines", () => {
     };
   }
 
+  test("preserves a partial independent review and fails the execution", async () => {
+    const { session, permission } = await fixture();
+    let calls = 0;
+    const model: ModelPort = {
+      async generate() {
+        if (++calls === 1) return { kind: "structured", value: { type: "done" } };
+        if (calls === 2) {
+          const verdict = {
+            schema: "lorelum.judge.verdict/v1",
+            criterionId: "c",
+            verdict: "met",
+            evidenceIds: [workflowCheckEvidenceId("check")],
+          };
+          return { kind: "message", content: JSON.stringify({ verdicts: [verdict] }) };
+        }
+        throw new Error("provider unavailable");
+      },
+    };
+    const verification = llmReview(model);
+    const repeated = {
+      ...verification,
+      review: {
+        ...verification.review,
+        input: { ...verification.review.input, repetitions: 2 },
+      },
+    };
+    const proposal = session.propose(
+      {
+        ...permission,
+        limits: { ...permission.limits, modelCalls: 3 },
+        verificationIdentity: verificationIdentity(repeated),
+      },
+      repeated,
+    );
+    session.authorize(proposal.identity, model, "decision:partial");
+    const result = await session.implement({
+      model,
+      signal: new AbortController().signal,
+      runId: "partial",
+      sandbox: {
+        async run() {
+          return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+        },
+      },
+    });
+    copy = result.workspaceRoot;
+    expect(result.evidence?.review).toMatchObject({ ok: true, value: { completeness: "partial" } });
+    expect(result.status).toBe("failed");
+    expect(result.records?.execution.status).toBe("failed");
+    expect(result.evidence?.enforcement).toBe("ineligible");
+  });
+
   test.each([false, true])("settles review before cleanup (rejects: %s)", async (rejectCleanup) => {
     const { session, permission } = await fixture();
     const model = actionModel({ type: "done" });

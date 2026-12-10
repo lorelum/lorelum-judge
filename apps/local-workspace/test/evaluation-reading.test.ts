@@ -255,6 +255,31 @@ test("comparison attribution takes precedence over severity and preserves indepe
   expect(onlyPrior.details).toContain("改动前已存在：旧问题");
 });
 
+test("same headline and location retain each finding's recorded reason and supporting source", () => {
+  const issue = {
+    ...mismatch,
+    locations: [{ itemId: "design", startLine: 55, endLine: 63 }],
+  };
+  const first = {
+    ...issue,
+    rationale: "成功分支解析了旧字段。",
+    evidenceIds: ["design", "harness"],
+  };
+  const second = {
+    ...issue,
+    id: "different-branch",
+    rationale: "失败分支比较了旧枚举。",
+    evidenceIds: ["design", "protocol"],
+  };
+  const { summary } = readEvaluation(stored({ problems: [first, second] }));
+  const findings = summary.split(`• 本次改动引入：${mismatch.title}`);
+  expect(findings).toHaveLength(3);
+  expect(findings[1]).toContain(first.rationale);
+  expect(findings[1]).toContain("semantic-retrieval-benchmark-harness.md");
+  expect(findings[2]).toContain(second.rationale);
+  expect(findings[2]).toContain("semantic-retrieval-protocol.ts");
+});
+
 test("a verdict without a separate finding retains its basis, including uncertainty", () => {
   const evidence = "已读到的分支返回空列表，但没有调用方约定可供核对。";
   const record = stored({ verdicts: [verdict("behavior", "weak", evidence)] });
@@ -360,6 +385,39 @@ test("a completed static review retains supported observations, not approval or 
   expect(summary).toContain("未运行代码或测试");
   expect(summary + details).not.toMatch(/负载测试|建议批准|可以合并/);
   expect(details).toContain("只有传入旧格式时才适用");
+});
+
+test("opinions and mixed citations stay qualified in both summaries and criterion verdicts", () => {
+  const material = "协议声明了输入字段。";
+  const comment = "压测全部通过。";
+  const mixed = "重试分支已经过线上验证。";
+  const concern = "吞吐量下降了一半。";
+  const requirement = "所有部署都开启了限流。";
+  const report = stored({
+    summary: [
+      { text: comment, problemIds: [], criterionIds: [], evidenceIds: ["comment"] },
+      { text: mixed, problemIds: [], criterionIds: [], evidenceIds: ["protocol", "comment"] },
+      { text: material, problemIds: [], criterionIds: [], evidenceIds: ["protocol"] },
+    ],
+    verdicts: [
+      { ...verdict("capacity", "weak", concern), evidenceIds: ["comment", "protocol"] },
+      { ...verdict("configuration", "met", requirement), evidenceIds: ["request"] },
+      { ...verdict("load", "strong", comment), evidenceIds: ["comment"] },
+    ],
+  });
+  report.status = "completed";
+  report.source.items.push(
+    { ...source("comment", "PR#issuecomment-42"), role: "opinion" },
+    { ...source("request", "PR#description"), role: "requirement" },
+  );
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain(`材料中可见：${material}`);
+  const [observations, qualified] = details.split("引用了意见或要求，尚待独立核实\n");
+  for (const claim of [comment, mixed, concern, requirement]) {
+    expect(summary).not.toContain(claim);
+    expect(observations).not.toContain(claim);
+    expect(qualified).toContain(`• ${claim}`);
+  }
 });
 
 test("a partial status, a historical omission or an uncited question is not approval advice", () => {
@@ -495,6 +553,13 @@ test("preparation can recover the exact omitted revision as context", () => {
   };
   const { summary } = readEvaluation(report);
   expect(summary).not.toMatch(/未取得|reader\.ts（修改后）|建议批准/);
+  // The first omission was recovered. A later, unmentioned omission is still a real limit.
+  report.result!.pending = [];
+  report.source.omitted.push("src/remaining.ts");
+  report.source.comparisons[0]!.addedPaths = ["src/remaining.ts"];
+  const remaining = readEvaluation(report).summary;
+  expect(remaining).toContain("未取得的材料包括 remaining.ts（修改后）");
+  expect(remaining).not.toContain("reader.ts");
   report.source.items.find((s) => s.id === "recovered")!.version = "other";
   expect(readEvaluation(report).summary).toContain("reader.ts（修改后）");
 });

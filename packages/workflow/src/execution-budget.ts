@@ -2,6 +2,12 @@ import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 import type { ExecutionPermission, ExecutionUsage } from "./execution.js";
 import type { PlanningSession } from "./session.js";
 
+export class DisclosureDenied extends Error {
+  constructor() {
+    super("Model disclosure denied");
+  }
+}
+
 /** Per-run authority and metering shared by implementation actions and independent review. */
 export class ExecutionBudget {
   readonly usage: ExecutionUsage = {
@@ -79,6 +85,11 @@ export class ExecutionBudget {
   #timeout(message: string): void {
     this.#controller.abort(new DOMException(message, "TimeoutError"));
   }
+  denyModelCall(): never {
+    const reason = new DisclosureDenied();
+    this.#controller.abort(reason);
+    throw reason;
+  }
   readonly guard = (): void => this.#check(performance.now() - this.#startedAt);
   #check(elapsed: number): void {
     const permission = this.#permission;
@@ -101,7 +112,7 @@ export class ExecutionBudget {
     if (maxOutputBytes <= 0 || maxOutputBytes > this.remainingOutput)
       throw new Error("outputBytes budget exceeded");
   }
-  charge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
+  checkCharge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
     if (
       !Number.isSafeInteger(amount) ||
       amount < 0 ||
@@ -110,6 +121,9 @@ export class ExecutionBudget {
       this.#budgetFailure = new Error(`${key} budget exceeded`);
       throw this.#budgetFailure;
     }
+  }
+  charge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
+    this.checkCharge(key, amount);
     this.usage[key] += amount;
   }
   finish(): void {

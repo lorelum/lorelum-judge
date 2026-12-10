@@ -2,6 +2,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parse as parseTypeScript } from "@babel/parser";
+import { traverseFast } from "@babel/types";
 import { init, parse } from "es-module-lexer";
 
 await init;
@@ -116,9 +118,41 @@ function listTypeScriptFiles(directory: string): string[] {
 
 const tsxScanner = new Bun.Transpiler({ loader: "tsx" });
 
-function moduleSpecifiers(path: string): string[] {
+function tsxModuleSpecifiers(source: string): Set<string> {
+  // Scan syntax, not emitted JS: type imports and re-exports are boundaries too.
+  const ast = parseTypeScript(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
+  const specifiers = new Set<string>();
+  let scanRuntime = false;
+  traverseFast(ast, (node) => {
+    switch (node.type) {
+      case "ImportDeclaration":
+      case "ExportNamedDeclaration":
+      case "ExportAllDeclaration":
+      case "TSImportType":
+        if (node.source) specifiers.add(node.source.value);
+        break;
+      case "TSExternalModuleReference":
+        specifiers.add(node.expression.value);
+        break;
+      case "ImportExpression":
+        scanRuntime = true;
+        break;
+      case "Identifier":
+        if (node.name === "require") scanRuntime = true;
+        break;
+    }
+  });
+  // Leave dynamic imports and the distinction between CommonJS require and a
+  // locally bound identifier to Bun's existing runtime scanner.
+  if (scanRuntime) {
+    for (const entry of tsxScanner.scanImports(source)) specifiers.add(entry.path);
+  }
+  return specifiers;
+}
+
+function moduleSpecifiers(path: string): Iterable<string> {
   const source = readFileSync(path, "utf8");
-  if (path.endsWith(".tsx")) return tsxScanner.scanImports(source).map((entry) => entry.path);
+  if (path.endsWith(".tsx")) return tsxModuleSpecifiers(source);
   const [imports] = parse(source);
   return imports.flatMap((entry) => (entry.n === undefined ? [] : [entry.n]));
 }

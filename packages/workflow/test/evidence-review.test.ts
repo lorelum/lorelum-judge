@@ -467,14 +467,23 @@ describe("independent evidence review", () => {
       },
     };
     const options = input(sandbox);
+    const events: EvidenceLifecycleEvent[] = [];
     const result = await runEvidenceReview({
       ...options,
+      guard: () => {},
+      onEvent: (event) => events.push(event),
       checks: [check, { ...check, id: "other" }],
       authorize(stage) {
         if (stage === "after_check") throw new Error("revoked");
       },
     });
     expect(calls).toBe(1);
+    expect(events.at(-1)).toEqual({
+      kind: "check",
+      id: "test",
+      stage: "result",
+      status: "completed",
+    });
     expect(result.checks[1]?.result.status).toBe("not_started");
     expect(result.stopReason).toContain("revoked");
     expect(result.review).toBeNull();
@@ -536,12 +545,10 @@ describe("independent evidence review", () => {
       { kind: "check", id: "test", stage: "authorization", status: "allowed" },
       { kind: "check", id: "test", stage: "started", status: "started" },
       { kind: "check", id: "test", stage: "result", status: "completed" },
-      { kind: "check", id: "test", stage: "authorization", status: "allowed" },
       { kind: "review", id: "review", stage: "proposed", status: "proposed" },
       { kind: "review", id: "review", stage: "authorization", status: "allowed" },
       { kind: "review", id: "review", stage: "started", status: "started" },
       { kind: "review", id: "review", stage: "result", status: "completed" },
-      { kind: "review", id: "review", stage: "authorization", status: "allowed" },
     ]);
     expect(JSON.stringify(events)).not.toContain("secret");
   });

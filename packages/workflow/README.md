@@ -108,6 +108,8 @@ want the same validation issues before creating a session. On revision, the mode
 receives the full previous plan only when the task and source manifest still match
 and all carried conflict descriptions are still eligible for disclosure.
 
+**Migration from `grantModelDisclosure`:** that method was removed. Callers must preview each request, obtain approval for that preview, and pass the resulting single-use identity to `generate`. Existing callers that use the old method are not source-compatible.
+
 Before each model call, use `previewModelDisclosure(model, instructions?, config?, resolution?)`.
 Present the recipient, `preview.request.config` and `planningModelMessages(preview.request)`
 to the user. These are the exact system and user messages the port will receive. The

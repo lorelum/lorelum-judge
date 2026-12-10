@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { release, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -325,7 +326,7 @@ describe("local workspace session router", () => {
     expect(
       (await call(session, "execution.authorize", { identity: "fake", decisionRef: "user" })).ok,
     ).toBe(false);
-    expect((await call(session, "execution.run", {})).ok).toBe(false);
+    expect((await call(session, "execution.run", { identity: "fake" })).ok).toBe(false);
   });
 
   test("page configuration selects a real provider only after disclosure authorization", async () => {
@@ -1444,6 +1445,7 @@ describe("local workspace session router", () => {
   });
 
   test("binds selected planning paths to the discovered workspace and rejects excluded paths", async () => {
+    if (process.platform !== "linux") return;
     const root = await mkdtemp(join(tmpdir(), "planning-paths-"));
     const session = new SessionRouter();
     try {
@@ -1710,13 +1712,26 @@ linux("real workspace authorization", () => {
               raw: JSON.stringify(disclosure),
             });
             seen.push(disclosure.identity);
-            if (decision === "cancel") void call(session, "execution.cancel", {});
+            if (decision === "cancel")
+              void call(session, "execution.cancel", { identity: proposal.identity });
             else if (decision === "deny" || (decision === "allow" && seen.length > 1))
               void call(session, "execution.disclosure.deny", { identity: disclosure.identity });
             else if (decision === "allow")
               void call(session, "execution.disclosure.allow", { identity: disclosure.identity });
           });
-          await call(session, "execution.run", {});
+          const run = await call(session, "execution.run", { identity: proposal.identity });
+          if (decision === "expire") {
+            expect(run.state.execution).toMatchObject({
+              result: { workspaceRoot: null },
+              diffAvailable: true,
+            });
+            expect(
+              await call(session, "report.reveal", { allowFullCandidateDiff: true }),
+            ).toMatchObject({
+              ok: true,
+              state: { execution: { result: { report: { diff: expect.any(String) } } } },
+            });
+          }
           unsubscribe();
           expect(seen.length).toBeGreaterThan(0);
           if (decision === "allow") expect(seen).toHaveLength(2);
@@ -1825,7 +1840,9 @@ linux("real workspace authorization", () => {
       const proposal = await call(session, "execution.propose", proposalInput);
       expect(proposal.ok).toBe(true);
       const proposed = proposal.state.execution.proposal as { identity: string };
-      expect((await call(session, "execution.run", {})).ok).toBe(false);
+      expect((await call(session, "execution.run", { identity: proposed.identity })).ok).toBe(
+        false,
+      );
       expect(
         (
           await call(session, "execution.authorize", {
@@ -1843,7 +1860,9 @@ linux("real workspace authorization", () => {
       expect(reconfigured.state.execution.status).toBe("idle");
       expect(reconfigured.state.execution.proposal).toBeNull();
       expect(reconfigured.state.plan?.eligible).toBe(false);
-      expect((await call(session, "execution.run", {})).ok).toBe(false);
+      expect((await call(session, "execution.run", { identity: proposed.identity })).ok).toBe(
+        false,
+      );
       expect(reconfigured.state.workspace).toBeNull();
       const rediscovered = await call(session, "workspace.discover", {
         root,
@@ -1868,10 +1887,17 @@ linux("real workspace authorization", () => {
           })
         ).ok,
       ).toBe(true);
-      expect((await call(session, "execution.cancel", {})).state.execution.status).toBe(
-        "cancelled",
-      );
-      expect((await call(session, "execution.run", {})).ok).toBe(false);
+      const cancelled = await call(session, "execution.cancel", {
+        identity: restoredIdentity.identity,
+      });
+      expect(cancelled.state.execution.status).toBe("cancelled");
+      const repeated = await call(session, "execution.cancel", {
+        identity: restoredIdentity.identity,
+      });
+      expect(repeated).toMatchObject({ ok: false, state: { sequence: cancelled.state.sequence } });
+      expect(
+        (await call(session, "execution.run", { identity: restoredIdentity.identity })).ok,
+      ).toBe(false);
       const second = await call(session, "execution.propose", proposalInput);
       const nextProposal = second.state.execution.proposal as { identity: string };
       expect(
@@ -1882,6 +1908,17 @@ linux("real workspace authorization", () => {
           })
         ).ok,
       ).toBe(true);
+      for (const action of ["execution.run", "execution.cancel"]) {
+        for (const stale of [{ identity: restoredIdentity.identity }, {}]) {
+          expect(await call(session, action, stale)).toMatchObject({
+            ok: false,
+            error: { message: "Permission identity mismatch" },
+            state: {
+              execution: { status: "authorized", proposal: { identity: nextProposal.identity } },
+            },
+          });
+        }
+      }
       type CompletedState = {
         sequence: number;
         execution: {
@@ -1899,7 +1936,7 @@ linux("real workspace authorization", () => {
         if (event && typeof event === "object" && "stage" in event && event.stage === "terminal")
           terminalSnapshot = session.snapshot() as CompletedState;
       });
-      const completed = await call(session, "execution.run", {});
+      const completed = await call(session, "execution.run", { identity: nextProposal.identity });
       const final = completed.state as unknown as CompletedState;
       expect(final.execution.status).toBe("completed");
       expect(
@@ -1915,11 +1952,25 @@ linux("real workspace authorization", () => {
       expect(final.execution.result.evidence).toMatchObject({
         checks: [{ spec: { id: "check" }, result: { status: "passed", exitCode: 0 } }],
       });
+      const candidate = final.execution.result.workspaceRoot;
+      if (!candidate) throw new Error("Completed execution did not return its private copy");
+      expect(await readFile(join(candidate, "note.txt"), "utf8")).toBe(offline.replacement);
+      expect(await call(session, "report.reveal", { allowFullCandidateDiff: true })).toMatchObject({
+        ok: true,
+        state: {
+          execution: { result: { report: { diff: expect.stringContaining(offline.replacement) } } },
+        },
+      });
       const refreshed = await call(session, "workspace.discover", {
         root,
         exclusions: [{ path: "secret.txt", reason: "private" }],
       });
       expect(refreshed.ok).toBe(true);
+      expect(refreshed.state.execution).toMatchObject({
+        previousResults: expect.arrayContaining([expect.objectContaining({ workspaceRoot: null })]),
+      });
+      expect(existsSync(candidate)).toBe(false);
+      expect(await readFile(join(root, "note.txt"), "utf8")).toBe("dirty");
       const refreshedWorkspace = (session.snapshot() as { workspace: { identity: string } })
         .workspace;
       const refreshedPlan = await createPlan(session);
@@ -1956,9 +2007,10 @@ linux("real workspace authorization", () => {
           event.stage === "check" &&
           event.status === "passed"
         )
-          void call(session, "execution.cancel", {});
+          void call(session, "execution.cancel", { identity: stopIdentity.identity });
       });
-      const stopped = (await call(session, "execution.run", {})).state as unknown as CompletedState;
+      const stopped = (await call(session, "execution.run", { identity: stopIdentity.identity }))
+        .state as unknown as CompletedState;
       unsubscribe();
       expect(stopped.execution.status).toBe("cancelled");
       expect(stopped.execution.result.report.checks).toBe("complete");

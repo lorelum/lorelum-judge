@@ -87,6 +87,14 @@ type AnalysisResult = {
   text: string | null;
   issues: unknown | null;
 };
+const executionReviewStatuses = {
+  completed: "已完成",
+  partial: "部分完成",
+  failed: "失败",
+  cancelled: "已取消",
+  not_started: "未开始",
+  unavailable: "不可用",
+};
 type WorkspaceState = {
   sessionId: string;
   sequence: number;
@@ -171,7 +179,7 @@ type WorkspaceState = {
         candidateIdentity: string;
         checks: { spec: { id: string }; result: { status: string } }[];
         review: unknown;
-        reviewStatus: string;
+        reviewStatus: keyof typeof executionReviewStatuses;
         stopReason: string | null;
         completeness: string;
       } | null;
@@ -700,7 +708,23 @@ function DisclosureView({ value }: { value: unknown }) {
 }
 
 function App() {
-  const [state, setState] = useState<WorkspaceState | null>(null);
+  const [snapshot, setSnapshot] = useState<{ state: WorkspaceState; request: number } | null>(null);
+  const state = snapshot?.state;
+  const nextRequest = useRef(0);
+  const applySnapshot = useCallback((state: WorkspaceState, request: number) => {
+    setSnapshot((current) => {
+      // The token belongs to the bootstrapped session. Concurrent responses can arrive
+      // out of order, including progress samples taken between two sequenced events.
+      if (
+        current &&
+        (state.sessionId !== current.state.sessionId ||
+          state.sequence < current.state.sequence ||
+          (state.sequence === current.state.sequence && request < current.request))
+      )
+        return current;
+      return { state, request };
+    });
+  }, []);
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
   const [settingsError, setSettingsError] = useState("");
@@ -779,8 +803,24 @@ function App() {
     disclosure: false,
     limits: false,
   });
-  const [proposalInputs, setProposalInputs] = useState<string | null>(null);
+  const [proposalInputs, setProposalInputs] = useState<{ identity: string; inputs: string } | null>(
+    null,
+  );
+  const [runRequest, setRunRequest] = useState<string | null>(null);
   const tokenRef = useRef("");
+  const refreshSnapshot = useCallback(
+    async (signal: AbortSignal) => {
+      const request = ++nextRequest.current;
+      const response = await fetch("/api/state", {
+        headers: { ...clientHeader, "X-CSRF-Token": tokenRef.current },
+        signal,
+      });
+      if (!response.ok) throw new Error("状态不可用");
+      const data = (await response.json()) as { state: WorkspaceState };
+      if (!signal.aborted) applySnapshot(data.state, request);
+    },
+    [applySnapshot],
+  );
   const [progressNow, setProgressNow] = useState(Date.now);
   const restoreDraft = useCallback((sent: Submission) => {
     setDraft((current) => (current === sent.cleared ? sent.original : current));
@@ -845,11 +885,12 @@ function App() {
       .then((data) => {
         tokenRef.current = data.token;
         setToken(data.token);
-        setState(data.state);
+        applySnapshot(data.state, 0);
       })
       .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "连接失败"));
-  }, []);
+  }, [applySnapshot]);
   const proposalIdentity = state?.execution.proposal?.identity;
+  const executionStatus = state?.execution.status;
   useEffect(() => {
     if (proposalIdentity) {
       setApprovals({ files: false, commands: false, disclosure: false, limits: false });
@@ -879,21 +920,9 @@ function App() {
             if (frame.startsWith("data: ")) {
               const event = JSON.parse(frame.slice(6)) as WorkflowEvent;
               setEvents((previous) => [...previous.slice(-199), event]);
-              void fetch("/api/state", { headers, signal: controller.signal })
-                .then(async (snapshot) => {
-                  if (!snapshot.ok) throw new Error("状态不可用");
-                  const data = (await snapshot.json()) as { state: WorkspaceState };
-                  setState((current) =>
-                    !current ||
-                    current.sessionId !== data.state.sessionId ||
-                    data.state.sequence >= current.sequence
-                      ? data.state
-                      : current,
-                  );
-                })
-                .catch(() => {
-                  if (!controller.signal.aborted) setStream("状态更新不可用");
-                });
+              void refreshSnapshot(controller.signal).catch(() => {
+                if (!controller.signal.aborted) setStream("状态更新不可用");
+              });
             }
             boundary = pending.indexOf("\n\n");
           }
@@ -905,7 +934,7 @@ function App() {
     };
     void receive();
     return () => controller.abort();
-  }, [token]);
+  }, [token, refreshSnapshot]);
 
   const action = useCallback(
     async (
@@ -923,6 +952,7 @@ function App() {
       if (dialog) setSettingsError("");
       if (!long) setBusy(true);
       try {
+        const request = ++nextRequest.current;
         const response = await fetch(`/api/action/${name}`, {
           method: "POST",
           headers: {
@@ -934,14 +964,13 @@ function App() {
         });
         if (!response.ok) throw new Error(`本地服务拒绝请求 (${response.status})`);
         const body = (await response.json()) as { result: ActionResult };
-        setState((current) =>
-          !current ||
-          current.sessionId !== body.result.state.sessionId ||
-          body.result.state.sequence >= current.sequence
-            ? body.result.state
-            : current,
-        );
+        applySnapshot(body.result.state, request);
         if (!body.result.ok) {
+          if (
+            name === "planning.stop" &&
+            body.result.error?.message === "No planning operation is running"
+          )
+            return null;
           const lastChat = body.result.state.chatTurns.at(-1);
           if (
             name === "chat.send" &&
@@ -975,7 +1004,7 @@ function App() {
         if (!long) setBusy(false);
       }
     },
-    [],
+    [applySnapshot],
   );
   const executionInputs = JSON.stringify({
     readPaths,
@@ -992,19 +1021,21 @@ function App() {
     maxOutput,
     disclosures,
   });
-  const proposalChanged = proposalInputs === null || proposalInputs !== executionInputs;
+  const proposalChanged =
+    proposalInputs?.identity !== proposalIdentity || proposalInputs?.inputs !== executionInputs;
   useEffect(() => {
     if (
-      proposalInputs === null ||
-      proposalInputs === executionInputs ||
-      !state?.execution.proposal ||
-      !["proposed", "authorized", "running"].includes(state.execution.status)
+      !proposalInputs ||
+      proposalInputs.identity !== proposalIdentity ||
+      proposalInputs.inputs === executionInputs ||
+      !executionStatus ||
+      !["proposed", "authorized", "running"].includes(executionStatus)
     )
       return;
     setProposalInputs(null);
     setApprovals({ files: false, commands: false, disclosure: false, limits: false });
-    void action("execution.cancel", {});
-  }, [action, executionInputs, proposalInputs, state?.execution.proposal, state?.execution.status]);
+    void action("execution.cancel", { identity: proposalInputs.identity });
+  }, [action, executionInputs, proposalInputs, proposalIdentity, executionStatus]);
 
   async function discover() {
     const result = await action("workspace.discover", {
@@ -1226,7 +1257,7 @@ function App() {
         true,
         planningStopRequested,
       );
-      if ((!generated || planningStopRequested.current) && submission) restoreDraft(submission);
+      if (!generated && submission) restoreDraft(submission);
     } finally {
       setPlanningBusy(false);
     }
@@ -1283,9 +1314,21 @@ function App() {
         maxOutputBytes: Math.min(8192, Number(maxOutput)),
       }));
       const proposed = await action("execution.propose", { permission, verification: { checks } });
-      if (proposed) setProposalInputs(executionInputs);
+      if (proposed?.execution.proposal)
+        setProposalInputs({
+          identity: proposed.execution.proposal.identity,
+          inputs: executionInputs,
+        });
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "无法创建提案");
+    }
+  }
+  async function runExecution(identity: string) {
+    setRunRequest(identity);
+    try {
+      await action("execution.run", { identity }, true);
+    } finally {
+      setRunRequest((current) => (current === identity ? null : current));
     }
   }
   const proposal = state?.execution.proposal;
@@ -1303,40 +1346,34 @@ function App() {
         : analysisBusy;
   const reviewRunning =
     state?.evaluation.status === "running" || state?.suggestions.status === "running";
+  // The run action can wait on consent before it returns. Start watching on submission,
+  // not just on the first "running" event (which may never reach this tab).
+  const watchExecution =
+    executionStatus === "running" ||
+    (executionStatus === "authorized" && runRequest === proposalIdentity);
   useEffect(() => {
-    if (!token || !(reviewRunning || chatRunning)) return;
+    if (!token || !(reviewRunning || chatRunning || watchExecution)) return;
     const controller = new AbortController();
     let pending = false;
     const refresh = async () => {
-      setProgressNow(Date.now());
+      if (reviewRunning || chatRunning) setProgressNow(Date.now());
       if (pending) return;
       pending = true;
       try {
-        const response = await fetch("/api/state", {
-          headers: { ...clientHeader, "X-CSRF-Token": token },
-          signal: controller.signal,
-        });
-        if (!response.ok) return;
-        const { state: next } = (await response.json()) as { state: WorkspaceState };
-        if (!controller.signal.aborted)
-          setState((current) =>
-            current?.sessionId === next.sessionId && current.sequence <= next.sequence
-              ? next
-              : current,
-          );
+        await refreshSnapshot(controller.signal);
       } catch {
         // A missed progress sample does not change the task state.
       } finally {
         pending = false;
       }
     };
-    void refresh();
+    if (reviewRunning || chatRunning) void refresh();
     const interval = window.setInterval(() => void refresh(), 1000);
     return () => {
       window.clearInterval(interval);
       controller.abort();
     };
-  }, [token, reviewRunning, chatRunning]);
+  }, [token, reviewRunning, chatRunning, watchExecution, refreshSnapshot]);
   useEffect(() => {
     if (!submittedReview) return;
     const turn = state?.reviewTurns.find((item) => item.id === submittedReview.id);
@@ -1513,7 +1550,7 @@ function App() {
     void action("chat.cancel", {});
   }
   const stopAction =
-    state?.execution.status === "running"
+    executionStatus === "running" && proposalIdentity
       ? "execution.cancel"
       : reviewRunning
         ? "review.cancel"
@@ -1529,7 +1566,8 @@ function App() {
     if (stopAction === "chat.cancel") chatCancelRequested.current = true;
     if (stopAction === "planning.stop") planningStopRequested.current = true;
     try {
-      const result = await action(stopAction, {}, true);
+      const payload = stopAction === "execution.cancel" ? { identity: proposalIdentity } : {};
+      const result = await action(stopAction, payload, true);
       if (result && stopAction === "planning.stop" && !result.planningRunning)
         setConversation((messages) => [
           ...messages,
@@ -1539,7 +1577,7 @@ function App() {
       stopInFlight.current = false;
       setStopping(false);
     }
-  }, [action, stopAction]);
+  }, [action, stopAction, proposalIdentity]);
   useEffect(() => {
     if (!stopAction) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1565,6 +1603,7 @@ function App() {
     !chatRunning &&
     !runningAnalysis &&
     !planningBusy &&
+    !watchExecution &&
     !stopAction &&
     !stopping;
   const canSend = canStart && !!conversationInput.trim();
@@ -2256,9 +2295,11 @@ function App() {
                         !!missingDisclosures.length ||
                         !state?.plan?.eligible ||
                         !state.workspace ||
-                        (!!proposal &&
+                        watchExecution ||
+                        (!!proposalInputs &&
+                          proposalInputs.identity === proposalIdentity &&
                           proposalChanged &&
-                          ["proposed", "authorized", "running"].includes(state.execution.status))
+                          (executionStatus === "proposed" || executionStatus === "authorized"))
                       }
                     >
                       生成待审核提案
@@ -2300,6 +2341,7 @@ function App() {
                         <summary>查看原始提案</summary>
                         <pre className="data">
                           {pretty({
+                            identity: proposal.identity,
                             permission: proposal.permission,
                             verification: state?.execution.verification,
                           })}
@@ -2330,13 +2372,17 @@ function App() {
                               decisionRef: `local-user-${crypto.randomUUID()}`,
                             })
                           }
-                          disabled={busy || !ready || proposalChanged}
+                          disabled={
+                            busy || !ready || proposalChanged || executionStatus !== "proposed"
+                          }
                         >
                           分别授权此提案
                         </Button>
                         <Button
-                          onClick={() => void action("execution.run", {}, true)}
-                          disabled={state?.execution.status !== "authorized" || proposalChanged}
+                          onClick={() => void runExecution(proposal.identity)}
+                          disabled={
+                            executionStatus !== "authorized" || proposalChanged || !!runRequest
+                          }
                         >
                           开始受控执行
                         </Button>
@@ -2344,7 +2390,9 @@ function App() {
                           <Button
                             variant="flat"
                             color="danger"
-                            onClick={() => void action("execution.cancel", {})}
+                            onClick={() =>
+                              void action("execution.cancel", { identity: proposal.identity })
+                            }
                           >
                             撤销授权
                           </Button>
@@ -2445,9 +2493,11 @@ function App() {
                 <h3>评审结果</h3>
                 <p>
                   评审：
-                  {state.execution.result.evidence?.reviewStatus === "completed"
-                    ? "已完成"
-                    : "未完成或不可用"}
+                  {
+                    executionReviewStatuses[
+                      state.execution.result.evidence?.reviewStatus ?? "unavailable"
+                    ]
+                  }
                   ；质量结论：
                   {state.execution.result.report?.quality === "unknown"
                     ? "未知（不能据此强制通过）"

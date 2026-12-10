@@ -26,6 +26,8 @@
     "validate": "bun run check && bun run check:repository && bun run check:layers && bun run check:protocol-types && bun run typecheck && bun run build && bun run test && bun run check:dist && bun run check:examples"
   },
   "devDependencies": {
+    "@babel/parser": "8.1.6",
+    "@babel/types": "8.1.6",
     "@biomejs/biome": "2.5.14",
     "@types/bun": "1.4.2",
     "es-module-lexer": "1.7.0",

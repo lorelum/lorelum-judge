@@ -224,7 +224,7 @@ describe("local workspace HTTP boundary", () => {
     await mkdir(root);
     await writeFile(join(root, "index.html"), "<!doctype html><div>app</div>");
     await writeFile(join(root, "app.js"), "console.log('app')");
-    await writeFile(join(temp, "secret.txt"), "private outside asset root");
+    await writeFile(join(temp, "outside.js"), "/* outside asset root */");
     const { session } = fixture();
     const server = createWorkspaceServer({ session, staticDirectory: root });
     const noAssets = createWorkspaceServer({ session });
@@ -235,8 +235,8 @@ describe("local workspace HTTP boundary", () => {
       expect(page.headers.get("x-content-type-options")).toBe("nosniff");
       expect(await page.text()).toContain("<div>app</div>");
       expect((await fetch(`${server.url}/app.js`)).status).toBe(200);
-      expect((await fetch(`${server.url}/..%2fsecret.txt`)).status).toBe(404);
-      expect((await fetch(`${server.url}/%2e%2e%2fsecret.txt`)).status).toBe(404);
+      expect((await fetch(`${server.url}/..%2foutside.js`)).status).toBe(404);
+      expect((await fetch(`${server.url}/%2e%2e%2foutside.js`)).status).toBe(404);
       expect((await fetch(`${server.url}/missing`)).status).toBe(404);
       expect((await fetch(noAssets.url)).status).toBe(404);
     } finally {

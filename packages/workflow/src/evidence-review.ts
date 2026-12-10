@@ -156,11 +156,14 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
       // Observers do not decide the outcome.
     }
   }
+  function guardCurrent(): void {
+    input.signal.throwIfAborted();
+    guard?.();
+    input.signal.throwIfAborted();
+  }
   function revalidate(kind: EvidenceLifecycleEvent["kind"], id: string): void {
     try {
-      input.signal.throwIfAborted();
-      guard?.();
-      input.signal.throwIfAborted();
+      guardCurrent();
     } catch (error) {
       if (!input.signal.aborted) emit(kind, id, "authorization", "denied");
       throw error;
@@ -173,17 +176,22 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
     check?: WorkflowCheckSpec,
   ): Promise<void> {
     try {
-      if (guard) {
-        input.signal.throwIfAborted();
-        guard();
-        input.signal.throwIfAborted();
-      }
+      guardCurrent();
       await input.authorize(stage, check);
     } catch (error) {
       emit(kind, id, "authorization", "denied");
       throw error;
     }
     emit(kind, id, "authorization", "allowed");
+  }
+  // Revalidate authority to continue without changing the observed action's outcome.
+  async function authorizeContinuation(
+    stage: "after_check" | "after_review",
+    check?: WorkflowCheckSpec,
+  ): Promise<void> {
+    guardCurrent();
+    await input.authorize(stage, check);
+    guardCurrent();
   }
   const candidateIdentity = input.candidateIdentity;
   const root = input.root;
@@ -247,8 +255,7 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
       status === "passed" ? "completed" : status === "not_started" ? "unknown" : status,
     );
     try {
-      await authorize("after_check", "check", check.id, check);
-      revalidate("check", check.id);
+      await authorizeContinuation("after_check", check);
     } catch (error) {
       stopReason = input.signal.aborted
         ? "cancelled"
@@ -274,6 +281,16 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
         { ...input.review.input, evidence, signal: input.signal },
         input.review.ports,
       );
+      await authorizeContinuation("after_review");
+      if (review.ok && input.review.gate !== undefined) {
+        gate = evaluateReviewGate({
+          ...input.review.gate,
+          now: new Date().toISOString(),
+          execution: review.value.execution,
+          definition: review.value.definition,
+          instrument: review.value.instrument,
+        });
+      }
       awaitingResult = false;
       emit(
         "review",
@@ -289,17 +306,7 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
                 ? review.value.completeness
                 : "unknown",
       );
-      await authorize("after_review", "review", reviewId);
-      revalidate("review", reviewId);
-      if (review.ok && input.review.gate !== undefined) {
-        gate = evaluateReviewGate({
-          ...input.review.gate,
-          now: new Date().toISOString(),
-          execution: review.value.execution,
-          definition: review.value.definition,
-          instrument: review.value.instrument,
-        });
-      }
+      guardCurrent();
     } catch (error) {
       if (awaitingResult) {
         emit("review", reviewId, "result", input.signal.aborted ? "cancelled" : "unavailable");

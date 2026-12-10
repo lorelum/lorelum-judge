@@ -122,6 +122,7 @@ export function renderFinding(
   problem: CodeProblem,
   sources: ReadonlyMap<string, CodeSourceItem>,
   comparison: boolean,
+  showBasis = false,
 ): string {
   const citations: Citation[] = [];
   for (const { itemId, startLine, endLine } of problem.locations) {
@@ -129,7 +130,7 @@ export function renderFinding(
     if (!source) continue;
     const range = endLine === startLine ? startLine : `${startLine}–${endLine}`;
     const place = `${source.path}:${range}${source.side === "old" ? "（修改前）" : ""}`;
-    if (citations.some((c) => c.place === place)) continue;
+    if (citations.some((c) => c.source.id === itemId && c.place === place)) continue;
     const text =
       problem.evidenceIds.includes(itemId) &&
       startLine >= source.startLine &&
@@ -152,13 +153,24 @@ export function renderFinding(
     /(?:^|[。！？]\s*)((?:建议|请先核实|需先确认)[^。！？]+[。！？]?)\s*$/,
   )?.[1];
   const action = recorded ?? contractDirection(problem, citations);
+  const rationale = problem.rationale.trim();
+  const evidence = showBasis
+    ? problem.evidenceIds.map((id) => {
+        const source = sources.get(id);
+        return source
+          ? `${source.path}:${source.startLine}–${source.endLine}（${source.version}）`
+          : id;
+      })
+    : [];
   const places = citations
     .filter(({ place }) => !action?.includes(place))
     .map(({ place }) => place);
   return [
     comparison ? `${attribution[problem.attribution]}：${title}` : title,
     body,
+    showBasis && rationale && rationale !== action && !parts.has(rationale) ? rationale : "",
     action,
+    evidence.length ? `依据材料：${evidence.join("；")}` : "",
     places.length ? `位置：${places.join("；")}` : "",
   ]
     .filter(Boolean)

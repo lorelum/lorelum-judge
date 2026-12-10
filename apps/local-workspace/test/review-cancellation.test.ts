@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { SessionRouter } from "../src/session.js";
 
-test("cancelling during final PR verification preserves completed evaluation facts", async () => {
+async function cancelDuringVerification(restart: boolean) {
   const originalFetch = globalThis.fetch;
   const base = "a".repeat(40),
     head = "b".repeat(40),
@@ -42,7 +42,9 @@ test("cancelling during final PR verification preserves completed evaluation fac
   };
   const verificationStarted = Promise.withResolvers<void>();
   const releaseVerification = Promise.withResolvers<void>();
+  const releaseReplacement = Promise.withResolvers<void>();
   let evaluated = false;
+  let suggestionRequests = 0;
   let verificationSignal: AbortSignal | null | undefined;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
@@ -67,7 +69,10 @@ test("cancelling during final PR verification preserves completed evaluation fac
       const body = (await request.json()) as { messages: { role: string; content: string }[] };
       const user = body.messages.find((message) => message.role === "user")?.content ?? "";
       let response: unknown;
+      if (body.messages[0]?.content.includes("You provide read-only code advice"))
+        suggestionRequests++;
       if (body.messages[0]?.content.includes("You prepare")) {
+        if (evaluated) await releaseReplacement.promise;
         response = {
           task: "inspect",
           focus: [],
@@ -118,12 +123,18 @@ test("cancelling during final PR verification preserves completed evaluation fac
     suggestions: { status: string; issues: unknown };
     evaluation: {
       status: string;
+      identity: string | null;
       report: {
         execution?: { attempts: { status: string }[] };
         result?: { verdicts: { verdict: string }[] };
       } | null;
       text: string | null;
     };
+    reviewTurns: {
+      id: string;
+      evaluation: State["evaluation"] | null;
+      suggestions: State["suggestions"] | null;
+    }[];
   };
   const call = async (action: string, payload: unknown) =>
     (await session.dispatch(action, payload)) as { ok: boolean; state: State };
@@ -144,6 +155,7 @@ test("cancelling during final PR verification preserves completed evaluation fac
     const selected = await call("model.configured", {});
     const started = await call("evaluation.start", {
       selectionId: selected.state.model.selectionId,
+      turnId: "original",
       target: "https://github.com/up/project/pull/3",
       includeSuggestions: true,
     });
@@ -156,18 +168,59 @@ test("cancelling during final PR verification preserves completed evaluation fac
     expect(cancelled.state.suggestions.status).toBe("cancelled");
     expect(cancelled.state.suggestions.issues).toMatchObject([{ code: "evaluation_cancelled" }]);
     expect(verificationSignal?.aborted).toBe(true);
+    if (restart) {
+      const replacement = await call("evaluation.start", {
+        selectionId: selected.state.model.selectionId,
+        turnId: "replacement",
+        target: { kind: "snippet", text: "export const second = 2;" },
+      });
+      expect(replacement.ok).toBe(true);
+      expect(replacement.state.evaluation.status).toBe("running");
+    }
     releaseVerification.resolve();
-    const state = await next(
-      (value) => value.evaluation.status === "cancelled" && value.evaluation.report !== null,
-    );
-    expect(state.evaluation.report?.execution?.attempts[0]?.status).toBe("completed");
-    expect(state.evaluation.report?.result?.verdicts[0]?.verdict).toBe("strong");
-    expect(state.evaluation.text).toBeTruthy();
-    expect(state.suggestions.status).toBe("cancelled");
+    const state = await next((value) => value.reviewTurns[0]?.evaluation?.report != null);
+    const original = state.reviewTurns[0]!;
+    expect(original.id).toBe("original");
+    expect(original.evaluation?.status).toBe("cancelled");
+    expect(original.evaluation?.identity).toBeNull();
+    expect(original.evaluation?.report?.execution?.attempts[0]?.status).toBe("completed");
+    expect(original.evaluation?.report?.result?.verdicts[0]?.verdict).toBe("strong");
+    expect(original.evaluation?.text).toBeTruthy();
+    expect(original.suggestions?.status).toBe("cancelled");
+    if (restart) {
+      expect(state.evaluation.status).toBe("running");
+      expect(state.evaluation.report).toBeNull();
+      expect(state.suggestions.status).toBe("idle");
+      releaseReplacement.resolve();
+      const finished = await next((value) => value.evaluation.status !== "running");
+      expect(["completed", "partial"]).toContain(finished.evaluation.status);
+      expect(finished.evaluation.identity).toBeTruthy();
+      expect(finished.reviewTurns[1]?.id).toBe("replacement");
+      expect(finished.reviewTurns[1]?.evaluation).toEqual(finished.evaluation);
+      expect(finished.reviewTurns[0]).toEqual(original);
+    } else {
+      expect(original.evaluation).toEqual(state.evaluation);
+      expect(original.suggestions).toEqual(state.suggestions);
+    }
+    expect(suggestionRequests).toBe(0);
     expect(state.executionDisclosure).toBeNull();
   } finally {
     releaseVerification.resolve();
+    releaseReplacement.resolve();
+    await session.close();
     globalThis.fetch = originalFetch;
     server.stop(true);
   }
-}, 30000);
+}
+
+test(
+  "cancelling during final PR verification preserves completed evaluation facts",
+  () => cancelDuringVerification(false),
+  30000,
+);
+
+test(
+  "a replacement evaluation leaves the cancelled turn's completed facts intact",
+  () => cancelDuringVerification(true),
+  30000,
+);

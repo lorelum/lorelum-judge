@@ -12,7 +12,7 @@ import type {
   VerificationConfiguration,
 } from "./execution.js";
 import { runActions } from "./execution-actions.js";
-import { ExecutionBudget } from "./execution-budget.js";
+import { DisclosureDenied, ExecutionBudget } from "./execution-budget.js";
 import { ExecutionTrace } from "./execution-events.js";
 import { type ExecutionTerminal, finalizeExecution } from "./execution-finalizer.js";
 import type { CapturedWorkspace } from "./execution-records.js";
@@ -68,8 +68,7 @@ function guardedPorts(
       generate: async (request) => {
         budget.guard();
         let response: ModelResponse;
-        if (trace)
-          response = await trace.model(request.signal, () => review.model.generate(request));
+        if (trace) response = await trace.model(review.model, request);
         else {
           budget.charge("modelCalls", 1);
           // executeReview owns the attempt boundary, including timeout and cancellation.
@@ -141,7 +140,10 @@ export async function runImplementation(input: {
     await closeWorkspaceReview(input.workspace);
     throw error;
   }
-  const trace = options.onEvent && new ExecutionTrace(options.onEvent, budget);
+  const trace =
+    options.onEvent || options.authorizeModelCall
+      ? new ExecutionTrace(options.onEvent, budget, options.authorizeModelCall)
+      : undefined;
   let terminalReason: ExecutionLifecycleEvent["reason"];
   const observations: ExecutionObservation[] = [];
   let snapshot: WorkspaceSnapshot | undefined;
@@ -179,10 +181,19 @@ export async function runImplementation(input: {
     } finally {
       budget.finish();
     }
-    terminal =
-      evidence.stopReason === null
-        ? { status: "completed", reason: "Independent review completed", evidence }
-        : { status: "failed", reason: evidence.stopReason, evidence };
+    const reviewed = evidence.review;
+    if (evidence.stopReason !== null)
+      terminal = { status: "failed", reason: evidence.stopReason, evidence };
+    else if (reviewed?.ok && reviewed.value.completeness === "complete")
+      terminal = { status: "completed", reason: "Independent review completed", evidence };
+    else {
+      const completeness = reviewed?.ok ? reviewed.value.completeness : "failed";
+      terminal = {
+        status: completeness === "cancelled" ? "cancelled" : "failed",
+        reason: `Independent review ${completeness}`,
+        evidence,
+      };
+    }
   } catch (error) {
     const signal = budget.signal;
     const status =
@@ -191,18 +202,12 @@ export async function runImplementation(input: {
         : signal.aborted
           ? "cancelled"
           : "failed";
-    if (trace) {
-      terminalReason =
-        status === "timed_out"
-          ? "budget_exceeded"
-          : Date.now() >= permission.expiresAt
-            ? "expired"
-            : !input.session.isEligible(permission.planIdentity, permission.planRevision)
-              ? "precondition_changed"
-              : status === "cancelled"
-                ? "revoked"
-                : "error";
-    }
+    if (signal.reason instanceof DisclosureDenied) terminalReason = "permission_denied";
+    else if (status === "timed_out") terminalReason = "budget_exceeded";
+    else if (Date.now() >= permission.expiresAt) terminalReason = "expired";
+    else if (!input.session.isEligible(permission.planIdentity, permission.planRevision))
+      terminalReason = "precondition_changed";
+    else terminalReason = status === "cancelled" ? "revoked" : "error";
     const cause = signal.aborted ? signal.reason : error;
     terminal = {
       status,

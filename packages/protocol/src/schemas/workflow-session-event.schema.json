@@ -4,42 +4,19 @@
   "title": "WorkflowSessionEvent",
   "type": "object",
   "additionalProperties": false,
-  "required": [
-    "schema",
-    "sessionId",
-    "sequence",
-    "stage",
-    "actionId",
-    "actionKind",
-    "status",
-    "reason"
-  ],
+  "definitions": {
+    "opaqueId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" },
+    "actionKind": { "enum": ["read", "write", "command", "model", "check", "review", "unknown"] }
+  },
+  "required": ["schema", "sessionId", "sequence", "reason"],
   "properties": {
     "schema": { "const": "workflow-session-event/v1" },
-    "sessionId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" },
+    "sessionId": { "$ref": "#/definitions/opaqueId" },
     "sequence": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
-    "stage": { "enum": ["proposed", "authorization", "started", "result", "check", "terminal"] },
-    "actionId": { "type": ["string", "null"], "pattern": "^[A-Za-z0-9_-]{1,128}$" },
-    "actionKind": {
-      "enum": ["read", "write", "command", "model", "check", "review", "unknown", null]
-    },
-    "status": {
-      "enum": [
-        "proposed",
-        "allowed",
-        "denied",
-        "started",
-        "completed",
-        "passed",
-        "failed",
-        "cancelled",
-        "timed_out",
-        "truncated",
-        "unavailable",
-        "not_started",
-        "unknown"
-      ]
-    },
+    "stage": true,
+    "actionId": true,
+    "actionKind": true,
+    "status": true,
     "reason": {
       "enum": [
         "revoked",
@@ -53,5 +30,82 @@
         null
       ]
     }
-  }
+  },
+  "oneOf": [
+    {
+      "required": ["stage", "status", "actionId", "actionKind"],
+      "properties": {
+        "stage": { "const": "proposed" },
+        "status": { "const": "proposed" },
+        "actionId": { "$ref": "#/definitions/opaqueId" },
+        "actionKind": { "$ref": "#/definitions/actionKind" }
+      }
+    },
+    {
+      "required": ["stage", "status", "actionId", "actionKind"],
+      "properties": {
+        "stage": { "const": "authorization" },
+        "status": { "enum": ["allowed", "denied"] },
+        "actionId": { "$ref": "#/definitions/opaqueId" },
+        "actionKind": { "$ref": "#/definitions/actionKind" }
+      }
+    },
+    {
+      "required": ["stage", "status", "actionId", "actionKind"],
+      "properties": {
+        "stage": { "const": "started" },
+        "status": { "const": "started" },
+        "actionId": { "$ref": "#/definitions/opaqueId" },
+        "actionKind": { "$ref": "#/definitions/actionKind" }
+      }
+    },
+    {
+      "required": ["stage", "status", "actionId", "actionKind"],
+      "properties": {
+        "stage": { "const": "result" },
+        "status": {
+          "enum": [
+            "completed",
+            "failed",
+            "cancelled",
+            "timed_out",
+            "truncated",
+            "unavailable",
+            "unknown"
+          ]
+        },
+        "actionId": { "$ref": "#/definitions/opaqueId" },
+        "actionKind": { "$ref": "#/definitions/actionKind" }
+      }
+    },
+    {
+      "required": ["stage", "status", "actionId", "actionKind"],
+      "properties": {
+        "stage": { "const": "check" },
+        "status": {
+          "enum": [
+            "passed",
+            "failed",
+            "cancelled",
+            "timed_out",
+            "truncated",
+            "unavailable",
+            "not_started",
+            "unknown"
+          ]
+        },
+        "actionId": { "$ref": "#/definitions/opaqueId" },
+        "actionKind": { "enum": ["check", "review"] }
+      }
+    },
+    {
+      "required": ["stage", "status", "actionId", "actionKind"],
+      "properties": {
+        "stage": { "const": "terminal" },
+        "status": { "enum": ["completed", "failed", "cancelled", "timed_out", "unknown"] },
+        "actionId": { "type": "null" },
+        "actionKind": { "type": "null" }
+      }
+    }
+  ]
 }

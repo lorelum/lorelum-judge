@@ -1,6 +1,6 @@
-import { withAttemptBoundary } from "@lorelum/judge-runtime";
-import type { ExecutionLifecycleEvent } from "./execution.js";
-import type { ExecutionBudget } from "./execution-budget.js";
+import { type ModelPort, type ModelRequest, withAttemptBoundary } from "@lorelum/judge-runtime";
+import type { ExecutionLifecycleEvent, ImplementationOptions } from "./execution.js";
+import { DisclosureDenied, type ExecutionBudget } from "./execution-budget.js";
 
 type Action = Pick<ExecutionLifecycleEvent, "kind" | "id" | "path" | "commandIndex">;
 type Status = ExecutionLifecycleEvent["status"];
@@ -10,18 +10,19 @@ function failure(signal: AbortSignal): "failed" | "timed_out" | "cancelled" {
   return signal.reason?.name === "TimeoutError" ? "timed_out" : "cancelled";
 }
 
-/** The observer sees only lifecycle metadata, and has no role in authorization. */
+/** Coordinates the host's per-call disclosure decision with budget checks and lifecycle events. */
 export class ExecutionTrace {
   #sequence = 0;
   #active: { action: Action; started: boolean } | undefined;
   constructor(
-    private readonly observe: (event: ExecutionLifecycleEvent) => void,
+    private readonly observe: ImplementationOptions["onEvent"],
     private readonly budget: ExecutionBudget,
+    private readonly authorizeModelCall: ImplementationOptions["authorizeModelCall"],
   ) {}
   readonly emit = (event: ExecutionLifecycleEvent): void => {
     try {
       const observe = this.observe;
-      observe(event);
+      observe?.(event);
     } catch {
       // Host UI errors cannot override runtime results.
     }
@@ -67,34 +68,44 @@ export class ExecutionTrace {
       status: active.started ? status : "denied",
     });
   }
-  async model<T>(signal: AbortSignal, call: () => Promise<T>): Promise<T> {
+  async model(model: ModelPort, request: ModelRequest) {
+    const { signal } = request;
     const id = `model-${++this.#sequence}`;
-    let started = false;
+    let allowed = false;
     try {
-      this.emit({ kind: "model", id, stage: "proposed", status: "proposed" });
       this.budget.guard();
       signal.throwIfAborted();
+      if (this.authorizeModelCall) this.budget.checkCharge("modelCalls", 1);
+      const decision = this.authorizeModelCall?.(id, request);
+      this.emit({ kind: "model", id, stage: "proposed", status: "proposed" });
+      const approved = decision === undefined || (await withAttemptBoundary(decision, signal));
+      this.budget.guard();
+      signal.throwIfAborted();
+      if (!approved) this.budget.denyModelCall();
       this.budget.charge("modelCalls", 1);
+      allowed = true;
       this.emit({ kind: "model", id, stage: "authorization", status: "allowed" });
       this.budget.guard();
       signal.throwIfAborted();
-      started = true;
       this.emit({ kind: "model", id, stage: "started", status: "started" });
       this.budget.guard();
       signal.throwIfAborted();
-      const result = await withAttemptBoundary(call(), signal);
+      const result = await withAttemptBoundary(model.generate(request), signal);
       this.budget.guard();
       signal.throwIfAborted();
       this.emit({ kind: "model", id, stage: "result", status: "completed" });
       return result;
     } catch (error) {
       const stopped = this.budget.signal.aborted ? this.budget.signal : signal;
-      this.emit({
-        kind: "model",
-        id,
-        stage: started ? "result" : "authorization",
-        status: started ? failure(stopped) : "denied",
-      });
+      if (!allowed && (!stopped.aborted || stopped.reason instanceof DisclosureDenied))
+        this.emit({
+          kind: "model",
+          id,
+          stage: "authorization",
+          status: "denied",
+          ...(stopped.reason instanceof DisclosureDenied ? { reason: "permission_denied" } : {}),
+        });
+      this.emit({ kind: "model", id, stage: "result", status: failure(stopped) });
       throw error;
     }
   }

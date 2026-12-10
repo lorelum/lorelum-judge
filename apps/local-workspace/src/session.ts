@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { release } from "node:os";
 import {
@@ -9,7 +9,6 @@ import {
   type GenerateCodeSuggestionsResult,
   generateCodeSuggestions,
   type ProgramChecker,
-  type SourceSession,
 } from "@lorelum/judge";
 import type { CodeEvaluationReport, CodeSuggestionReport } from "@lorelum/judge-protocol";
 import {
@@ -25,6 +24,7 @@ import {
   isModelPortError,
   type ModelGenerationConfig,
   type ModelPort,
+  type ModelRequest,
 } from "@lorelum/judge-runtime";
 import {
   ControlledExecutionSession,
@@ -88,6 +88,9 @@ type ModelSelection =
     };
 type ChatMessage = { readonly role: "user" | "assistant"; readonly content: string };
 const CONNECTION_TEST_MESSAGE = "连接检查：请回复“连接成功”。";
+const MAX_ACTION_HISTORY = 200;
+const MAX_PREVIOUS_RESULTS = 8;
+const MAX_CANDIDATE_AGE_MS = 60 * 60 * 1000;
 
 function chatMessages(value: unknown): ChatMessage[] {
   if (!Array.isArray(value) || value.length === 0)
@@ -132,7 +135,7 @@ function chatFailureMessage(error: unknown): string {
         : `模型请求未收到 HTTP 响应${detail}。`;
     }
     case "invalid_response":
-      return "模型服务返回了不兼容的响应：请检查 API Base URL 是否指向 OpenAI-compatible 接口，而不是网页。";
+      return "无法读取完整的模型响应：请检查内容是否为兼容的 JSON、传输是否中断，以及响应正文是否超过 4 MiB。";
     case "empty_response":
       return "模型服务返回了空回复：请检查模型是否支持文本聊天。";
     case "invalid_endpoint":
@@ -230,6 +233,7 @@ type ActiveReview = {
   readonly actionId: string;
   readonly suggestionsActionId?: string;
   readonly progress: ReviewProgress;
+  retainCancelledReport?: boolean;
   modelIssue?: { code: string; message: string };
 };
 
@@ -374,8 +378,14 @@ const PROTOCOL_FIELDS = [
   "modelCalls",
   "outputBytes",
 ];
-function conflictsWithProtocol(secret: string): boolean {
-  return PROTOCOL_FIELDS.some((key) => key.includes(secret));
+function checkedBearerKey(raw: string): string {
+  const key = raw.trim();
+  // Canonicalize only HTTP padding. Never let Headers silently strip control
+  // characters or encode a different credential from the one being protected.
+  if (/[^\t -~]/.test(raw) || !/^[!-~]+$/.test(key)) throw new Error("Invalid bearer credential");
+  if (PROTOCOL_FIELDS.some((field) => field.includes(key)) || "[redacted]".includes(key))
+    throw new Error("API key conflicts with the session protocol");
+  return key;
 }
 function secretForms(secret: string, limit: number): string[] {
   const forms = [secret];
@@ -468,7 +478,7 @@ export class SessionRouter {
   #workspace: WorkspaceCandidateReview | undefined;
   #sandboxAvailable: boolean | null = null;
   #model: ModelSelection | undefined;
-  #plan: PlanningSession | undefined;
+  #plan: { session: PlanningSession; workspaceIdentity: string | undefined } | undefined;
   #disclosure: PendingDisclosure | undefined;
   #chatDisclosure: ChatDisclosure | undefined;
   #executionDisclosure: ExecutionDisclosure | undefined;
@@ -480,7 +490,7 @@ export class SessionRouter {
   #chatGeneration = 0;
   #chatController: AbortController | undefined;
   #execution: ControlledExecutionSession | undefined;
-  #proposal: ExecutionProposal | undefined;
+  #proposal: (ExecutionProposal & { transactionId: string }) | undefined;
   #executionStatus:
     | "idle"
     | "proposed"
@@ -495,12 +505,16 @@ export class SessionRouter {
   #planningController: AbortController | undefined;
   #verification: unknown = null;
   #checker: ProgramChecker | undefined;
-  readonly #actionIds = new Map<string, string>();
-  readonly #actions = new Map<string, WorkflowSessionEvent>();
-  readonly #actionDetails = new Map<string, { path?: string; commandIndex?: number }>();
+  #rejectedLifecycleEvents = 0;
+  readonly #actions = new Map<
+    string,
+    { event: WorkflowSessionEvent; path?: string; commandIndex?: number }
+  >();
   readonly #previousResults: unknown[] = [];
   readonly #pendingWork = new Set<Promise<unknown>>();
-  readonly #removeCandidates = new Set<() => Promise<void>>();
+  #candidate: { root: string; remove: () => Promise<void>; timer: NodeJS.Timeout } | undefined;
+  readonly #candidateCleanups = new Set<Promise<void>>();
+  #candidateCleanupError: unknown;
   #closed = false;
   #pendingDiff: string | null = null;
   #diffRevealed = false;
@@ -509,14 +523,15 @@ export class SessionRouter {
   constructor(
     options: { readonly configuredModel?: HostModel; readonly githubToken?: string } = {},
   ) {
-    this.#githubToken = options.githubToken;
+    if (options.githubToken) {
+      this.#githubToken = checkedBearerKey(options.githubToken);
+      this.#secrets.add(options.githubToken).add(this.#githubToken);
+    }
     this.#hostModel = options.configuredModel
       ? structuredClone(options.configuredModel)
       : undefined;
-    if (this.#hostModel?.apiKey && conflictsWithProtocol(this.#hostModel.apiKey))
-      throw new Error("API key conflicts with the session protocol");
-    if (this.#hostModel?.apiKey) this.#secrets.add(this.#hostModel.apiKey);
-    if (this.#githubToken) this.#secrets.add(this.#githubToken);
+    const key = this.#hostModel?.apiKey;
+    if (key) this.#secrets.add(key).add(checkedBearerKey(key));
   }
 
   async #pullRequestRepositories(url: string, signal: AbortSignal, request = fetch) {
@@ -578,6 +593,11 @@ export class SessionRouter {
       );
     return value;
   }
+  #actionId(kind: string, internalId?: string): string {
+    return createHash("sha256")
+      .update(`${this.#id}\0${kind}\0${internalId ?? kind}`)
+      .digest("hex");
+  }
   #emit(
     kind: string,
     stage: string,
@@ -586,12 +606,6 @@ export class SessionRouter {
     reason: WorkflowSessionEvent["reason"] = null,
     details?: { path?: string; commandIndex?: number },
   ): void {
-    const key = `${kind}\0${internalId ?? kind}`;
-    let actionId = this.#actionIds.get(key);
-    if (!actionId) {
-      actionId = randomUUID();
-      this.#actionIds.set(key, actionId);
-    }
     const actionKind: WorkflowSessionEvent["actionKind"] =
       kind === "read" ||
       kind === "write" ||
@@ -626,16 +640,25 @@ export class SessionRouter {
       sessionId: this.#id,
       sequence: this.#sequence + 1,
       stage: projectedStage,
-      actionId: terminal ? null : actionId,
+      actionId: terminal ? null : this.#actionId(kind, internalId),
       actionKind: terminal ? null : actionKind,
       status: projectedStatus,
       reason,
     };
     const checked = validateWorkflowSessionEvent(event);
-    if (!checked.ok) return;
+    if (!checked.ok) {
+      this.#rejectedLifecycleEvents++;
+      return;
+    }
     this.#sequence++;
-    if (checked.value.actionId) this.#actions.set(checked.value.actionId, checked.value);
-    if (checked.value.actionId && details) this.#actionDetails.set(checked.value.actionId, details);
+    const id = checked.value.actionId;
+    if (id !== null) {
+      const previous = this.#actions.get(id);
+      if (previous) this.#actions.delete(id);
+      else if (this.#actions.size === MAX_ACTION_HISTORY)
+        this.#actions.delete(this.#actions.keys().next().value!);
+      this.#actions.set(id, { ...previous, ...details, event: checked.value });
+    }
     for (const listener of this.#listeners) {
       try {
         listener(checked.value);
@@ -656,6 +679,7 @@ export class SessionRouter {
       sequence: this.#sequence,
       workspace: this.#workspace ?? null,
       diagnostics: {
+        rejectedLifecycleEvents: this.#rejectedLifecycleEvents,
         platform: process.platform,
         secureDiscovery: this.#workspace ? "passed" : "not_checked",
         bubblewrap:
@@ -674,7 +698,7 @@ export class SessionRouter {
             config: this.#model.config ?? null,
           }
         : null,
-      plan: this.#plan?.review() ?? null,
+      plan: this.#plan?.session.review() ?? null,
       planningRunning: !!this.#planningController && this.#planningController === this.#controller,
       disclosure: this.#disclosure ?? null,
       chatDisclosure: this.#chatDisclosure ?? null,
@@ -697,20 +721,41 @@ export class SessionRouter {
       chatTurns: this.#chatTurns,
       execution: {
         status: this.#executionStatus,
-        proposal: this.#proposal ?? null,
+        proposal: this.#proposal
+          ? { identity: this.#proposal.transactionId, permission: this.#proposal.permission }
+          : null,
         verification: this.#verification,
-        result: this.#result,
+        result: this.#result
+          ? { ...object(this.#result), workspaceRoot: this.#candidate?.root ?? null }
+          : null,
         diffAvailable: this.#pendingDiff !== null,
         diffRevealed: this.#diffRevealed,
         previousResults: this.#previousResults,
-        actions: [...this.#actions.values()].map((event) => ({
-          event,
-          ...this.#actionDetails.get(event.actionId ?? ""),
-        })),
+        actions: [...this.#actions.values()],
       },
     });
   }
+  #archiveResult(result: unknown): void {
+    if (this.#previousResults.length === MAX_PREVIOUS_RESULTS) this.#previousResults.shift();
+    this.#previousResults.push(result);
+  }
+  #removeCopy(remove: () => Promise<void>): void {
+    // Only the workflow's inode-bound disposer can remove a stopped private tree.
+    const cleanup = remove().catch((error: unknown) => {
+      this.#candidateCleanupError ??= error;
+    });
+    this.#candidateCleanups.add(cleanup);
+    void cleanup.then(() => this.#candidateCleanups.delete(cleanup));
+  }
+  #releaseCandidate(): void {
+    if (!this.#candidate) return;
+    const { remove, timer } = this.#candidate;
+    this.#candidate = undefined;
+    clearTimeout(timer);
+    this.#removeCopy(remove);
+  }
   #clearExecution(reuseSource = false): void {
+    const cancelledPlanning = this.#planningController !== undefined;
     this.#executionDisclosure?.decide(false);
     this.#controller?.abort();
     if (this.#execution) {
@@ -722,7 +767,8 @@ export class SessionRouter {
         this.#workspace = undefined;
       }
     }
-    if (this.#result !== null) this.#previousResults.push(this.#result);
+    this.#releaseCandidate();
+    if (this.#result !== null) this.#archiveResult(this.#result);
     this.#proposal = undefined;
     this.#pendingDiff = null;
     this.#diffRevealed = false;
@@ -732,6 +778,7 @@ export class SessionRouter {
     this.#planningController = undefined;
     this.#executionStatus = "idle";
     this.#result = null;
+    if (cancelledPlanning) this.#emit("planning", "result", "cancelled");
   }
   #retainedMessages(selectionId: string): ChatMessage[] {
     const messages: ChatMessage[] = [];
@@ -762,7 +809,7 @@ export class SessionRouter {
     this.#controller?.abort();
     this.#clearExecution();
     this.#disclosure = undefined;
-    if (!preserveReviewedPlan) this.#plan?.revokeModelDisclosure();
+    if (!preserveReviewedPlan) this.#plan?.session.revokeModelDisclosure();
   }
   #selectedPathsSource(value: unknown, expectedWorkspace: unknown) {
     if (value === undefined) return undefined;
@@ -795,11 +842,13 @@ export class SessionRouter {
     };
   }
   #selectConfigured(hostModel: HostModel): void {
-    const selected = createConfiguredModel(hostModel);
-    if (hostModel.apiKey) new Headers({ authorization: `Bearer ${hostModel.apiKey}` });
-    const secret = hostModel.apiKey;
-    if (secret && conflictsWithProtocol(secret))
-      throw new Error("API key conflicts with the session protocol");
+    const rawKey = hostModel.apiKey;
+    const secret = rawKey === undefined ? undefined : checkedBearerKey(rawKey);
+    const selected = createConfiguredModel({
+      endpoint: hostModel.endpoint,
+      config: hostModel.config,
+      ...(secret === undefined ? {} : { apiKey: secret }),
+    });
     const protectedKeys = secret ? [...this.#secrets, secret] : [...this.#secrets];
     let recipient = selected.recipient;
     for (;;) {
@@ -824,65 +873,11 @@ export class SessionRouter {
         request.signal.throwIfAborted();
         if ([...this.#secrets].some((key) => containsSecret(request.messages, key)))
           throw new Error("Credential disclosure refused");
-        if (
-          this.#executionStatus === "running" &&
-          request.signal !== this.#chatController?.signal
-        ) {
-          const permission = this.#proposal?.permission;
-          if (
-            !permission ||
-            this.#executionDisclosure ||
-            request.signal.aborted ||
-            Date.now() >= permission.expiresAt
-          )
-            throw new Error("Execution disclosure unavailable");
-          const messages = structuredClone(request.messages);
-          const generation = this.#generation;
-          const approved = await new Promise<boolean>((resolve) => {
-            let settled = false;
-            const finish = (allowed: boolean) => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              request.signal.removeEventListener("abort", abort);
-              if (this.#executionDisclosure === pending) this.#executionDisclosure = undefined;
-              resolve(allowed);
-            };
-            const abort = () => {
-              finish(false);
-              this.#emit("model", "result", "cancelled", pending.identity);
-            };
-            const timer = setTimeout(
-              abort,
-              Math.min(2_147_483_647, Math.max(0, permission.expiresAt - Date.now())),
-            );
-            const pending: ExecutionDisclosure = {
-              expiresAt: permission.expiresAt,
-              identity: randomUUID(),
-              recipient: selected.recipient,
-              request: { messages, config: structuredClone(request.config ?? selected.config) },
-              decide: finish,
-            };
-            this.#executionDisclosure = pending;
-            request.signal.addEventListener("abort", abort, { once: true });
-            if (request.signal.aborted) abort();
-            else this.#emit("model", "proposed", "proposed", pending.identity);
-          });
-          if (
-            !approved ||
-            request.signal.aborted ||
-            generation !== this.#generation ||
-            this.#executionStatus !== "running" ||
-            Date.now() >= permission.expiresAt
-          )
-            throw new Error("Execution disclosure denied or expired");
-          return selected.model.generate({ ...request, messages });
-        }
         return selected.model.generate(request);
       },
     };
     this.#invalidate();
-    if (secret) this.#secrets.add(secret);
+    if (rawKey && secret) this.#secrets.add(rawKey).add(secret);
     this.#hostModel = hostModel;
     this.#chatStatus = "idle";
     this.#model = {
@@ -893,10 +888,37 @@ export class SessionRouter {
       model,
     };
   }
+  #previewExecutionCall(
+    identity: string,
+    model: ConfiguredSelection,
+    request: ModelRequest,
+    expiresAt: number,
+  ): Promise<boolean> {
+    if ([...this.#secrets].some((key) => containsSecret(request.messages, key)))
+      throw new Error("Credential disclosure refused");
+    request.signal.throwIfAborted();
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const decide = (allowed: boolean) => {
+      request.signal.removeEventListener("abort", abort);
+      this.#executionDisclosure = undefined;
+      resolve(allowed);
+    };
+    const abort = () => decide(false);
+    this.#executionDisclosure = {
+      identity,
+      recipient: model.recipient,
+      request: { messages: request.messages, config: request.config ?? model.config },
+      expiresAt,
+      decide,
+    };
+    request.signal.addEventListener("abort", abort, { once: true });
+    return promise;
+  }
   #cancelReview(preserveResult = false): void {
     const review = this.#review;
-    if (!review || review.controller.signal.aborted) return;
-    if (!preserveResult) this.#review = undefined;
+    if (!review) return;
+    this.#review = undefined;
+    review.retainCancelledReport = preserveResult;
     review.controller.abort();
     review.progress.endedAt = Date.now();
     for (const operation of review.progress.operations)
@@ -928,11 +950,7 @@ export class SessionRouter {
     userText: string,
     turnId: string,
   ): void {
-    if (
-      this.#review?.controller.signal.aborted === false ||
-      this.#executionStatus === "running" ||
-      this.#controller
-    )
+    if (this.#review || this.#executionStatus === "running" || this.#controller)
       throw new Error("Another background operation is running");
     const config = selected.config;
     const { model: modelName, ...decoding } = config;
@@ -1088,11 +1106,7 @@ export class SessionRouter {
       phase: ActiveReview,
       work: () => Promise<EvaluateCodeResult | GenerateCodeSuggestionsResult>,
     ) => {
-      if (this.#review !== phase || this.#model !== selected) return;
-      if (controller.signal.aborted) {
-        this.#review = undefined;
-        return;
-      }
+      if (this.#review !== phase || this.#model !== selected || signal.aborted) return;
       let state: ReviewState;
       try {
         const result = await work();
@@ -1117,18 +1131,24 @@ export class SessionRouter {
       const { modelIssue } = phase;
       if (modelIssue && (state.status === "failed" || state.status === "partial"))
         state.issues = [...(Array.isArray(state.issues) ? state.issues : []), modelIssue];
-      if (this.#review !== phase) return;
-      if (controller.signal.aborted) {
-        this.#review = undefined;
-        // The cancellation event is immediate. Publish the ordered facts if evaluation
-        // subsequently returns a cancelled report instead of throwing during source setup.
-        if (phase.kind === "evaluation" && state.status === "cancelled" && state.report) {
-          this.#evaluation = { ...state, identity: null };
-          turn.evaluation = this.#evaluation;
-          emitResult(state, phase.actionId);
+      if (this.#closed || this.#model !== selected) return;
+      if (signal.aborted) {
+        // Only attach settled facts to their original record. Its cancelled status and
+        // null identity remain final, even if another evaluation now owns the session.
+        if (
+          phase.retainCancelledReport &&
+          state.report &&
+          turn.evaluation &&
+          this.#reviewTurns.includes(turn)
+        ) {
+          turn.evaluation.report = state.report;
+          turn.evaluation.text = state.text;
+          turn.evaluation.issues = state.issues;
+          emitResult(turn.evaluation, phase.actionId);
         }
         return;
       }
+      if (this.#review !== phase) return;
       if (phase.kind === "suggestions") {
         progress.endedAt = Date.now();
         turn.suggestions = this.#suggestions = state;
@@ -1226,7 +1246,10 @@ export class SessionRouter {
   }
   #requirePlan(): PlanningSession {
     if (!this.#plan) throw new Error("Create a planning session first");
-    return this.#plan;
+    const { session, workspaceIdentity } = this.#plan;
+    if (workspaceIdentity !== undefined && workspaceIdentity !== this.#workspace?.identity)
+      throw new Error("Plan or workspace is not current");
+    return session;
   }
   #requireModel(): ModelSelection {
     if (!this.#model) throw new Error("Select a model first");
@@ -1262,6 +1285,8 @@ export class SessionRouter {
   ): unknown {
     const reason = (value: string | null | undefined): string | null => {
       if (!value) return null;
+      if (terminalReason === "permission_denied" && value === "Model disclosure denied")
+        return "authorization_denied";
       const lower = value
         .toLowerCase()
         .replace(/^authorization(?:, budget, or review| or budget):\s*/, "");
@@ -1299,6 +1324,13 @@ export class SessionRouter {
           ? "Explicit local diff reveal required"
           : "Candidate diff unavailable",
     };
+    const review = result.evidence?.review;
+    let reviewStatus = "unavailable";
+    if (review?.ok) {
+      const { completeness } = review.value;
+      reviewStatus = completeness === "complete" ? "completed" : completeness;
+    } else if (review) reviewStatus = "failed";
+    else if (terminalReason === "permission_denied") reviewStatus = "cancelled";
     const evidence = result.evidence
       ? {
           candidateIdentity: result.evidence.candidateIdentity,
@@ -1317,12 +1349,7 @@ export class SessionRouter {
           completeness: result.evidence.completeness,
           enforcement: result.evidence.enforcement,
           stopReason: reason(result.evidence.stopReason),
-          reviewStatus:
-            result.evidence.review === null
-              ? "unavailable"
-              : result.evidence.review.ok
-                ? "completed"
-                : "failed",
+          reviewStatus,
           gateStatus:
             result.evidence.gate === null
               ? "unavailable"
@@ -1335,7 +1362,7 @@ export class SessionRouter {
     return this.#safe({
       status: result.status,
       reason: result.status === "completed" ? null : reason(result.reason),
-      workspaceRoot: result.workspaceRoot,
+      workspaceRoot: null,
       usage: result.usage,
       evidence,
       report,
@@ -1355,8 +1382,8 @@ export class SessionRouter {
       await closeWorkspaceReview(workspace);
     }
     await Promise.allSettled(this.#pendingWork);
-    await Promise.all([...this.#removeCandidates].map((remove) => remove()));
-    this.#removeCandidates.clear();
+    await Promise.all(this.#candidateCleanups);
+    if (this.#candidateCleanupError) throw this.#candidateCleanupError;
   }
   dispatch(action: string, payload: unknown): Promise<unknown> {
     if (this.#closed) return Promise.reject(new Error("Session is closed"));
@@ -1470,11 +1497,10 @@ export class SessionRouter {
             }
           }
           if (!Array.isArray(data.exclusions)) throw new Error("exclusions must be an array");
-          const current = this.#plan?.review();
-          const boundToWorkspace = current?.plan.sources.some(
-            (source) => source.locator === "selected-workspace",
+          const boundToWorkspace = this.#plan?.workspaceIdentity !== undefined;
+          this.#invalidate(
+            !boundToWorkspace && !this.#disclosure && !!this.#plan?.session.review()?.eligible,
           );
-          this.#invalidate(!!current?.eligible && !boundToWorkspace && !this.#disclosure);
           if (boundToWorkspace) this.#plan = undefined;
           const generation = this.#generation;
           this.#sandboxAvailable = null;
@@ -1691,6 +1717,8 @@ export class SessionRouter {
             )
           )
             throw new Error("Target must be a public GitHub pull request URL");
+          if ([...this.#secrets].some((key) => containsSecret(data, key)))
+            throw new Error("Credential disclosure refused");
           const projectSource = this.#selectedPathsSource(data.paths, data.workspaceIdentity);
           const materials = data.materials === undefined ? "" : text(data.materials, "materials");
           this.#invalidate();
@@ -1702,91 +1730,100 @@ export class SessionRouter {
           this.#controller = controller;
           this.#planningController = controller;
           this.#emit("planning", "started", "started");
-          let source: SourceSession;
+          let readError: string | undefined;
           try {
             const access = this.#githubToken
               ? await this.#pullRequestRepositories(url, controller.signal)
               : undefined;
-            if (access && !access.repositories)
-              return {
-                ok: false,
-                error: { kind: "rejected", message: this.#safe(access.error) },
-                state: this.snapshot(),
-              };
-            source = await collectCodeSources(
-              { kind: "github", url },
-              {
-                signal: controller.signal,
-                ...(access?.repositories && this.#githubToken
-                  ? { github: { repositories: access.repositories, token: this.#githubToken } }
-                  : {}),
-              },
-            );
-            await source.verify();
             if (generation !== this.#generation || controller.signal.aborted)
               throw new Error("Pull request planning was superseded");
+            if (access && !access.repositories) {
+              readError = access.error;
+            } else {
+              const source = await collectCodeSources(
+                { kind: "github", url },
+                {
+                  signal: controller.signal,
+                  ...(access?.repositories && this.#githubToken
+                    ? { github: { repositories: access.repositories, token: this.#githubToken } }
+                    : {}),
+                },
+              );
+              await source.verify();
+              if (generation !== this.#generation || controller.signal.aborted)
+                throw new Error("Pull request planning was superseded");
+              const snapshot = source.snapshot;
+              if (
+                !snapshot.consistent ||
+                snapshot.issues.some(
+                  (issue) => issue.fatal || issue.code === "verification_unavailable",
+                )
+              )
+                throw new Error("Pull request source could not be read and verified");
+              if (!snapshot.items.some((item) => item.role === "target"))
+                throw new Error("Pull request has no readable changed code");
+              const identity = identityOf(snapshot.schema, snapshot);
+              if (!identity.ok) throw new Error("Pull request source identity unavailable");
+              const plan = new PlanningSession(id, {
+                task: {
+                  schema: "lorelum.judge.task-contract/v1",
+                  id,
+                  taskClass: "code",
+                  text: instruction,
+                },
+                sources: [
+                  {
+                    id: "request",
+                    kind: "user",
+                    locator: "user",
+                    version: "1",
+                    content: instruction,
+                    status: "available",
+                  },
+                  {
+                    id: "pull-request",
+                    kind: "reference",
+                    locator: url,
+                    version: identity.identity,
+                    content: JSON.stringify(snapshot),
+                    status:
+                      snapshot.omitted.length ||
+                      snapshot.items.some((item) => !item.complete) ||
+                      snapshot.issues.length
+                        ? "truncated"
+                        : "available",
+                  },
+                  ...(materials
+                    ? [
+                        {
+                          id: "material",
+                          kind: "reference" as const,
+                          locator: "local-user-material",
+                          version: "1",
+                          content: materials,
+                          status: "available" as const,
+                        },
+                      ]
+                    : []),
+                  ...(projectSource ? [projectSource] : []),
+                ],
+              });
+              this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
+            }
           } finally {
-            if (this.#controller === controller) this.#controller = undefined;
-            if (this.#planningController === controller) this.#planningController = undefined;
+            if (this.#planningController === controller) {
+              this.#planningController = undefined;
+              this.#controller = undefined;
+              if (this.#plan) this.#emit("planning", "result", "created");
+              else this.#emit("planning", "result", "failed", undefined, "error");
+            }
           }
-          const snapshot = source.snapshot;
-          if (
-            !snapshot.consistent ||
-            snapshot.issues.some(
-              (issue) => issue.fatal || issue.code === "verification_unavailable",
-            )
-          )
-            throw new Error("Pull request source could not be read and verified");
-          if (!snapshot.items.some((item) => item.role === "target"))
-            throw new Error("Pull request has no readable changed code");
-          const identity = identityOf(snapshot.schema, snapshot);
-          if (!identity.ok) throw new Error("Pull request source identity unavailable");
-          const plan = new PlanningSession(id, {
-            task: {
-              schema: "lorelum.judge.task-contract/v1",
-              id,
-              taskClass: "code",
-              text: instruction,
-            },
-            sources: [
-              {
-                id: "request",
-                kind: "user",
-                locator: "user",
-                version: "1",
-                content: instruction,
-                status: "available",
-              },
-              {
-                id: "pull-request",
-                kind: "reference",
-                locator: url,
-                version: identity.identity,
-                content: JSON.stringify(snapshot),
-                status:
-                  snapshot.omitted.length ||
-                  snapshot.items.some((item) => !item.complete) ||
-                  snapshot.issues.length
-                    ? "truncated"
-                    : "available",
-              },
-              ...(materials
-                ? [
-                    {
-                      id: "material",
-                      kind: "reference" as const,
-                      locator: "local-user-material",
-                      version: "1",
-                      content: materials,
-                      status: "available" as const,
-                    },
-                  ]
-                : []),
-              ...(projectSource ? [projectSource] : []),
-            ],
-          });
-          this.#plan = plan;
-          this.#emit("planning", "result", "created");
+          if (readError !== undefined)
+            return {
+              ok: false,
+              error: { kind: "rejected", message: this.#safe(readError) },
+              state: this.snapshot(),
+            };
           break;
         }
         case "planning.fromEvaluation": {
@@ -1893,20 +1930,22 @@ export class SessionRouter {
             ],
           });
           this.#invalidate();
-          this.#plan = plan;
+          this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
           this.#emit("planning", "result", "created");
           break;
         }
         case "planning.create": {
           const id = text(data.id, "id");
           const inputs = data.inputs as PlanningInputs;
+          if (inputs?.sources?.some((source) => source.locator === "selected-workspace"))
+            throw new Error("Invalid selected project paths");
           const projectSource = this.#selectedPathsSource(data.paths, data.workspaceIdentity);
           const plan = new PlanningSession(
             id,
             projectSource ? { ...inputs, sources: [...inputs.sources, projectSource] } : inputs,
           );
           this.#invalidate();
-          this.#plan = plan;
+          this.#plan = { session: plan, workspaceIdentity: projectSource?.version };
           this.#emit("planning", "result", "created");
           break;
         }
@@ -1980,11 +2019,11 @@ export class SessionRouter {
         case "planning.generate": {
           const pending = this.#disclosure;
           const model = this.#requireModel();
-          const plan = this.#requirePlan();
           if (!pending?.authorized || pending.identity !== data.identity)
             throw new Error("Explicit authorization of this disclosure is required");
           this.#invalidateChat();
           this.#clearExecution();
+          const plan = this.#requirePlan();
           const generation = ++this.#generation;
           const controller = new AbortController();
           this.#controller = controller;
@@ -2024,12 +2063,13 @@ export class SessionRouter {
         }
         case "planning.stop": {
           const controller = this.#planningController;
-          if (!controller || this.#controller !== controller) break;
+          if (!controller || this.#controller !== controller)
+            throw new Error("No planning operation is running");
           this.#generation++;
           this.#controller = undefined;
           this.#planningController = undefined;
           controller.abort();
-          this.#plan?.revokeModelDisclosure();
+          this.#plan?.session.revokeModelDisclosure();
           this.#emit("planning", "result", "cancelled");
           break;
         }
@@ -2269,7 +2309,11 @@ export class SessionRouter {
             permission = { ...permission, verificationIdentity: identity };
           }
           this.#execution ??= new ControlledExecutionSession(plan, this.#workspace);
-          this.#proposal = this.#execution.propose(permission, verification);
+          this.#proposal = {
+            ...this.#execution.propose(permission, verification),
+            // Identical permission content can be proposed and authorized again.
+            transactionId: randomUUID(),
+          };
           this.#verification = verification
             ? {
                 checks: verification.checks,
@@ -2288,8 +2332,10 @@ export class SessionRouter {
         case "execution.authorize": {
           if (!this.#execution || !this.#proposal || this.#executionStatus !== "proposed")
             throw new Error("No execution proposal");
+          if (data.identity !== this.#proposal.transactionId)
+            throw new Error("Permission identity mismatch");
           this.#execution.authorize(
-            text(data.identity, "identity") as Identity,
+            this.#proposal.identity,
             this.#requireModel().model,
             text(data.decisionRef, "decisionRef"),
             this.#checker,
@@ -2303,6 +2349,8 @@ export class SessionRouter {
             throw new Error("Another background operation is running");
           if (!this.#execution || !this.#proposal || this.#executionStatus !== "authorized")
             throw new Error("Execution has not been authorized");
+          if (data.identity !== this.#proposal.transactionId)
+            throw new Error("Permission identity mismatch");
           const execution = this.#execution;
           const permission = this.#proposal.permission;
           const model = this.#requireModel();
@@ -2320,6 +2368,17 @@ export class SessionRouter {
               sandbox: createBubblewrapSandbox(),
               runId,
               signal: controller.signal,
+              ...(model.mode === "configured"
+                ? {
+                    authorizeModelCall: (id: string, request: ModelRequest) =>
+                      this.#previewExecutionCall(
+                        this.#actionId("model", `${runId}:${id}`),
+                        model,
+                        request,
+                        permission.expiresAt,
+                      ),
+                  }
+                : {}),
               onEvent: (event) => {
                 if (event.kind === "terminal") {
                   terminalReason = event.reason ?? null;
@@ -2351,20 +2410,32 @@ export class SessionRouter {
                 );
               },
             });
-            if (result.removeWorkspace) this.#removeCandidates.add(result.removeWorkspace);
+            const current = generation === this.#generation && this.#execution === execution;
+            if (result.removeWorkspace) {
+              const remaining = Math.min(MAX_CANDIDATE_AGE_MS, permission.expiresAt - Date.now());
+              if (current && result.workspaceRoot && remaining > 0) {
+                this.#candidate = {
+                  root: result.workspaceRoot,
+                  remove: result.removeWorkspace,
+                  timer: setTimeout(() => this.#releaseCandidate(), remaining),
+                };
+                this.#candidate.timer.unref();
+              } else this.#removeCopy(result.removeWorkspace);
+            }
             const projected = this.#projectResult(result, permission, terminalReason);
-            if (generation === this.#generation && this.#execution === execution) {
+            if (current) {
               this.#pendingDiff = result.diff.status === "available" ? result.diff.text : null;
               this.#controller = undefined;
               this.#executionStatus = result.status;
               this.#result = projected;
               this.#workspace = undefined;
               this.#execution = undefined;
-            } else this.#previousResults.push(projected);
+            } else this.#archiveResult(projected);
             if (terminalStatus)
               this.#emit("terminal", "terminal", terminalStatus, undefined, terminalReason);
           } catch (error) {
             if (this.#execution === execution) {
+              this.#releaseCandidate();
               this.#controller = undefined;
               void this.#track(execution.close());
               this.#workspace = undefined;
@@ -2390,22 +2461,29 @@ export class SessionRouter {
             throw new Error("Disclosure preview does not match");
           if (Date.now() >= pending.expiresAt) {
             pending.decide(false);
-            this.#emit("model", "authorization", "denied", pending.identity);
             throw new Error("Disclosure preview does not match");
           }
           const allowed = action === "execution.disclosure.allow";
           pending.decide(allowed);
-          this.#emit("model", "authorization", allowed ? "allowed" : "denied", pending.identity);
           break;
         }
         case "execution.cancel": {
-          if (!this.#execution || this.#executionStatus === "idle")
+          if (
+            !this.#execution ||
+            !this.#proposal ||
+            this.#executionStatus === "cancelled" ||
+            this.#controller?.signal.aborted
+          )
             throw new Error("No execution to cancel");
+          if (data.identity !== this.#proposal.transactionId)
+            throw new Error("Permission identity mismatch");
           this.#executionDisclosure?.decide(false);
           this.#controller?.abort();
           this.#execution.revoke();
-          if (this.#executionStatus !== "running") this.#executionStatus = "cancelled";
+          const running = this.#executionStatus === "running";
+          if (!running) this.#executionStatus = "cancelled";
           this.#emit("execution", "authorization", "denied");
+          if (!running) this.#emit("terminal", "terminal", "cancelled", undefined, "revoked");
           break;
         }
         case "report.reveal": {
@@ -2429,6 +2507,7 @@ export class SessionRouter {
         default:
           throw new Error("Unknown action");
       }
+      if (this.#candidateCleanups.size) await Promise.all(this.#candidateCleanups);
       return { ok: true, state: this.snapshot() };
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
@@ -2454,6 +2533,7 @@ export class SessionRouter {
         "Invalid selected project paths",
         "No matching review to cancel",
         "Configured model request failed",
+        "Invalid bearer credential",
         "API key conflicts with the session protocol",
         "Secure source reading requires Linux openat2",
         "Project root must be absolute",
@@ -2477,6 +2557,7 @@ export class SessionRouter {
         "Unknown action",
         "Workspace discovery was superseded",
         "Planning was superseded",
+        "No planning operation is running",
         "Model returned an invalid plan proposal. Preview and authorize a new request to retry.",
         "Invalid conflict resolution",
         "Invalid or duplicate turn ID",
@@ -2508,19 +2589,23 @@ export class SessionRouter {
         "A real user decision reference is required",
         "Model recipient does not match selected model",
       ];
-      return redact(
+      const rejected = redact(
         {
           ok: false,
           error: {
             kind: "rejected",
-            message: safe.includes(message)
-              ? message
-              : "Action rejected: invalid input, unavailable prerequisite, or authorization mismatch",
+            message: this.#safeText(
+              safe.includes(message)
+                ? message
+                : "Action rejected: invalid input, unavailable prerequisite, or authorization mismatch",
+            ),
           },
           state: this.snapshot(),
         },
         candidateSecret,
       );
+      const normalized = candidateSecret.trim();
+      return normalized === candidateSecret ? rejected : redact(rejected, normalized);
     }
   }
 }

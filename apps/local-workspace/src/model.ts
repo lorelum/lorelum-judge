@@ -7,6 +7,32 @@ import {
 } from "@lorelum/judge-runtime";
 import { createOpenAiCompatibleModel, describeEndpoint } from "@lorelum/provider-openai-compatible";
 
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+
+async function workspaceFetch(input: Parameters<typeof fetch>[0], init?: RequestInit) {
+  // Generation can be quiet; the session owns cancellation instead of a socket idle timer.
+  const response = await fetch(input, { ...init, redirect: "error", timeout: false });
+  if (!response.ok || !response.body) return response; // The provider cancels HTTP errors.
+
+  let remaining = MAX_RESPONSE_BYTES;
+  const limited = new TransformStream<Uint8Array, Uint8Array>({
+    start(controller) {
+      const length = response.headers.get("content-length");
+      if (length !== null && /^\d+$/.test(length) && Number(length) > remaining)
+        controller.error(new RangeError("Model response exceeds byte limit"));
+    },
+    transform(chunk, controller) {
+      if (chunk.byteLength > remaining) throw new RangeError("Model response exceeds byte limit");
+      remaining -= chunk.byteLength;
+      if (chunk.byteLength) controller.enqueue(chunk);
+    },
+  });
+  // A failed or aborted pipe cancels and unlocks the upstream body. The provider
+  // consumes only the bounded stream and classifies body failures as invalid_response.
+  const body = response.body.pipeThrough(limited, init?.signal ? { signal: init.signal } : {});
+  return new Response(body, { status: response.status });
+}
+
 /** The recipient and fixed generation settings are shown before disclosure approval. */
 export function createConfiguredModel(options: {
   readonly endpoint: string;
@@ -24,13 +50,7 @@ export function createConfiguredModel(options: {
   const provider = createOpenAiCompatibleModel({
     endpoint: endpoint.url,
     ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
-    // A non-streaming request can be quiet while the model is still generating.
-    // The session owns cancellation; do not let Bun's socket idle timer cancel it.
-    fetch: Object.assign(
-      (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
-        fetch(input, { ...init, redirect: "error", timeout: false }),
-      { preconnect: fetch.preconnect },
-    ),
+    fetch: Object.assign(workspaceFetch, { preconnect: fetch.preconnect }),
   });
   const model: ModelPort = Object.freeze({
     async generate(request: ModelRequest) {

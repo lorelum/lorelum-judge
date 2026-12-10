@@ -28,7 +28,22 @@ function identifiers(text: string): Set<string> {
   return new Set(text.match(/[\w@/-]+(?:\.[\w@/-]+)*/g) ?? []);
 }
 
-function coverage(report: CodeEvaluationReport, result: Result) {
+type Sources = ReadonlyMap<string, CodeEvaluationReport["source"]["items"][number]>;
+
+// A result cites sources for the whole statement, not for each clause. Even a real code
+// citation cannot establish which part of a mixed statement came from a PR comment.
+function evidenceKind(ids: readonly string[], sources: Sources) {
+  if (!ids.length) return;
+  let kind: "material" | "reference" = "material";
+  for (const id of ids) {
+    const source = sources.get(id);
+    if (!source) return;
+    if (source.role === "opinion" || source.role === "requirement") kind = "reference";
+  }
+  return kind;
+}
+
+function coverage(report: CodeEvaluationReport, result: Result, sources: Sources) {
   const unresolved = [
     ...result.pending.map((p) => ({
       text: `${p.question} ${p.reason}`,
@@ -71,9 +86,11 @@ function coverage(report: CodeEvaluationReport, result: Result) {
   const priorOmissions = new Set<string>();
   const missingHead = new Set<string>();
   const unresolvedPaths = new Set<string>();
-  const names = relevant.length ? relevant : omitted.slice(0, 1);
+  const names = relevant.length ? relevant : omitted;
   for (const path of names) {
-    const name = names.some((other) => other !== path && leaf(other) === leaf(path))
+    // With no named question, give one concrete gap, searching past recovered revisions.
+    if (!relevant.length && missing.size) break;
+    const name = relevant.some((other) => other !== path && leaf(other) === leaf(path))
       ? path
       : leaf(path);
     const versions = report.source.items.filter(
@@ -110,8 +127,12 @@ function coverage(report: CodeEvaluationReport, result: Result) {
     }
   }
   if (missing.size) limits.push(`未取得的材料包括 ${[...missing].join("、")}。`);
-  if (priorOmissions.size)
-    limits.push(`采集时曾未取得 ${[...priorOmissions].join("、")}，不能仅据此判断最终覆盖范围。`);
+  if (priorOmissions.size && (relevant.length || !missing.size)) {
+    const historical = relevant.length
+      ? [...priorOmissions].join("、")
+      : priorOmissions.values().next().value;
+    limits.push(`采集时曾未取得 ${historical}，不能仅据此判断最终覆盖范围。`);
+  }
 
   // A file withheld on one attempt may have been read on another.
   const attempts = report.execution?.attempts;
@@ -130,7 +151,7 @@ function coverage(report: CodeEvaluationReport, result: Result) {
       ),
   );
   const named = incomplete.filter((item) => mentioned(item.path, words));
-  const partial = named.length ? named : names.length ? [] : incomplete.slice(0, 1);
+  const partial = named.length ? named : limits.length ? [] : incomplete.slice(0, 1);
   if (partial.length) {
     const labels = new Set(
       partial.map(
@@ -153,7 +174,11 @@ function coverage(report: CodeEvaluationReport, result: Result) {
   // an explicit request for the new version of that file; otherwise report coverage only.
   const headNames = new Set([...missingHead].flatMap(namesOf));
   const uncoveredChange = unresolved.some(({ premise, evidence }) => {
-    if (!evidence.some((id) => currentEvidence.has(id))) return false;
+    if (
+      !evidence.some((id) => currentEvidence.has(id)) ||
+      evidenceKind(evidence, sources) !== "material"
+    )
+      return false;
     const required = premise.matchAll(
       /(?:(?:缺少|缺失|未取得|未见)\s*(?:新(?:版本)?|当前|修改后)(?:的)?\s*|\b(?:need|missing) (?:the )?(?:new|current|head) (?:version of )?)[`"']?([\w@/-]+(?:\.[\w@/-]+)*)/gi,
     );
@@ -168,7 +193,7 @@ function coverage(report: CodeEvaluationReport, result: Result) {
 }
 
 function section(title: string, lines: Iterable<string>): string {
-  const entries = [...new Set(lines)].filter(Boolean);
+  const entries = [...lines].filter(Boolean);
   return entries.length ? `${title}\n${entries.map((line) => `• ${line}`).join("\n")}` : "";
 }
 
@@ -190,14 +215,19 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   const sources = new Map(report.source.items.map((item) => [item.id, item]));
   const changes: CodeProblem[] = [];
   const other: CodeProblem[] = [];
+  const titles = new Set<string>();
+  const repeatedTitles = new Set<string>();
   for (const problem of [...result.problems].sort(
     (a, b) => severity[a.severity] - severity[b.severity],
   )) {
+    const title = problem.title.trim();
+    if (titles.has(title)) repeatedTitles.add(title);
+    titles.add(title);
     const primary =
       !comparison || problem.attribution === "introduced" || problem.attribution === "amplified";
     (primary ? changes : other).push(problem);
   }
-  const scope = coverage(report, result);
+  const scope = coverage(report, result, sources);
   const unknown = result.verdicts.filter(
     (v) => v.verdict === "unknown" || v.verdict === "insufficient",
   );
@@ -229,6 +259,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   const remainingScope = new Set<string>();
   const observed = new Set<string>();
   const concerns = new Set<string>();
+  const reported = new Set<string>();
   const used = new Set(
     result.problems.flatMap((p) =>
       [p.title, p.condition, p.impact, p.rationale].map((s) => s.trim()),
@@ -262,6 +293,11 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   for (const verdict of result.verdicts) {
     const reason = verdict.rationale?.trim();
     if (!reason || used.has(reason)) continue;
+    const basis = evidenceKind(verdict.evidenceIds, sources);
+    if (basis === "reference") {
+      reported.add(reason);
+      continue;
+    }
     if (verdict.verdict === "unknown" || verdict.verdict === "insufficient") {
       // A shared source list is not proof of a shared doubt. Drop only the repeated
       // “files were not visible” clause, retaining the substantive uncertainty after it.
@@ -279,10 +315,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       if (!alreadyNamed) remainingScope.add(reason);
       else {
         for (const statement of reason.split(/[；;]/)) {
-          if (
-            /^(?:可见证据|已读材料|已审材料)/.test(statement) &&
-            verdict.evidenceIds.some((id) => sources.has(id))
-          ) {
+          if (/^(?:可见证据|已读材料|已审材料)/.test(statement) && basis === "material") {
             reviewedScope.add(statement);
             continue;
           }
@@ -301,10 +334,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
           } else remainingScope.add(statement);
         }
       }
-    } else if (
-      !attributed.has(verdict.criterionId) &&
-      verdict.evidenceIds.some((id) => sources.has(id))
-    ) {
+    } else if (!attributed.has(verdict.criterionId) && basis === "material") {
       if (["weak", "unmet", "worse"].includes(verdict.verdict)) concerns.add(reason);
       else {
         // “Adequate” often combines a concrete observation with a separately recorded open question.
@@ -325,8 +355,10 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   }
   for (const s of result.summary) {
     const text = s.text.trim();
-    if (!s.problemIds.length && s.evidenceIds.some((id) => sources.has(id)) && !used.has(text))
-      observed.add(text);
+    if (s.problemIds.length || used.has(text)) continue;
+    const basis = evidenceKind(s.evidenceIds, sources);
+    if (basis === "material") observed.add(text);
+    else if (basis === "reference") reported.add(text);
   }
 
   // When no concrete path was recorded, the first open question explains the scope up front.
@@ -350,7 +382,9 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
     summary.push(
       section(
         comparison ? "本次改动的处理建议" : "发现与处理建议",
-        changes.map((p) => renderFinding(p, sources, comparison)),
+        changes.map((p) =>
+          renderFinding(p, sources, comparison, repeatedTitles.has(p.title.trim())),
+        ),
       ),
     );
   else if (comparison && limited && other.length)
@@ -367,10 +401,11 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   details.push(
     section(
       "其他问题（与本次改动的关系见归因）",
-      other.map((p) => renderFinding(p, sources, comparison)),
+      other.map((p) => renderFinding(p, sources, comparison, repeatedTitles.has(p.title.trim()))),
     ),
   );
   details.push(section("材料中可见（不代表测试已通过）", observed));
+  details.push(section("引用了意见或要求，尚待独立核实", reported));
   details.push(section("尚未覆盖，需补审", remainingScope));
   details.push(
     section(

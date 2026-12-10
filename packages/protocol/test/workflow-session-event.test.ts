@@ -1,9 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, expectTypeOf, test } from "bun:test";
+import { Ajv } from "ajv";
 import {
   validateWorkflowSessionEvent,
   validateWorkflowSessionEvents,
   type WorkflowSessionEvent,
 } from "../src/index.js";
+import eventSchema from "../src/schemas/workflow-session-event.schema.json" with { type: "json" };
+
+const validatePublishedSchema = new Ajv({ strict: true }).compile(eventSchema);
 
 const event: WorkflowSessionEvent = {
   schema: "workflow-session-event/v1",
@@ -17,6 +21,17 @@ const event: WorkflowSessionEvent = {
 };
 
 describe("workflow session events", () => {
+  test("narrows statuses and action metadata by stage in the generated contract", () => {
+    type Proposed = Extract<WorkflowSessionEvent, { stage: "proposed" }>;
+    type Check = Extract<WorkflowSessionEvent, { stage: "check" }>;
+    type Terminal = Extract<WorkflowSessionEvent, { stage: "terminal" }>;
+    expectTypeOf<Proposed["status"]>().toEqualTypeOf<"proposed">();
+    expectTypeOf<Proposed["actionId"]>().toEqualTypeOf<string>();
+    expectTypeOf<Check["actionKind"]>().toEqualTypeOf<"check" | "review">();
+    expectTypeOf<Terminal["actionId"]>().toEqualTypeOf<null>();
+    expectTypeOf<Terminal["actionKind"]>().toEqualTypeOf<null>();
+  });
+
   test("accepts real lifecycle stages and preserves action association", () => {
     const events: WorkflowSessionEvent[] = [
       event,
@@ -41,6 +56,7 @@ describe("workflow session events", () => {
       },
     ];
     expect(validateWorkflowSessionEvents(events)).toEqual({ ok: true, value: events });
+    for (const entry of events) expect(validatePublishedSchema(entry)).toBe(true);
   });
 
   test("represents denial, failed, unavailable, unknown, truncated and cancelled states", () => {
@@ -60,8 +76,10 @@ describe("workflow session events", () => {
         status: "cancelled",
         reason: "revoked",
       },
-    ])
+    ]) {
+      expect(validatePublishedSchema(input)).toBe(true);
       expect(validateWorkflowSessionEvent(input).ok).toBe(true);
+    }
   });
 
   test("rejects body, output, unrecognized metadata and invalid stage/status combinations", () => {
@@ -72,13 +90,21 @@ describe("workflow session events", () => {
       { ...event, status: "passed" },
       { ...event, stage: "terminal", status: "completed" },
       { ...event, actionId: null },
+      { ...event, actionKind: null },
+      { ...event, stage: "terminal", status: "completed", actionKind: null },
+      { ...event, stage: "terminal", status: "completed", actionId: null },
+      { ...event, stage: "terminal", status: "unavailable", actionId: null, actionKind: null },
+      { ...event, stage: "result", status: "not_started" },
+      { ...event, stage: "check", status: "completed", actionKind: "check" },
       { ...event, stage: "check", status: "passed" },
       { ...event, sessionId: "file body" },
       { ...event, reason: "arbitrary error output" },
       { ...event, sequence: 0 },
       { ...event, sequence: Number.MAX_SAFE_INTEGER + 1 },
-    ])
+    ]) {
+      expect(validatePublishedSchema(input)).toBe(false);
       expect(validateWorkflowSessionEvent(input).ok).toBe(false);
+    }
   });
 
   test("requires a single session and strictly increasing sequences, allowing gaps", () => {

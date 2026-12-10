@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { byteIdentity, type WorkflowPlan } from "@lorelum/judge-protocol";
-import { type ModelResponse, withAttemptBoundary } from "@lorelum/judge-runtime";
+import { type ModelRequest, type ModelResponse, withAttemptBoundary } from "@lorelum/judge-runtime";
 import { writeAuthorizedFile } from "./controlled-write.js";
 import type {
   ExecutionObservation,
@@ -30,19 +30,18 @@ export async function runActions(
       commands: permission.commands,
     });
     guard();
-    const generate = () =>
-      options.model.generate({
-        runId: options.runId,
-        stepIndex: budget.usage.modelCalls - 1,
-        signal,
-        tools: [],
-        messages: [{ role: "user", content: prompt }],
-      });
+    const request: ModelRequest = {
+      runId: options.runId,
+      stepIndex: budget.usage.modelCalls,
+      signal,
+      tools: [],
+      messages: [{ role: "user", content: prompt }],
+    };
     let response: ModelResponse;
-    if (trace) response = await trace.model(signal, generate);
+    if (trace) response = await trace.model(options.model, request);
     else {
       budget.charge("modelCalls", 1);
-      response = await withAttemptBoundary(generate(), signal);
+      response = await withAttemptBoundary(options.model.generate(request), signal);
     }
     guard();
     const raw =

@@ -14,26 +14,6 @@ import {
 export type { WorkflowSessionEvent };
 
 const checkEvent = compileSchema<WorkflowSessionEvent>(eventSchema);
-const stageStatuses: Record<
-  WorkflowSessionEvent["stage"],
-  readonly WorkflowSessionEvent["status"][]
-> = {
-  proposed: ["proposed"],
-  authorization: ["allowed", "denied"],
-  started: ["started"],
-  result: ["completed", "failed", "cancelled", "timed_out", "truncated", "unavailable", "unknown"],
-  check: [
-    "passed",
-    "failed",
-    "cancelled",
-    "timed_out",
-    "truncated",
-    "unavailable",
-    "not_started",
-    "unknown",
-  ],
-  terminal: ["completed", "failed", "cancelled", "timed_out", "unknown"],
-};
 
 /** Validates metadata only; it neither authenticates the producer nor grants authority. */
 export function validateWorkflowSessionEvent(
@@ -42,30 +22,7 @@ export function validateWorkflowSessionEvent(
   return guarded<ValidationResult<WorkflowSessionEvent>>(() => {
     const value = snapshot(input);
     if (!checkEvent(value)) return { ok: false, issues: schemaIssues(checkEvent.errors) };
-    const issues: ValidationIssue[] = [];
-    if (!stageStatuses[value.stage].includes(value.status))
-      issues.push({
-        path: "$.status",
-        code: "schema",
-        message: "status does not match event stage",
-      });
-    if (
-      value.stage === "terminal"
-        ? value.actionId !== null || value.actionKind !== null
-        : value.actionId === null || value.actionKind === null
-    )
-      issues.push({
-        path: "$.actionId",
-        code: "schema",
-        message: "terminal events have no action; other stages require an action id and kind",
-      });
-    if (value.stage === "check" && value.actionKind !== "check" && value.actionKind !== "review")
-      issues.push({
-        path: "$.actionKind",
-        code: "schema",
-        message: "check events require check or review kind",
-      });
-    return issues.length ? { ok: false, issues } : { ok: true, value };
+    return { ok: true, value };
   }, failed);
 }
 

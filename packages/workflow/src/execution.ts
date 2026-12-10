@@ -10,7 +10,12 @@ import {
   type WorkflowPlan,
   type WorkflowRecordChain,
 } from "@lorelum/judge-protocol";
-import type { ModelPort, SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
+import type {
+  ModelPort,
+  ModelRequest,
+  SandboxPort,
+  SandboxRunResult,
+} from "@lorelum/judge-runtime";
 import type {
   EvidenceDetailReport,
   EvidenceLifecycleEvent,
@@ -44,7 +49,13 @@ export interface ExecutionLifecycleEvent {
   readonly id: string;
   readonly stage: EvidenceLifecycleEvent["stage"];
   readonly status: EvidenceLifecycleEvent["status"];
-  readonly reason?: "revoked" | "expired" | "precondition_changed" | "budget_exceeded" | "error";
+  readonly reason?:
+    | "revoked"
+    | "expired"
+    | "permission_denied"
+    | "precondition_changed"
+    | "budget_exceeded"
+    | "error";
   readonly path?: string;
   readonly commandIndex?: number;
 }
@@ -127,6 +138,8 @@ export interface ImplementationOptions {
   readonly runId: string;
   readonly signal: AbortSignal;
   readonly onEvent?: (event: ExecutionLifecycleEvent) => void;
+  /** Open the exact call's disclosure preview before its proposed event. False stops the run. */
+  readonly authorizeModelCall?: (id: string, request: ModelRequest) => Promise<boolean>;
 }
 export interface VerificationConfiguration {
   readonly checks: EvidenceReviewInput["checks"];
@@ -425,7 +438,7 @@ export class ControlledExecutionSession {
     await closeWorkspaceReview(this.#review);
   }
   async implement(options: ImplementationOptions): Promise<ImplementationResult> {
-    const { model, sandbox, runId, signal, onEvent } = options;
+    const { model, sandbox, runId, signal, onEvent, authorizeModelCall } = options;
     const state = this.#state;
     if (state.phase !== "approved" || model !== state.recipient)
       throw new Error("Independent permission and matching disclosure recipient required");
@@ -440,7 +453,14 @@ export class ControlledExecutionSession {
       workspace: this.#review,
       workspaceRecord: this.#workspaceRecord,
       controller,
-      options: { model, sandbox, runId, signal, ...(onEvent === undefined ? {} : { onEvent }) },
+      options: {
+        model,
+        sandbox,
+        runId,
+        signal,
+        ...(onEvent === undefined ? {} : { onEvent }),
+        ...(authorizeModelCall === undefined ? {} : { authorizeModelCall }),
+      },
     });
   }
 }
