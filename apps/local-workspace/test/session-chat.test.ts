@@ -101,11 +101,15 @@ test("chat directly sends only explicit ordinary messages; the isolated connecti
       { userText: "Hello", reply: "Hello back" },
       { userText: "Continue", reply: "Second answer" },
     ]);
-    expect(requests).toEqual([
-      { model: "local-chat", messages: firstMessages, stream: false, temperature: 0.5 },
-      { model: "local-chat", messages: connectionTestMessages, stream: false, temperature: 0.5 },
-      { model: "local-chat", messages: secondMessages, stream: false, temperature: 0.5 },
-    ]);
+    expect(requests).toEqual(
+      [firstMessages, connectionTestMessages, secondMessages].map((messages) => ({
+        model: "local-chat",
+        messages,
+        stream: true,
+        stream_options: { include_usage: true },
+        temperature: 0.5,
+      })),
+    );
     expect(JSON.stringify(continued)).not.toContain(secret);
     const sensitive = await call(session, "chat.send", {
       selectionId,

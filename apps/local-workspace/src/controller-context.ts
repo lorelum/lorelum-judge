@@ -12,6 +12,7 @@ export type ConfiguredSelection = {
   readonly selectionId: string;
   readonly recipient: string;
   readonly model: ModelPort;
+  readonly fastReviewModel?: ModelPort;
   readonly config: ModelGenerationConfig;
   readonly endpoint: string;
   readonly offline?: never;

@@ -1,15 +1,14 @@
-import { stripVTControlCharacters } from "node:util";
 import type { CodeSuggestionReport, SourceSnapshot } from "@lorelum/judge-protocol";
+import { plain as clean, evidenceSummary, locationText } from "./report-sources.js";
 
 const labels = { required: "需要处理", optional: "可选优化", preference: "写法偏好" } as const;
-const clean = (s: string) =>
-  stripVTControlCharacters(s).replace(/\p{Cc}/gu, (c) => (c === "\n" || c === "\t" ? c : ""));
 
 /** Deterministic presentation; model text is always untrusted and no check is represented as run. */
 export function renderCodeSuggestions(
   report: CodeSuggestionReport,
   source: SourceSnapshot,
 ): string {
+  const sources = new Map(source.items.map((item) => [item.id, item]));
   const out = [
     "代码修改建议（仅供参考，不是修改授权）",
     `状态：${{ completed: "已生成", partial: "部分完成", failed: "生成失败", cancelled: "已取消" }[report.status]}`,
@@ -20,15 +19,22 @@ export function renderCodeSuggestions(
     if (!entries.length) continue;
     out.push(`\n${labels[category]}：`);
     for (const item of entries) {
-      const sourceItem = source.items.find((entry) => entry.id === item.location.itemId);
+      const sourceItem = sources.get(item.location.itemId);
+      const references = evidenceSummary(
+        item.evidenceIds.filter((id) => id !== item.location.itemId),
+        sources,
+      );
       out.push(
-        `\n- ${clean(item.problem)}（问题 ${clean(item.problemId)}；依据 ${item.evidenceIds.map(clean).join("、")}）`,
-        `  位置：${clean(sourceItem?.path ?? item.location.itemId)}:${item.location.startLine}-${item.location.endLine}，版本 ${clean(sourceItem?.version ?? "未知")}`,
+        `\n- ${clean(item.problem)}`,
+        `  位置：${locationText(item.location, sources)}，版本 ${clean(sourceItem?.version ?? "未知")}`,
+        ...(references ? [`  其他依据：${references}`] : []),
         `  优先理由：${clean(item.priorityRationale)}`,
         `  建议：${clean(item.direction)}`,
         `  可能影响：${clean(item.impact)}`,
         `  检查方法（未执行）：${item.checks.map(clean).join("；")}`,
-        `  未确定前提：${item.uncertainPremises.length ? item.uncertainPremises.map(clean).join("；") : "未列出"}`,
+        ...(item.uncertainPremises.length
+          ? [`  未确定前提：${item.uncertainPremises.map(clean).join("；")}`]
+          : []),
       );
       for (const alternative of item.alternatives)
         out.push(
@@ -38,10 +44,17 @@ export function renderCodeSuggestions(
         out.push(`  示例（未验证，仅在上述条件成立时参考）：\n${clean(item.example)}`);
     }
   }
-  for (const omission of report.result?.omissions ?? [])
-    out.push(
-      `\n疑似遗漏，需补充评价：${clean(omission.description)}（依据 ${omission.evidenceIds.map(clean).join("、")}；${clean(omission.location.itemId)}:${omission.location.startLine}-${omission.location.endLine}）`,
+  for (const omission of report.result?.omissions ?? []) {
+    const references = evidenceSummary(
+      omission.evidenceIds.filter((id) => id !== omission.location.itemId),
+      sources,
     );
+    out.push(
+      `\n疑似遗漏，需补充评价：${clean(omission.description)}`,
+      `  位置：${locationText(omission.location, sources)}`,
+      ...(references ? [`  其他依据：${references}`] : []),
+    );
+  }
   for (const gap of report.gaps)
     out.push(
       `\n未完成${gap.problemId ? `（问题 ${clean(gap.problemId)}）` : ""}：${clean(gap.message)}`,

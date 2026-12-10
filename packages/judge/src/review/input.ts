@@ -17,8 +17,8 @@ import {
 import type { RuntimeMessage } from "@lorelum/judge-runtime";
 
 import { buildManifest, validateMaterials } from "../evidence.js";
-import { compilePrompt } from "../prompt-compiler.js";
-import { buildReviewPrompt } from "../review-prompt.js";
+import { compileFormalReview, compilePrompt } from "../prompt-compiler.js";
+import { buildReviewPrompt, DEFAULT_EVIDENCE_BUDGET } from "../review-prompt.js";
 import { isRecord } from "../type-guards.js";
 import { buildCodeReviewPrompt } from "./code-prompt.js";
 
@@ -106,18 +106,20 @@ function prepare(
   let messages: readonly RuntimeMessage[] | undefined;
   let renderIdentity: string | undefined;
   if (method.kind === "llm") {
-    const compiled = compilePrompt({
-      prompt:
-        code === undefined
-          ? buildReviewPrompt(definition.value)
-          : buildCodeReviewPrompt(
+    const compiled = code
+      ? compileFormalReview(
+          materials,
+          code.plan.evidenceBudget ?? DEFAULT_EVIDENCE_BUDGET,
+          (bundle) =>
+            buildCodeReviewPrompt(
               code.plan,
               code.source,
               code.followUpReferences ??
                 code.source.items.filter((item) => item.role === "opinion").map((item) => item.id),
+              bundle,
             ),
-      evidence: materials,
-    });
+        )
+      : compilePrompt({ prompt: buildReviewPrompt(definition.value), evidence: materials });
     if (!compiled.ok) {
       return {
         ok: false,

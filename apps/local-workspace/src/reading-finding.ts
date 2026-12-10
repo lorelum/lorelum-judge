@@ -1,6 +1,6 @@
 import type { CodeProblem, CodeSourceItem } from "@lorelum/judge-protocol";
 
-const attribution = {
+export const attribution = {
   introduced: "本次改动引入",
   amplified: "本次改动加重或暴露了原有问题",
   pre_existing: "改动前已存在",
@@ -35,6 +35,7 @@ export function renderFinding(
   problem: CodeProblem,
   sources: ReadonlyMap<string, CodeSourceItem>,
   comparison: boolean,
+  paragraph?: string,
 ): string {
   const citedPlaces = new Set<string>();
   const unlocated = new Set(problem.evidenceIds);
@@ -66,6 +67,13 @@ export function renderFinding(
     body,
     rationale,
   ];
+  // Keep the recorded paragraph intact if it adds anything. Removing a repeated
+  // sentence in isolation could detach a qualification from its premise.
+  if (paragraph && paragraph !== body && paragraph !== problem.rationale.trim()) {
+    for (const sentence of rationale.split(boundary)) shown.add(sentence.trim());
+    if (paragraph.split(boundary).some((s) => s.trim() && !shown.has(s.trim())))
+      prose.push(paragraph);
+  }
   const notShown = (place: string) => {
     // Do not mistake src/reader.ts:12 for reader.ts:1 in prose.
     const literal = place.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

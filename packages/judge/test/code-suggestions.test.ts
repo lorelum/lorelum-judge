@@ -179,6 +179,10 @@ test("existing evaluation drives one suggestion call and remains unchanged", asy
     expect(result.text).toContain("未验证");
     expect(result.text).toContain("未执行");
     expect(result.text).toContain("需要处理");
+    expect(result.text).toContain("代码片段第 1 行");
+    expect(result.text).toContain("需要确认顺序要求");
+    for (const id of problem.evidenceIds) expect(result.text).not.toContain(id);
+    expect(result.value.result?.suggestions[0]?.evidenceIds).toEqual(problem.evidenceIds);
   }
   expect(calls).toBe(2);
   expect(JSON.stringify(evaluation)).toBe(original);
@@ -338,6 +342,7 @@ test("suspected omissions remain separate and examples are never reported verifi
   expect(result.value.result?.omissions).toHaveLength(1);
   expect(result.text).toContain("需补充评价");
   expect(result.text).toContain("未验证");
+  expect(result.text).toContain("边界输入可能需要进一步评价\n  位置：代码片段第 1 行");
   expect(JSON.stringify(evaluation)).toBe(before);
 });
 

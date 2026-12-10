@@ -279,6 +279,18 @@ export function assessCodeReviewResult(
       for (const { value: entry, path } of pending) {
         const before = issues.length;
         checkCommon(entry, path);
+        if (
+          entry.read &&
+          (entry.kind !== "evidence" ||
+            entry.read.endLine < entry.read.startLine ||
+            entry.read.endLine - entry.read.startLine >= 24)
+        )
+          issues.push(
+            issue(
+              `${path}.read`,
+              "only an evidence gap may request one ordered range of up to 24 lines",
+            ),
+          );
         if (issues.length === before) result.pending.push(entry);
       }
       for (const { value: entry, path } of followUps) {

@@ -280,3 +280,83 @@ test("a pending settings request prevents a second submission but never offers S
     await session.close();
   }
 });
+
+test("losing the host preserves the last confirmed turn and never replays a Send", async () => {
+  const session = new SessionRouter();
+  const state = session.snapshot();
+  const running = {
+    ...state,
+    activeRuns: { ...state.activeRuns, review: { identity: "run", requestId: "turn" } },
+  };
+  let unavailable = true;
+  const sent: string[] = [];
+  const connection = new WorkspaceConnection(async (url) => {
+    if (url === "/api/bootstrap") return Response.json({ state: running, token: "local" });
+    if (url === "/api/events") return new Response(null, { status: 503 });
+    if (url === "/api/state") {
+      if (unavailable) throw new Error("offline");
+      return Response.json({ state });
+    }
+    sent.push(url);
+    return new Response(null, { status: 400 });
+  });
+  try {
+    await connection.connect(new AbortController().signal);
+    const confirmed = connection.getView();
+    await connection.refresh();
+    const lost = connection.getView();
+    expect(lost.connectionIssue).toBe("unavailable");
+    expect(lost.state).toBe(confirmed.state);
+    expect(lost.confirmedAt).toBe(confirmed.confirmedAt);
+    expect(workspaceInteraction(lost)).toMatchObject({
+      canStart: false,
+      hostRunning: false,
+      stopAction: null,
+    });
+    await connection.action("evaluation.retry", { turnId: "turn" });
+    unavailable = false;
+    await connection.refresh();
+    expect(connection.canSubmit()).toBe(true);
+    expect(sent).toEqual([]);
+  } finally {
+    await session.close();
+  }
+});
+
+test("a saved diagnostic UUID only retrieves that record; it cannot resume a run or replace the transcript", async () => {
+  const session = new SessionRouter();
+  const state = session.snapshot();
+  const id = crypto.randomUUID();
+  const trace = {
+    id,
+    startedAt: 1,
+    updatedAt: 2,
+    stage: "formal",
+    status: "running",
+    githubRequests: 0,
+    modelRequests: 1,
+    calls: [{ stage: "formal", startedAt: 2 }],
+  } satisfies Awaited<ReturnType<WorkspaceConnection["readTrace"]>>;
+  const requests: string[] = [];
+  const connection = new WorkspaceConnection(async (url, init) => {
+    if (url === "/api/bootstrap") return Response.json({ state, token: "local" });
+    if (url === "/api/events") return new Response(null, { status: 503 });
+    requests.push(`${init.method ?? "GET"} ${url}`);
+    const headers = new Headers(init.headers);
+    if (headers.get("X-CSRF-Token") !== "local" || headers.get("X-Local-Workspace") !== "1")
+      return new Response(null, { status: 403 });
+    return Response.json(trace);
+  });
+  try {
+    await connection.connect(new AbortController().signal);
+    await expect(connection.readTrace("../other")).rejects.toThrow("UUID");
+    expect(await connection.readTrace(id.toUpperCase())).toEqual(trace);
+    const other = crypto.randomUUID();
+    await expect(connection.readTrace(other)).rejects.toThrow("不匹配");
+    expect(requests).toEqual([`GET /api/review-traces/${id}`, `GET /api/review-traces/${other}`]);
+    expect(connection.getView().state?.reviewTurns).toEqual([]);
+    expect(workspaceInteraction(connection.getView()).stopAction).toBeNull();
+  } finally {
+    await session.close();
+  }
+});

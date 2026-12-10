@@ -16,6 +16,10 @@ import type {
   VerificationConfiguration,
   WorkspaceCandidateReview,
 } from "@lorelum/judge-workflow";
+import type { ReviewMode } from "./formal-retry.js";
+import type { ReviewTestState } from "./review-test.js";
+import type { ReviewTrace } from "./review-trace.js";
+import type { ReviewState } from "./review-validity.js";
 import type { ActiveRuns } from "./task-stop.js";
 
 export type Plan = PlanReview;
@@ -23,12 +27,7 @@ export type WorkspaceView = WorkspaceCandidateReview;
 export type WorkflowEvent = WorkflowSessionEvent;
 export type ChatMessage = { readonly role: "user" | "assistant"; readonly content: string };
 export type AnalysisKind = "evaluation" | "suggestions";
-export type AnalysisResult<T = CodeEvaluationReport | CodeSuggestionReport> = {
-  status: "idle" | "running" | "completed" | "partial" | "failed" | "cancelled";
-  report: T | null;
-  text: string | null;
-  issues: readonly { code: string; message: string; path?: string }[] | null;
-};
+export type AnalysisResult<T = CodeEvaluationReport | CodeSuggestionReport> = ReviewState<T>;
 export type ReviewOperation = {
   id: number;
   kind: "github" | "model";
@@ -51,6 +50,11 @@ export type ReviewTurn = {
   id: string;
   userText: string;
   kind: AnalysisKind;
+  reviewMode: ReviewMode;
+  trace?: ReviewTrace;
+  canRetryFormal: boolean;
+  retryOf?: string;
+  savedPullHead?: string;
   progress: ReviewProgress;
   evaluation: (AnalysisResult<CodeEvaluationReport> & { identity: Identity | null }) | null;
   suggestions: AnalysisResult<CodeSuggestionReport> | null;
@@ -113,6 +117,7 @@ export interface WorkspaceState {
   sessionId: string;
   sequence: number;
   workspace: WorkspaceView | null;
+  reviewTest: ReviewTestState | null;
   diagnostics: {
     platform: string;
     secureDiscovery: "passed" | "not_checked";
@@ -120,7 +125,13 @@ export interface WorkspaceState {
     isolation: "not_checked_until_execution";
   };
   model:
-    | { mode: "configured"; recipient: string; config: ModelGenerationConfig; selectionId: string }
+    | {
+        mode: "configured";
+        recipient: string;
+        config: ModelGenerationConfig;
+        selectionId: string;
+        fastReviewAvailable?: boolean;
+      }
     | { mode: "offline"; recipient: string; config: null; selectionId?: never }
     | null;
   planningSessionIdentity: string | null;

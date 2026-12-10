@@ -110,7 +110,7 @@ export interface ManifestOptions {
   readonly budget?: number;
   /** Escape block markers before lengths and hashing. */
   readonly escape?: boolean;
-  /** Sort items by id; the prompt renderer requires this, the program path does not. */
+  /** Use canonical ID order instead of the caller's evidence order. */
   readonly sort?: boolean;
 }
 
@@ -150,17 +150,9 @@ export function buildManifest(
   materials: readonly EvidenceMaterial[],
   options: ManifestOptions = {},
 ): ValidationResult<ManifestResult> {
-  const order = materials
-    .map((material, index) => ({ material, index }))
-    .sort((left, right) =>
-      options.sort === true
-        ? left.material.id < right.material.id
-          ? -1
-          : left.material.id > right.material.id
-            ? 1
-            : 0
-        : left.index - right.index,
-    );
+  const order = materials.map((material, index) => ({ material, index }));
+  if (options.sort)
+    order.sort(({ material: a }, { material: b }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const items: EvidenceItem[] = [];
   const sources: number[] = [];
   const rendered: RenderedEvidence[] = [];

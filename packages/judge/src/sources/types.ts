@@ -30,6 +30,8 @@ export interface SourceReadRequest {
 
 export interface SourceSession {
   snapshot: SourceSnapshot;
+  /** Canonical sides available for supplementary reads, when the reader exposes pinned views. */
+  readonly readSides?: readonly CodeSide[];
   read(request: SourceReadRequest): Promise<void>;
   verify(): Promise<void>;
 }

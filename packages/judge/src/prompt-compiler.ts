@@ -246,7 +246,7 @@ function sortedBindings(variables: ReadonlyMap<string, string>): Record<string, 
   return out;
 }
 
-function compile(raw: unknown): CompileResult {
+function compile(raw: unknown, order: "id" | "selected"): CompileResult {
   if (!isRecord(raw)) {
     return fail("$", "invalid_input", "input must be an object");
   }
@@ -265,7 +265,44 @@ function compile(raw: unknown): CompileResult {
     };
   }
   const materials = materialsResult.value;
+  return compileMaterials(materials, prompt.evidenceBudget, order, () => prompt);
+}
 
+/** Build the code-review instructions against the same manifest that determines visible text. */
+export function compileFormalReview(
+  materials: readonly EvidenceMaterial[],
+  budget: number,
+  promptFor: (manifest: EvidenceBundle) => PromptSpec,
+): CompileResult {
+  return compileMaterials(materials, budget, "visible", (manifest) =>
+    readPrompt(promptFor(manifest)),
+  );
+}
+
+function compileMaterials(
+  materials: readonly EvidenceMaterial[],
+  budget: number,
+  order: "id" | "selected" | "visible",
+  promptFor: (manifest: EvidenceBundle) => ReadPrompt | CompileResult,
+): CompileResult {
+  const built = buildManifest(materials, {
+    budget,
+    escape: true,
+    sort: order === "id",
+  });
+  if (!built.ok) {
+    return {
+      ok: false,
+      issues: built.issues.map((issue) => ({
+        path: issue.path,
+        code: "invalid_evidence",
+        message: issue.message,
+      })),
+    };
+  }
+  const { manifest, rendered } = built.value;
+  const prompt = promptFor(manifest);
+  if ("ok" in prompt) return prompt;
   const ruleCharacters = [prompt.system, prompt.template, ...prompt.variables.values()].reduce(
     (total, text) => total + codePoints(text).length,
     0,
@@ -283,23 +320,8 @@ function compile(raw: unknown): CompileResult {
     return { ok: false, issues: placeholderIssues };
   }
 
-  const built = buildManifest(materials, {
-    budget: prompt.evidenceBudget,
-    escape: true,
-    sort: true,
-  });
-  if (!built.ok) {
-    return {
-      ok: false,
-      issues: built.issues.map((issue) => ({
-        path: issue.path,
-        code: "invalid_evidence",
-        message: issue.message,
-      })),
-    };
-  }
-  const { manifest, rendered } = built.value;
-  const blocks = rendered.map((entry) => {
+  const visible = order === "visible" ? rendered.filter((entry) => entry.renderedLength) : rendered;
+  const blocks = visible.map((entry) => {
     if (entry.text === undefined) {
       return `<evidence ${headerAttributes(entry.id, entry.status, entry.conflictsWith)}/>`;
     }
@@ -323,6 +345,8 @@ function compile(raw: unknown): CompileResult {
     template: prompt.template,
     variables: sortedBindings(prompt.variables),
     evidenceBudget: prompt.evidenceBudget,
+    ...(order !== "id" && { evidenceOrder: "selected" }),
+    ...(order === "visible" && { visibleCitationsOnly: true }),
     ruleBudget: prompt.ruleBudget,
   });
   if (typeof promptIdentity !== "string") {
@@ -343,8 +367,17 @@ function compile(raw: unknown): CompileResult {
  * what was shown, and identities computed here. Never throws.
  */
 export function compilePrompt(input: unknown): CompileResult {
+  return compileSafely(input, "id");
+}
+
+/** Project the code reader's selected materials first when evidence space is limited. */
+export function compileCodePrompt(input: unknown): CompileResult {
+  return compileSafely(input, "selected");
+}
+
+function compileSafely(input: unknown, order: "id" | "selected"): CompileResult {
   try {
-    return compile(input);
+    return compile(input, order);
   } catch (error) {
     return fail(
       "$",

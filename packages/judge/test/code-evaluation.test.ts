@@ -5,7 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateCodeEvaluationReport, validateReviewExecutionV2 } from "@lorelum/judge-protocol";
 import type { ModelPort, ModelRequest } from "@lorelum/judge-runtime";
-import { type EvaluationPorts, evaluateCode } from "../src/index.js";
+import {
+  CODE_REPORT_RENDERER_VERSION,
+  type EvaluationPorts,
+  evaluateCode,
+  matchesSavedPullSource,
+  renderCodeEvaluation,
+} from "../src/index.js";
+import { SourceCollector } from "../src/sources/shared.js";
 
 const method: EvaluationPorts["method"] = {
   kind: "llm",
@@ -86,6 +93,240 @@ function evaluatedResponse(request: ModelRequest, invalidLocation = false) {
   };
 }
 
+test("the same saved public PR answers a new request from pinned source, without GitHub I/O or replay", async () => {
+  const target = "https://github.com/up/project/pull/3";
+  const base = "a".repeat(40),
+    head = "b".repeat(40),
+    mergeBase = "c".repeat(40);
+  const collector = new SourceCollector({});
+  const saved = collector.snapshot;
+  saved.comparisons.push({ source: target, kind: "pull:merge-base", base, head, mergeBase });
+  const encoder = new TextEncoder();
+  collector.add({
+    path: "bulk.ts",
+    bytes: encoder.encode("// filler ".repeat(100)),
+    version: head,
+    side: "new",
+    provenance: "github",
+  });
+  collector.add({
+    path: "api.ts",
+    bytes: encoder.encode("before\nreturn retry();\nafter"),
+    version: head,
+    side: "new",
+    provenance: "github",
+    request: { kind: "read", path: "api.ts", startLine: 2, endLine: 2 },
+  });
+  collector.add({
+    path: "api.ts",
+    bytes: encoder.encode("return null;"),
+    version: mergeBase,
+    side: "old",
+    provenance: "github",
+  });
+  collector.add({
+    path: target,
+    bytes: encoder.encode("PR description"),
+    version: `github-content:${"a".repeat(64)}`,
+    side: "current",
+    role: "context",
+    provenance: "github",
+  });
+  collector.omit("unread.ts", "file_limit", "File exceeds raw byte limit");
+  const newApi = saved.items[1]!;
+  const oldApi = saved.items[2]!;
+  const questions = ["检查旧版的返回值", "单独解释新版本如何重试"] as const;
+  const replies = ["旧版直接返回空值。", "新版改为执行重试。"] as const;
+  const prompts: string[] = [];
+  let network = 0;
+  const ports: EvaluationPorts = {
+    method,
+    savedPullSource: saved,
+    allowModelDisclosure: true,
+    sources: {
+      github: {
+        fetch: Object.assign(
+          async () => {
+            network++;
+            throw new Error("offline");
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      },
+    },
+    limits: { evidenceBudget: 48 },
+    model: {
+      async generate(call) {
+        const user = call.messages[1]!.content;
+        prompts.push(user);
+        const second = user.includes(questions[1]);
+        const evidenceId = second ? newApi.id : oldApi.id;
+        if (call.messages[0]?.content.includes("You prepare"))
+          return {
+            kind: "message",
+            content: JSON.stringify({
+              ...preparation,
+              prioritize: [evidenceId],
+            }),
+          };
+        const response = evaluatedResponse(call);
+        response.verdicts[0]!.evidenceIds = [evidenceId];
+        response.summary[0]!.evidenceIds = [evidenceId];
+        response.summary[0]!.text = replies[second ? 1 : 0];
+        return { kind: "message", content: JSON.stringify(response) };
+      },
+    },
+  };
+  const first = await evaluateCode({ target, request: questions[0] }, ports);
+  const second = await evaluateCode(
+    { target: `${target.replace("up/project", "Up/Project")}/`, request: questions[1] },
+    ports,
+  );
+  if (!first.ok || !second.ok) throw new Error(JSON.stringify([first, second]));
+  const notice = `基于已保存版本 ${head}，GitHub 当前版本未核验`;
+  expect(prompts).toHaveLength(4);
+  expect(prompts[0]).toContain(oldApi.id);
+  expect(prompts[2]).toContain(newApi.id);
+  expect(prompts[1]).toContain("return null;");
+  expect(prompts[3]).toContain("return retry();");
+  for (const prompt of prompts.slice(2)) {
+    expect(prompt).toContain(questions[1]!);
+    expect(prompt).not.toContain(questions[0]!);
+    expect(prompt).not.toContain(replies[0]!);
+  }
+  expect(first.value.result?.summary[0]?.text).toBe(replies[0]!);
+  expect(second.value.result?.summary[0]?.text).toBe(replies[1]!);
+  expect(second.value.source.items).toEqual(saved.items);
+  expect(second.value.source.comparisons).toEqual(saved.comparisons);
+  expect(second.value.source.omitted).toEqual(["unread.ts"]);
+  expect(second.value.sourceIdentity).toBe(first.value.sourceIdentity);
+  expect(second.value.planIdentity).not.toBe(first.value.planIdentity);
+  expect(second.value.execution?.id).not.toBe(first.value.execution?.id);
+  expect(second.value.status).toBe("partial");
+  expect(second.text.startsWith(notice)).toBe(true);
+  expect(second.text).toContain(replies[1]!);
+  expect(saved.issues.some(({ code }) => code === "saved_pull_unverified")).toBe(false);
+  expect(validateCodeEvaluationReport(second.value).ok).toBe(true);
+
+  const denied = await evaluateCode({ target }, { ...ports, allowModelDisclosure: false });
+  if (!denied.ok) throw new Error(JSON.stringify(denied.issues));
+  expect(denied.value.issues.some(({ code }) => code === "disclosure_not_authorized")).toBe(true);
+  for (const input of [
+    { target: target.replace("/3", "/4") },
+    { target, context: [target] },
+    { target, previousReport: first.value },
+  ])
+    expect((await evaluateCode(input, ports)).ok).toBe(false);
+  expect(matchesSavedPullSource({ ...saved, items: [{ ...newApi, version: base }] }, target)).toBe(
+    false,
+  );
+  expect(
+    matchesSavedPullSource({ ...saved, items: [{ ...newApi, provenance: "provided" }] }, target),
+  ).toBe(false);
+  expect(matchesSavedPullSource(second.value.source, target)).toBe(false);
+  expect(prompts).toHaveLength(4);
+  expect(network).toBe(0);
+});
+
+test("a new question about saved pins can inspect a withheld range without a live reader", async () => {
+  const target = "https://github.com/up/project/pull/7";
+  const base = "a".repeat(40),
+    head = "b".repeat(40);
+  const collector = new SourceCollector({});
+  collector.snapshot.comparisons.push({
+    source: target,
+    kind: "pull:merge-base",
+    base,
+    mergeBase: base,
+    head,
+  });
+  const quote = "return fallback;";
+  for (const [path, text] of [
+    ["entry.ts", `return source(); // ${"x".repeat(80)}`],
+    ["caller.ts", `function load() {\n${quote}\n}`],
+  ] as const)
+    collector.add({
+      path,
+      bytes: new TextEncoder().encode(text),
+      side: "new",
+      version: head,
+      provenance: "github",
+    });
+  const result = await evaluateCode(
+    { target },
+    {
+      method,
+      savedPullSource: collector.snapshot,
+      allowModelDisclosure: true,
+      limits: { evidenceBudget: 32, maxContextRounds: 1 },
+      sources: {
+        github: {
+          fetch: Object.assign(
+            async () => {
+              throw new Error("unexpected network");
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        },
+      },
+      model: {
+        async generate(request) {
+          const user = request.messages[1]!.content;
+          if (request.runId.startsWith("code-preparation-"))
+            return {
+              kind: "message",
+              content: JSON.stringify({
+                ...preparation,
+                prioritize: [collector.snapshot.items[0]!.id],
+              }),
+            };
+          if (request.runId.startsWith("code-recovery-")) {
+            expect(user).toContain(`2:${quote}`);
+            return {
+              kind: "message",
+              content: JSON.stringify({
+                interpretation: "有回退返回值。",
+                startLine: 2,
+                endLine: 2,
+                quote,
+              }),
+            };
+          }
+          expect(user).not.toContain(quote);
+          const response = evaluatedResponse(request);
+          return {
+            kind: "message",
+            content: JSON.stringify({
+              ...response,
+              pending: [
+                {
+                  id: "q",
+                  kind: "evidence",
+                  criterionId: "behavior",
+                  question: "是否返回回退值？",
+                  reason: "调用行为尚未核实。",
+                  evidenceIds: [],
+                  read: { path: "caller.ts", side: "new", startLine: 2, endLine: 2 },
+                },
+              ],
+            }),
+          };
+        },
+      },
+    },
+  );
+  if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  expect(result.value.status).toBe("partial");
+  expect(result.value.evidenceRecovery?.observation?.quote).toBe(quote);
+  expect(result.value.evidenceRecovery?.item).toMatchObject({
+    version: head,
+    startLine: 2,
+    endLine: 2,
+  });
+  expect(result.value.source.items).toEqual(collector.snapshot.items);
+  expect(result.text).toContain("GitHub 当前版本未核验");
+});
+
 test("source disclosure is denied before a model call and leaves the target unchanged", async () => {
   const root = await mkdtemp(join(tmpdir(), "judge-disclosure-"));
   const path = join(root, "subject.ts");
@@ -110,6 +351,8 @@ test("source disclosure is denied before a model call and leaves the target unch
       true,
     );
     expect(calls).toBe(0);
+    expect(result.text).toContain("无正式投影记录");
+    expect(result.text).not.toContain("完整可见 0 行");
     expect(await readFile(path, "utf8")).toBe(text);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -145,14 +388,10 @@ test("a preparation model cannot invent a user requirement", async () => {
 test("explicit requirements remain enforceable when preparation omits them", async () => {
   const model: ModelPort = {
     async generate(request) {
-      return {
-        kind: "message",
-        content: JSON.stringify(
-          request.messages[0]?.content.includes("You prepare")
-            ? preparation
-            : evaluatedResponse(request),
-        ),
-      };
+      const system = request.messages[0]?.content ?? "";
+      if (system.includes("You prepare"))
+        return { kind: "message", content: JSON.stringify(preparation) };
+      return { kind: "message", content: JSON.stringify(evaluatedResponse(request)) };
     },
   };
   const result = await evaluateCode(
@@ -171,6 +410,87 @@ test("explicit requirements remain enforceable when preparation omits them", asy
   expect(
     result.value.result?.verdicts.find((entry) => entry.criterionId === requirement?.id)?.verdict,
   ).toBe("unmet");
+  expect(result.text).toContain("代码片段第 1 行");
+  expect(result.text).toContain("输入超过约定条数");
+  expect(result.text).toContain("实现直接返回原数组。");
+  expect(result.text.match(/引用资料：代码片段/g)).toHaveLength(1);
+  expect(result.text.match(/The visible implementation returns all items/g)).toHaveLength(1);
+  expect(result.text).not.toMatch(/存在有限不足|存在实质问题/);
+  expect(result.text.match(/可见实现与明确的条数约定不一致。/g)).toHaveLength(1);
+});
+
+test("findings at one location share metadata and only share identical explanations", async () => {
+  const evaluation = await evaluateCode(
+    {
+      target: { kind: "snippet", text: "function list(items) { return items; }" },
+      requirements: ["最多返回 20 条"],
+    },
+    {
+      model: {
+        async generate(request) {
+          const response = request.messages[0]?.content.includes("You prepare")
+            ? preparation
+            : evaluatedResponse(request);
+          return { kind: "message", content: JSON.stringify(response) };
+        },
+      },
+      method,
+      limits: { maxContextRounds: 0 },
+    },
+  );
+  if (!evaluation.ok) throw new Error(JSON.stringify(evaluation.issues));
+  const result = evaluation.value.result;
+  const found = result?.problems[0];
+  const support = evaluation.value.source.items.find((item) => item.role === "requirement");
+  if (!result || !found || !support) throw new Error("expected the list finding and requirement");
+  const extra = ["api-contract", "consumer", "previous-behavior"].map((path) => ({
+    ...support,
+    id: `support:${path}`,
+    path,
+  }));
+  const original: typeof found = {
+    ...found,
+    evidenceIds: [...found.evidenceIds, support.id, ...extra.map((item) => item.id)],
+  };
+  const duplicate = { ...original, id: "same", title: "未应用条数上限", criterionId: "behavior" };
+  const separate = {
+    ...found,
+    id: "distinct",
+    title: "返回数组仍可被调用方修改",
+    condition: "调用方修改返回值",
+    impact: "原数组随之变化",
+    rationale: "返回值和输入指向同一数组。",
+  };
+  const text = renderCodeEvaluation({
+    ...evaluation.value,
+    source: { ...evaluation.value.source, items: [...evaluation.value.source.items, ...extra] },
+    result: {
+      ...result,
+      problems: [original, duplicate, separate].map((p) => ({ ...p, attribution: "undetermined" })),
+      verdicts: result.verdicts.map((v) => ({
+        ...v,
+        rationale: v.criterionId === original.criterionId ? original.rationale : "此项另有依据。",
+      })),
+    },
+  });
+  for (const field of [
+    original.rationale,
+    separate.rationale,
+    "代码片段第 1 行",
+    "引用资料：代码片段",
+    "补充依据：用户明确要求、api-contract、consumer、previous-behavior",
+    "尚不能确定是否由本次变更引入",
+    "此项另有依据。",
+  ])
+    expect(text.split(field)).toHaveLength(2);
+  for (const p of [original, duplicate, separate]) expect(text).toContain(p.title);
+  const findings = text.split("## 标准与要求对照")[0];
+  expect(findings).not.toContain(support.id);
+  expect(findings).not.toContain("补充依据：代码片段");
+  expect(findings).not.toContain("用户明确要求第");
+  expect(findings?.split(`### ${separate.title}`)[1]).not.toContain("补充依据");
+  expect(text).toContain(separate.condition);
+  expect(text).toContain(separate.impact);
 });
 
 test("an invented final line cannot produce a complete or clean report", async () => {
@@ -253,6 +573,27 @@ test("new-file attribution requires reader-established absence, not merely a new
   if (!unproven.ok) throw new Error(JSON.stringify(unproven.issues));
   expect(added.value.status).toBe("completed");
   expect(added.value.result?.problems[0]?.attribution).toBe("introduced");
+  const found = added.value.result?.problems[0];
+  if (!found || !added.value.result) throw new Error("expected a validated finding");
+  const report = renderCodeEvaluation({
+    ...added.value,
+    result: {
+      ...added.value.result,
+      problems: [
+        {
+          ...found,
+          id: "context",
+          title: "调用方的旧行为尚未核实归因",
+          attribution: "undetermined",
+        },
+        found,
+      ],
+    },
+  });
+  const [findings, context] = report.split("## 尚未确认由本次变更新增或加重的问题");
+  expect(findings).toContain(found.title);
+  expect(findings).not.toContain("调用方的旧行为尚未核实归因");
+  expect(context).toContain("调用方的旧行为尚未核实归因");
   expect(unproven.value.status).toBe("partial");
   expect(unproven.value.result?.problems).toEqual([]);
 });
@@ -389,6 +730,95 @@ test("valid decisive verdicts cannot hide truncated final target coverage", asyn
     ),
   ).toBe(true);
   expect(result.value.status).toBe("partial");
+  expect(result.text).toContain("2 个目标路径，2 项材料，共 2 行");
+  expect(result.text).toContain("截断 1 项");
+  expect(result.text).toContain("完整可见 1 行");
+});
+
+test("the formal reviewer can cite the offered source IDs without citing a withheld file", async () => {
+  let formal = "";
+  const model: ModelPort = {
+    async generate(request) {
+      if (request.messages[0]?.content.includes("You prepare"))
+        return { kind: "message", content: JSON.stringify(preparation) };
+      formal = request.messages[1]?.content ?? "";
+      const reply = evaluatedResponse(request);
+      const ids = [...formal.matchAll(/<evidence id="([^"]+)"/g)].map((match) => match[1]!);
+      for (const paragraph of reply.summary) paragraph.evidenceIds = ids;
+      return { kind: "message", content: JSON.stringify(reply) };
+    },
+  };
+  const result = await evaluateCode(
+    {
+      target: {
+        kind: "files",
+        files: [
+          { path: "first.ts", text: "export const first = 1;".repeat(4) },
+          { path: "second.ts", text: "export const second = 2;".repeat(4) },
+        ],
+      },
+    },
+    { model, method, limits: { maxContextRounds: 0, evidenceBudget: 85 } },
+  );
+  if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  const attempt = result.value.execution?.attempts[0];
+  const withheld = attempt?.evidenceBundle?.items.find((item) => item.render?.state === "withheld");
+  if (!withheld) throw new Error("expected a withheld source");
+  expect(formal).not.toContain(withheld.id);
+  expect(result.value.result?.summary[0]?.text).toBe("本次仅检查提供的函数。");
+  expect(attempt?.status).toBe("completed");
+  expect(result.value.status).toBe("partial");
+});
+
+test("the full report groups repeated limits and preserves the detailed snapshot", async () => {
+  const files = Array.from({ length: 20 }, (_, index) => ({
+    path: `dir/file-${index}.ts`,
+    text: `export const value = ${index};\n`,
+  }));
+  files.push({ path: "large.ts", text: "x".repeat(100) });
+  const model: ModelPort = {
+    async generate(request) {
+      return {
+        kind: "message",
+        content: JSON.stringify(
+          request.messages[0]?.content.includes("You prepare")
+            ? preparation
+            : evaluatedResponse(request),
+        ),
+      };
+    },
+  };
+  const result = await evaluateCode(
+    { target: { kind: "files", files } },
+    { model, method, sources: { limits: { maxFiles: 4, maxFileBytes: 64 } } },
+  );
+  if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  expect(result.value.status).toBe("partial");
+  expect(result.value.rendererVersion).toBe(CODE_REPORT_RENDERER_VERSION);
+  expect(result.value.source.omitted).toHaveLength(17);
+  expect(result.value.issues.filter((issue) => issue.code === "byte_or_file_limit")).toHaveLength(
+    16,
+  );
+  expect(result.text.match(/byte_or_file_limit/g)).toHaveLength(1);
+  expect(result.text).toContain("（16 条记录）");
+  expect(result.text).toContain("file_limit — 单个文件超过读取字节上限。");
+  expect(result.text).toContain("未覆盖的来源条目共 17 项");
+  const scope = result.text.split("## 检查范围与限制")[1];
+  expect(scope).toContain("4 个目标路径，4 项材料，共 4 行");
+  expect(scope).not.toContain("dir/file-");
+  expect(scope).not.toContain("large.ts");
+  expect(renderCodeEvaluation(result.value)).toBe(result.text);
+  const restricted = structuredClone(result.value);
+  const item = restricted.source.items.find((entry) => entry.role === "target");
+  if (!item || !restricted.execution) throw new Error("expected recorded target and execution");
+  restricted.execution.shownLines = { [item.id]: [] };
+  expect(renderCodeEvaluation(restricted)).toContain("仅展示选定行 1 项");
+  expect(renderCodeEvaluation(restricted)).toContain("完整可见 3 行");
+  const verdict = restricted.result?.verdicts[0];
+  if (!verdict) throw new Error("expected a recorded verdict");
+  verdict.evidenceIds = restricted.source.items.map((source) => source.id);
+  const citations = renderCodeEvaluation(restricted).split("引用资料：")[1]?.split("\n")[0];
+  expect(citations).toBe("dir/file-0.ts、dir/file-1.ts、dir/file-2.ts等 4 处来源");
 });
 
 test("unresolved opinion and previous-problem references keep the overall request partial", async () => {
@@ -581,6 +1011,7 @@ test("explanatory text does not change completion of otherwise completed facts",
   const annotated = structuredClone(result.value);
   annotated.limitations = ["宿主补充说明，不是未完成或停止事实。"];
   expect(validateCodeEvaluationReport(annotated).ok).toBe(true);
+  expect(renderCodeEvaluation(annotated)).toContain("宿主补充说明，不是未完成或停止事实。");
 });
 
 test("one missing criterion produces one assessment diagnostic", async () => {

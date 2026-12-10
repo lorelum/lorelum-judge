@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { isModelPortError } from "@lorelum/judge-runtime";
-import { ProviderTransportError } from "@lorelum/provider-openai-compatible";
 import {
   approvalRequestId,
   type ConfiguredSelection,
@@ -8,6 +7,7 @@ import {
   type ModelSelection,
   type ResetReason,
 } from "./controller-context.js";
+import { reviewFailureMessage } from "./model-failure.js";
 import type { TaskRun } from "./task-stop.js";
 import type { WorkspaceCommand } from "./workspace-actions.js";
 import {
@@ -59,44 +59,6 @@ export function newProgress(): ReviewProgress {
     modelPending: false,
     operations: [],
   };
-}
-
-export function chatFailureMessage(error: unknown): string {
-  if (!isModelPortError(error)) return "模型请求失败：宿主未能完成请求。";
-  switch (error.code) {
-    case "http_error": {
-      const status = error.httpStatus;
-      const detail =
-        status === 401 || status === 403
-          ? "请检查 API 密钥是否有效，以及令牌是否有权调用该模型。"
-          : status === 404 || status === 405
-            ? "请检查 API Base URL 和模型名。地址需包含服务商要求的前缀（如 /v1），不要附加 /chat/completions。"
-            : status === 429
-              ? "请检查请求限额、账户配额或稍后重试。"
-              : status !== undefined && status >= 500
-                ? "模型服务或网关处理失败，请检查服务状态。"
-                : "请检查模型名、请求配置和账户状态。";
-      return `模型服务拒绝或无法完成请求（HTTP ${status ?? "未知"}）：${detail}`;
-    }
-    case "network_error":
-    case "timeout": {
-      const detail = error instanceof ProviderTransportError ? `（${error.message}）` : "";
-      return error.code === "timeout"
-        ? `模型连接或请求超时${detail}。`
-        : `模型请求未收到 HTTP 响应${detail}。`;
-    }
-    case "invalid_response":
-      return "无法读取完整的模型响应：请检查内容是否为兼容的 JSON、传输是否中断，以及响应正文是否超过 4 MiB。";
-    case "empty_response":
-      return "模型服务返回了空回复：请检查模型是否支持文本聊天。";
-    case "invalid_endpoint":
-    case "unsupported_config":
-      return "模型请求配置无效或不受支持：请检查 API Base URL 与模型配置。";
-    case "cancelled":
-      return "模型请求已取消。";
-    default:
-      return "模型请求失败：宿主未能完成请求。";
-  }
 }
 
 function finishTurn(turn: OrdinaryTurn, status: Exclude<OrdinaryTurn["status"], "running">): void {
@@ -321,7 +283,7 @@ export class ChatController {
       this.deps.emit("model", "result", "completed", actionId);
     } catch (error) {
       if (controller.signal.aborted) throw new WorkspaceRejection("Chat was superseded");
-      const message = this.deps.safeText(chatFailureMessage(error));
+      const message = this.deps.safeText(reviewFailureMessage(error));
       if (turn) {
         turn.reply = message;
         const operation = turn.progress.operations[0];

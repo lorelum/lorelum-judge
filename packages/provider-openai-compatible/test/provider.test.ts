@@ -81,6 +81,29 @@ const content = (value: string) =>
     usage: { prompt_tokens: 3, completion_tokens: 4, total_tokens: 7 },
   });
 
+test.each([
+  undefined,
+  "text/plain; charset=utf-8",
+  "application/vnd.api+json",
+  "application/octet-stream",
+  "text/event-stream",
+])(
+  "accepts a complete Chat Completions response with media type %s on the original streaming request",
+  async (mediaType) => {
+    const host = await harness((_, response) => {
+      if (mediaType) response.setHeader("content-type", mediaType);
+      response.end(" \n" + content("complete"));
+    });
+    const provider = createOpenAiCompatibleModel({ endpoint: host.url, stream: true });
+    expect(await provider.generate(request({ model: "model-1" }))).toMatchObject({
+      kind: "message",
+      content: "complete",
+      metadata: { finishReason: "stop", status: "200" },
+    });
+    expect(host.requests).toHaveLength(1);
+  },
+);
+
 describe("endpoint identity", () => {
   test("ignores trailing slashes used for joining", () => {
     const a = describeEndpoint("https://example.test/v1");
@@ -183,6 +206,28 @@ describe("OpenAI-compatible transport", () => {
     });
   });
 
+  test.each([false, true])("DeepSeek thinking is opt-in with stream=%s", async (stream) => {
+    const server = await harness((_body, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(content("ok"));
+    });
+    const options = { endpoint: server.url, stream };
+    const input = request({ model: "deepseek-v4.1-flash" });
+    await createOpenAiCompatibleModel({ ...options, deepseekThinking: "disabled" }).generate(input);
+    await createOpenAiCompatibleModel(options).generate(input);
+
+    const base = {
+      model: "deepseek-v4.1-flash",
+      messages: input.messages,
+      stream,
+      ...(stream ? { stream_options: { include_usage: true } } : {}),
+    };
+    expect(server.requests.map(({ body }) => body)).toEqual([
+      { ...base, thinking: { type: "disabled" } },
+      base,
+    ]);
+  });
+
   test("refuses unsupported generation configuration before sending", async () => {
     const server = await harness((_body, response) => {
       response.writeHead(200);
@@ -280,6 +325,61 @@ describe("OpenAI-compatible transport", () => {
     });
   });
 
+  test.each([
+    {
+      error: { code: 429, type: "tokens", message: "private" },
+      upstreamCode: "429",
+      reason: "tokens",
+    },
+    {
+      error: { code: "model_not_found", message: "private" },
+      upstreamCode: "model_not_found",
+      reason: undefined,
+    },
+    {
+      error: { code: "private", message: "RPM limit exceeded: " + "x".repeat(8192) },
+      upstreamCode: undefined,
+      reason: undefined,
+    },
+  ])(
+    "rejects an HTTP 200 JSON error even when the body also contains choices",
+    async ({ error, upstreamCode, reason }) => {
+      const apiKey = "c0ffee1234567890";
+      let calls = 0;
+      const model = createOpenAiCompatibleModel({
+        endpoint: "https://gateway.test/v1",
+        apiKey,
+        stream: true,
+        fetch: Object.assign(
+          async () => {
+            calls++;
+            return Response.json(
+              {
+                error: { ...error, request_id: "req_abc123", reasoning_content: "private" },
+                choices: [{ message: { content: "partial" } }],
+                request_id: "private",
+              },
+              { headers: { "x-request-id": `req_${apiKey}` } },
+            );
+          },
+          { preconnect: fetch.preconnect },
+        ),
+      });
+      const failure = await model.generate(request({ model: "model-1" })).catch((e: unknown) => e);
+      expect(failure).toMatchObject({
+        code: "upstream_error",
+        httpStatus: 200,
+        upstreamCode,
+        reason,
+        requestId: "req_abc123",
+      });
+      expect(`${String(failure)} ${JSON.stringify(failure)}`).not.toMatch(
+        /private|partial|c0ffee1234567890/,
+      );
+      expect(calls).toBe(1);
+    },
+  );
+
   test("times out and distinguishes it from cancellation", async () => {
     // Integration test of transport timing: the provider's timeout is real HTTP timeout behavior.
     const server = await harness((_body, response) => {
@@ -327,4 +427,156 @@ describe("OpenAI-compatible transport", () => {
     controller.abort();
     await expect(pending).rejects.toMatchObject({ code: "cancelled" });
   });
+});
+
+describe("HTTP 429 evidence", () => {
+  const secret = "c0ffee1234567890";
+
+  async function limited(response: Response): Promise<ProviderTransportError> {
+    let calls = 0;
+    const model = createOpenAiCompatibleModel({
+      endpoint: "https://gateway.test/v1",
+      apiKey: secret,
+      fetch: Object.assign(
+        async () => {
+          calls++;
+          return response;
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    });
+    const error: unknown = await model
+      .generate(request({ model: "model-1" }))
+      .catch((e: unknown) => e);
+    expect(calls).toBe(1);
+    expect(error).toBeInstanceOf(ProviderTransportError);
+    if (!(error instanceof ProviderTransportError)) throw new Error("expected provider failure");
+    expect(error.code).toBe("http_error");
+    expect(error.httpStatus).toBe(429);
+    expect(`${error.message} ${JSON.stringify(error)}`).not.toMatch(
+      /c0ffee1234567890|private-prompt|secret-upstream|arbitrary-header/,
+    );
+    return error;
+  }
+
+  test.each([
+    [{ code: "insufficient_quota", message: "secret-upstream" }, "quota"],
+    [{ code: "rate_limit_exceeded", type: "requests" }, "requests"],
+    [{ type: "tokens" }, "tokens"],
+    [{ code: "concurrency_limit_exceeded" }, "concurrency"],
+    [{ type: "engine_overloaded" }, "capacity"],
+    [
+      { message: "You exceeded your current quota, please check your plan and billing details." },
+      "quota",
+    ],
+    [{ message: "Rate limit reached for model on tokens per min (TPM): Limit 12000." }, "tokens"],
+    [{ message: "litellm.RateLimitError: RPM limit exceeded. private-prompt" }, "requests"],
+    [{ message: "Rate limit error. Limit type: tpm. Current limit: 1000." }, "tokens"],
+    [{ message: "Max parallel request limit reached for this virtual key." }, "concurrency"],
+    [{ message: "No deployments available for selected model. Try again later." }, "capacity"],
+  ] as const)("classifies only a safe reason from %j", async (errorBody, reason) => {
+    const error = await limited(Response.json({ error: errorBody }, { status: 429 }));
+    expect(error.rateLimit).toEqual({ reason });
+  });
+
+  test("classifies explicit plain-text limits and keeps only approved header evidence", async () => {
+    const error = await limited(
+      new Response("Too many concurrent requests; secret-upstream.", {
+        status: 429,
+        headers: {
+          "retry-after": "13",
+          "x-request-id": "req_abc123",
+          authorization: `Bearer ${secret}`,
+          "x-litellm-debug": "arbitrary-header",
+        },
+      }),
+    );
+    expect(error.rateLimit).toEqual({
+      reason: "concurrency",
+      retryAfterSeconds: 13,
+      requestId: "req_abc123",
+    });
+  });
+
+  test.each([
+    {
+      error: {
+        code: "rate_limit_exceeded",
+        type: "too_many_requests",
+        message: "Too Many Requests",
+      },
+    },
+    { error: { code: "private-prompt", message: `secret-upstream ${secret}` } },
+    { error: { message: "LiteLLM Virtual Key TPM/RPM Limit Exceeded." } },
+    { error: { message: "TPM limit exceeded; RPM limit reached." } },
+    { error: { message: { code: "insufficient_quota" }, details: { type: "tokens" } } },
+    { messages: [{ content: "insufficient quota" }] },
+    { error: { code: "insufficient_quota", type: "tokens" } },
+    { error: { code: "concurrency_limit_exceeded", message: "RPM limit exceeded" } },
+  ])("does not infer a cause from generic, ambiguous or unrelated fields", async (payload) => {
+    expect((await limited(Response.json(payload, { status: 429 }))).rateLimit).toBeUndefined();
+  });
+
+  test.each([
+    [secret, "-1"],
+    [`req_${secret}`, "1.5"],
+    ["Bearer private-prompt", "yesterday"],
+    ["sk-secret-upstream", "9007199254740992"],
+    ["req_abc,req_def", "5, 7"],
+    ["a".repeat(129), "not-a-date"],
+  ])("drops unsafe request IDs and invalid Retry-After values", async (id, retry) => {
+    const error = await limited(
+      new Response(null, {
+        status: 429,
+        headers: { "x-request-id": id, "retry-after": retry },
+      }),
+    );
+    expect(error.rateLimit).toBeUndefined();
+  });
+
+  test("parses HTTP-date Retry-After and a gateway correlation ID even with malformed JSON", async () => {
+    const id = "70f3a218-ab6d-41b4-ac8d-9c8e74defada";
+    const error = await limited(
+      new Response('{"error":{"code":"insufficient_quota"', {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "retry-after": new Date(Date.now() + 3600_000).toUTCString(),
+          "x-litellm-call-id": id,
+        },
+      }),
+    );
+    expect(error.rateLimit?.requestId).toBe(id);
+    expect(error.rateLimit?.retryAfterSeconds).toBeGreaterThan(0);
+    expect(error.rateLimit?.retryAfterSeconds).toBeLessThanOrEqual(3600);
+    expect(error.rateLimit?.reason).toBeUndefined();
+  });
+
+  test.each(["oversize", "errored", "stalled"])(
+    "preserves status and headers on %s bodies",
+    async (mode) => {
+      let cancelled = false;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (mode === "errored") controller.error(new Error("secret-upstream"));
+          else if (mode === "oversize") {
+            controller.enqueue(new TextEncoder().encode("Insufficient quota " + "x".repeat(8192)));
+          }
+          // Leave oversize and stalled streams open until the diagnostic reader cancels.
+        },
+        cancel() {
+          cancelled = true;
+          return new Promise<void>(() => {});
+        },
+      });
+      const error = await limited(
+        new Response(body, {
+          status: 429,
+          headers: { "retry-after": "0" },
+        }),
+      );
+      expect(error.rateLimit).toEqual({ retryAfterSeconds: 0 });
+      if (mode !== "errored") expect(cancelled).toBe(true);
+    },
+  );
 });

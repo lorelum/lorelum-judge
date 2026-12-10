@@ -107,6 +107,29 @@ function fixture(text = "first\nsecond\n", mode: "plain" | "escaped" = "plain") 
   return { context, raw, item, problem };
 }
 
+test("only bounded evidence gaps carry read selectors; old untyped questions remain valid", () => {
+  const { context, raw } = fixture();
+  const question = {
+    id: "q",
+    criterionId: "c1",
+    question: "What is the intended unit?",
+    reason: "Changes the recommendation.",
+    evidenceIds: [],
+  };
+  const read = { path: "consumer.ts", side: "new", startLine: 1, endLine: 24 };
+  for (const pending of [
+    question,
+    { ...question, kind: "author" },
+    { ...question, kind: "evidence", read },
+  ])
+    expect(validateReviewResultV2({ ...raw, pending: [pending] }, context).ok).toBe(true);
+  for (const pending of [
+    { ...question, kind: "author", read },
+    { ...question, kind: "evidence", read: { ...read, endLine: 25 } },
+  ])
+    expect(validateReviewResultV2({ ...raw, pending: [pending] }, context).ok).toBe(false);
+});
+
 test("one missing criterion produces one diagnostic and keeps normalized legal verdicts", () => {
   const { context, raw } = fixture();
   raw.verdicts.pop();

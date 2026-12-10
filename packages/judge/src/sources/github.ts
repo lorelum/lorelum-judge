@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import type { CodeSide, CodeSourceRole, CodeTarget } from "@lorelum/judge-protocol";
+import { migrationJournals } from "./pull-context.js";
 import { SourceCollector, validRequest } from "./shared.js";
 import type { SourceOptions, SourceReadRequest, SourceSession } from "./types.js";
 
@@ -21,10 +22,31 @@ const string = (value: unknown): string => {
 };
 const sha = (value: unknown): string => {
   const result = string(value);
-  if (!/^[a-f0-9]{40,64}$/i.test(result)) throw new Error("invalid_object_identity");
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(result)) throw new Error("invalid_object_identity");
   return result;
 };
 const component = (value: string) => encodeURIComponent(value);
+
+/** Acquisition order only. Lower-ranked paths remain in the pinned tree inventory. */
+export function githubComparisonPriority(path: string): number {
+  if (
+    /(?:^|\/)(?:__snapshots__|__generated__|migrations\/[^/]+\/meta)\//i.test(path) ||
+    /(?:^|\/)(?:package-lock\.json|bun\.lockb?|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|go\.sum)$/i.test(
+      path,
+    )
+  )
+    return 2;
+  if (
+    /\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|kts?|cs|swift|c(?:pp|xx|c)?|h(?:pp|xx)?|sql|sh|php|scala|vue|svelte)$/i.test(
+      path,
+    ) &&
+    !/(?:^|\/)(?:__tests__|tests?|specs?|docs|fixtures?)\/|\.(?:test|spec)\.[^.]+$/i.test(path) &&
+    !/(?:^|\/)test_[^/]+\.py$|_test\.go$/i.test(path)
+  )
+    return 0;
+  return 1;
+}
+
 function routeOf(raw: string): Route {
   const url = new URL(raw);
   if (
@@ -62,12 +84,16 @@ function routeOf(raw: string): Route {
 export async function collectGithubSource(
   target: Extract<CodeTarget, { kind: "github" }>,
   options: SourceOptions,
+  supplementaryReads = 0,
 ): Promise<SourceSession> {
   const collector = new SourceCollector(options);
   const { snapshot, limits } = collector;
   const views: View[] = [];
   const trees = new Map<string, Promise<Tree>>();
   const blobs = new Map<string, Uint8Array>();
+  const changedPaths = new Set<string>();
+  let reservedSlots = 0;
+  let reservedBytes = 0;
   let root: Route | undefined;
   let verifyState: (() => Promise<boolean>) | undefined;
   const requirementVerifiers: { source: string; verify: () => Promise<boolean> }[] = [];
@@ -238,10 +264,20 @@ export async function collectGithubSource(
       omitted(path, "symlink_not_followed");
       return;
     }
-    const cacheKey = `${selected.repo}:${entry.sha}`;
-    let data = blobs.get(cacheKey);
+    // Don't spend API or raw-byte budget fetching a blob we already know won't fit.
+    if (!request && !collector.canEmitItem(path, 0, reservedSlots)) return;
+    const byteReserve =
+      !request && reservedBytes && snapshot.items.some((item) => item.role === "target")
+        ? reservedBytes
+        : 0;
+    // Both views are authorized separately; only verified Git object bytes are shared.
+    let data = blobs.get(entry.sha);
     if (data === undefined) {
-      if (entry.size !== undefined && !collector.canAcquireBytes(entry.size, path)) return;
+      if (
+        entry.size !== undefined &&
+        !collector.canAcquireBytes(entry.size, path, false, byteReserve)
+      )
+        return;
       const blob = object(await api(selected.repo, `git/blobs/${entry.sha}`));
       if (
         sha(blob.sha) !== entry.sha ||
@@ -249,7 +285,7 @@ export async function collectGithubSource(
         typeof blob.size !== "number"
       )
         throw new Error("invalid_blob");
-      if (!collector.canAcquireBytes(blob.size, path)) return;
+      if (!collector.canAcquireBytes(blob.size, path, false, byteReserve)) return;
       const bytes = Buffer.from(string(blob.content).replace(/\s/g, ""), "base64");
       if (!collector.reserveBytes(bytes.byteLength, path)) return;
       if (bytes.byteLength !== blob.size) throw new Error("invalid_blob_size");
@@ -260,8 +296,10 @@ export async function collectGithubSource(
       )
         throw new Error("blob_identity_mismatch");
       data = bytes;
-      blobs.set(cacheKey, data);
+      blobs.set(entry.sha, data);
     }
+    if (byteReserve && !collector.canEmitItem(path, data.byteLength, reservedSlots, byteReserve))
+      return;
     collector.add({
       path,
       bytes: data,
@@ -270,6 +308,9 @@ export async function collectGithubSource(
       version: selected.sha,
       provenance: "github",
       ...(request ? { request } : {}),
+      ...(supplementaryReads && root?.kind === "pull" && request?.kind === "search"
+        ? { searchContextLines: 12 }
+        : {}),
     });
   };
   const collectTree = async (selected: View, prefix = "", role: CodeSourceRole = "target") => {
@@ -313,7 +354,16 @@ export async function collectGithubSource(
         : "";
     const text = title + location + body;
     if (!collector.discover(path)) return false;
+    const protectedReference =
+      role === "requirement" || (root?.fragment && path.endsWith(`#${root.fragment}`));
     const bytes = Buffer.from(text);
+    if (
+      !protectedReference &&
+      reservedSlots &&
+      (!collector.canEmitItem(path, bytes.byteLength, reservedSlots, reservedBytes) ||
+        !collector.canAcquireBytes(bytes.byteLength, path, false, reservedBytes))
+    )
+      return true;
     if (collector.reserveBytes(bytes.byteLength, path))
       collector.add({
         path,
@@ -383,21 +433,66 @@ export async function collectGithubSource(
         .filter((entry) => entry.type !== "tree" && !current.tree.entries.has(entry.path))
         .map((entry) => entry.path);
     }
-    const paths = [...new Set([...old.tree.entries.keys(), ...current.tree.entries.keys()])].sort();
-    for (const path of paths) {
+    let candidates: { path: string; view: View; priority: number; sideOrder: number }[] = [];
+    for (const path of new Set([...old.tree.entries.keys(), ...current.tree.entries.keys()])) {
       const before = old.tree.entries.get(path);
       const after = current.tree.entries.get(path);
       if (before?.type === "tree" && after?.type === "tree") continue;
       if (before?.sha === after?.sha && before?.mode === after?.mode) continue;
-      if (!collector.discover(path)) break;
-      for (const selected of [old, current]) {
-        const entry = selected.tree.entries.get(path);
-        if (!entry || entry.type === "tree") continue;
-        try {
-          await readFile(selected, path, "target");
-        } catch (error) {
-          omitted(path, errorCode(error));
-        }
+      const hasNew = after !== undefined && after.type !== "tree";
+      const hasOld = before !== undefined && before.type !== "tree";
+      if (!hasNew && !hasOld) continue;
+      changedPaths.add(path);
+      const priority = githubComparisonPriority(path);
+      if (hasNew) candidates.push({ path, view: current, priority, sideOrder: 0 });
+      if (hasOld) candidates.push({ path, view: old, priority, sideOrder: hasNew ? 2 : 1 });
+    }
+    // Within a tier: changed head files, deleted files, then the baseline
+    // copies of modified files. All stay discoverable for an exact read.
+    candidates.sort(
+      (a, b) =>
+        a.priority - b.priority ||
+        a.sideOrder - b.sideOrder ||
+        (a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
+    );
+    // An unchanged registration file is not among the changed blobs. Read a
+    // bounded number from the pinned trees before ordinary changes exhaust the
+    // source budget; leave the supplementary reserve for the planner's callers.
+    const companionByteLimit = Math.min(16_384, Math.floor(limits.maxBytes / 16));
+    const journals =
+      root?.kind === "pull" && supplementaryReads
+        ? migrationJournals(changedPaths, snapshot.discovered)
+            .filter((path) =>
+              [current, old].every((view) => {
+                const entry = view.tree.entries.get(path);
+                return !entry || (entry.size !== undefined && entry.size <= companionByteLimit);
+              }),
+            )
+            .slice(0, 4)
+        : [];
+    const first = candidates[0];
+    if (first && journals.length) {
+      const companions = journals.flatMap((path) =>
+        [current, old]
+          .filter(
+            (view) =>
+              view.tree.entries.get(path)?.type === "blob" &&
+              !(first.path === path && first.view === view),
+          )
+          .map((view) => ({ path, view, priority: 0, sideOrder: 0 })),
+      );
+      candidates = [
+        first,
+        ...companions,
+        ...candidates.filter((c) => c !== first && !journals.includes(c.path)),
+      ];
+    }
+    for (const { view: selected, path } of candidates) {
+      const role = changedPaths.has(path) ? "target" : "context";
+      try {
+        await readFile(selected, path, role);
+      } catch (error) {
+        omitted(path, errorCode(error));
       }
     }
     if (!old.tree.complete || !current.tree.complete) issue("comparison_incomplete", target.url);
@@ -452,10 +547,13 @@ export async function collectGithubSource(
         path.includes("://")
       )
         throw new Error("path_not_authorized");
-      const side = request.side ?? (views.some((v) => v.side === "new") ? "new" : "current");
+      // "current" is relative to this pinned source, never the repository's moving default branch.
+      const defaultSide = views.some((v) => v.side === "new") ? "new" : "current";
+      const side = !request.side || request.side === "current" ? defaultSide : request.side;
       const selected = views.find((v) => v.side === side);
       if (!selected) throw new Error("side_unavailable");
-      if (request.kind === "read") await readFile(selected, path, "context", request);
+      if (request.kind === "read")
+        await readFile(selected, path, changedPaths.has(path) ? "target" : "context", request);
       else if (request.kind === "list") {
         for (const entry of selected.tree.entries.values()) {
           if (!path || entry.path === path || entry.path.startsWith(`${path}/`)) {
@@ -465,13 +563,32 @@ export async function collectGithubSource(
         if (!selected.tree.complete) issue("list_incomplete", path);
       } else if (request.kind === "search") {
         // Search is literal and local to the pinned tree; no code-search index can silently use another revision.
-        for (const entry of selected.tree.entries.values()) {
-          if (
-            entry.type !== "blob" ||
-            (path && entry.path !== path && !entry.path.startsWith(`${path}/`))
-          )
-            continue;
-          await readFile(selected, entry.path, "context", request);
+        const inScope = (entry: Entry) =>
+          entry.type === "blob" &&
+          (!path || entry.path === path || entry.path.startsWith(`${path}/`));
+        const preparingPull = root.kind === "pull" && supplementaryReads > 0;
+        const initialCount = snapshot.items.length;
+        // A single broad selector must not spend the entire request/slot
+        // allowance needed for the rest of the trace and source verification.
+        const entries = preparingPull
+          ? [...selected.tree.entries.values()]
+              .filter(inScope)
+              .sort((a, b) => githubComparisonPriority(a.path) - githubComparisonPriority(b.path))
+          : selected.tree.entries.values();
+        let inspected = 0;
+        for (const entry of entries) {
+          if (!inScope(entry)) continue;
+          if (preparingPull && (inspected >= 24 || snapshot.items.length - initialCount >= 4)) {
+            issue("search_incomplete", path, false, "PR search window exhausted");
+            break;
+          }
+          inspected++;
+          await readFile(
+            selected,
+            entry.path,
+            changedPaths.has(entry.path) ? "target" : "context",
+            request,
+          );
         }
         if (!selected.tree.complete) issue("search_incomplete", path);
       } else throw new Error("unsupported_read_kind");
@@ -589,8 +706,22 @@ export async function collectGithubSource(
       authorize(headRepo);
       verifyState = async () => {
         const next = object(await api(repo, `pulls/${number}`));
-        return sha(object(next.base).sha) === baseSha && sha(object(next.head).sha) === headSha;
+        const nextHead = object(next.head);
+        return (
+          sha(object(next.base).sha) === baseSha &&
+          sha(nextHead.sha) === headSha &&
+          string(object(nextHead.repo).full_name).toLowerCase() === headRepo.toLowerCase()
+        );
       };
+      // Keep room for a caller selected during preparation, but never displace
+      // the PR description and its only target in a very small budget.
+      reservedSlots = Math.max(
+        0,
+        Math.min(supplementaryReads, Math.ceil(limits.maxFiles / 8), limits.maxFiles - 2),
+      );
+      reservedBytes = reservedSlots
+        ? Math.min(Math.ceil(limits.maxBytes / 8), reservedSlots * limits.maxFileBytes)
+        : 0;
       material(row, `https://github.com/${repo}/pull/${number}`, "context");
       await comparison(repo, baseSha, headRepo, headSha, "pull:merge-base", true);
       await pages(repo, `issues/${number}/comments`, (comment) =>
@@ -650,7 +781,7 @@ export async function collectGithubSource(
       !snapshot.items.some((item) => item.role === "target" || item.role === "requirement"),
     );
   }
-  return { snapshot, read, verify };
+  return { snapshot, readSides: [...new Set(views.map(({ side }) => side))], read, verify };
 }
 function errorCode(error: unknown): string {
   // Never surface fetch error messages/URLs/headers, which can contain caller secrets.

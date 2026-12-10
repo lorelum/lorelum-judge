@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { CodeEvaluationReport, CodeProblem, CodeSourceItem } from "@lorelum/judge-protocol";
 import { readEvaluation } from "../src/evaluation-reading.js";
+import { assessedObservations, readObservations } from "../src/reading-observations.js";
 
 type Result = NonNullable<CodeEvaluationReport["result"]>;
 
@@ -62,6 +63,34 @@ function stored(result: Partial<Result> = {}): CodeEvaluationReport {
       followUps: [],
       ...result,
     },
+  };
+}
+
+function execution(
+  attempt: NonNullable<CodeEvaluationReport["execution"]>["attempts"][number],
+): NonNullable<CodeEvaluationReport["execution"]> {
+  return {
+    schema: "lorelum.judge.review-execution/v2",
+    id: "review",
+    inputIdentity: "input",
+    definitionIdentity: "definition",
+    instrumentIdentity: "instrument",
+    sourceIdentity: "snapshot",
+    planIdentity: "plan",
+    plannedCount: 1,
+    instrument: {
+      schema: "lorelum.judge.instrument-profile/v2",
+      method: {
+        kind: "program",
+        checker: { id: "checker" },
+        implementationVersion: "1",
+        resultProtocolVersion: "2",
+        parserVersion: "1",
+        runtime: { name: "test", version: "1" },
+        repetitions: 1,
+      },
+    },
+    attempts: [attempt],
   };
 }
 
@@ -518,44 +547,20 @@ test("preparation can recover the exact omitted revision as context", () => {
     { ...source("recovered", path), role: "context" },
   );
   expect(readEvaluation(report).summary).toContain("采集时曾未取得 reader.ts");
-  report.execution = {
-    schema: "lorelum.judge.review-execution/v2",
-    id: "review",
-    inputIdentity: "input",
-    definitionIdentity: "definition",
-    instrumentIdentity: "instrument",
-    sourceIdentity: "snapshot",
-    planIdentity: "plan",
-    plannedCount: 1,
-    instrument: {
-      schema: "lorelum.judge.instrument-profile/v2",
-      method: {
-        kind: "program",
-        checker: { id: "checker" },
-        implementationVersion: "1",
-        resultProtocolVersion: "2",
-        parserVersion: "1",
-        runtime: { name: "test", version: "1" },
-        repetitions: 1,
-      },
+  report.execution = execution({
+    id: "first",
+    index: 0,
+    status: "completed",
+    evidenceBundle: {
+      schema: "lorelum.judge.evidence-bundle/v1",
+      items: ["old", "recovered"].map((id) => ({
+        schema: "lorelum.judge.evidence-item/v1",
+        id,
+        status: "present",
+        render: { state: "rendered", originalLength: 1, renderedLength: 1 },
+      })),
     },
-    attempts: [
-      {
-        id: "first",
-        index: 0,
-        status: "completed",
-        evidenceBundle: {
-          schema: "lorelum.judge.evidence-bundle/v1",
-          items: ["old", "recovered"].map((id) => ({
-            schema: "lorelum.judge.evidence-item/v1",
-            id,
-            status: "present",
-            render: { state: "rendered", originalLength: 1, renderedLength: 1 },
-          })),
-        },
-      },
-    ],
-  };
+  });
   const { summary } = readEvaluation(report);
   expect(summary).not.toMatch(/未取得|reader\.ts（修改后）|建议批准/);
   // The first omission was recovered. A later, unmentioned omission is still a real limit.
@@ -567,4 +572,196 @@ test("preparation can recover the exact omitted revision as context", () => {
   expect(remaining).not.toContain("reader.ts");
   report.source.items.find((s) => s.id === "recovered")!.version = "other";
   expect(readEvaluation(report).summary).toContain("reader.ts（修改后）");
+});
+
+test("the default reading keeps a singly linked author paragraph with the evidence for that finding", () => {
+  const advice = "先核对此字段是否仍有旧调用方。若有，保持两种格式兼容。";
+  const entry = {
+    text: advice,
+    criterionIds: [],
+    problemIds: [mismatch.id],
+    evidenceIds: ["harness"],
+  };
+  const report = stored({ problems: [mismatch], summary: [entry] });
+  const { summary } = readEvaluation(report);
+  for (const text of [
+    advice,
+    mismatch.rationale,
+    mismatch.condition,
+    mismatch.impact,
+    "design.md:55–63",
+  ])
+    expect(summary.split(text)).toHaveLength(2);
+
+  // A second, conflicting paragraph isn't a reason to choose a fix for the author.
+  report.result!.summary.push({ ...entry, text: "不再兼容旧格式。" });
+  const ambiguous = readEvaluation(report);
+  expect(ambiguous.summary + ambiguous.details).not.toMatch(/旧调用方|不再兼容旧格式/);
+  expect(ambiguous.summary).toContain(mismatch.rationale);
+});
+
+test("a separate concern on the same criterion survives; repeated questions keep each premise once", () => {
+  const constraint = "另一条入口在断线后没有保存偏移量。";
+  const question = "恢复连接时能否继续？";
+  const first = "只看到写入流程。";
+  const second = "恢复入口属于下游。";
+  const report = stored({
+    problems: [mismatch],
+    verdicts: [{ ...verdict(mismatch.criterionId, "weak", constraint), evidenceIds: ["resume"] }],
+    pending: [first, second].map((reason, i) => ({
+      ...pendingRanking,
+      id: `q${i}`,
+      question,
+      reason,
+    })),
+    summary: [
+      { text: `${question}\n${first}`, criterionIds: [], problemIds: [], evidenceIds: ["design"] },
+    ],
+  });
+  report.source.items.push(source("resume", "resume.ts"));
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain(constraint);
+  for (const text of [question, first, second])
+    expect((summary + details).split(text)).toHaveLength(2);
+});
+
+test("a comment cited alongside code is a reported finding, not an independently established change", () => {
+  const report = stored({
+    problems: [{ ...mismatch, evidenceIds: [...mismatch.evidenceIds, "comment"] }],
+  });
+  report.status = "completed";
+  report.source.items.push({ ...source("comment", "PR#comment"), role: "opinion" });
+  const { summary, details } = readEvaluation(report);
+  expect(summary).not.toMatch(/发现了具体问题|未确认有本次新增|成功\/失败状态名/);
+  expect(details).toContain("有待独立核实的发现");
+  expect(details).toContain(mismatch.title);
+  expect(details).toContain("PR#comment");
+});
+
+test("only assessed entries survive a rejected finding and only as a local observation", () => {
+  const rejected = "Discarded byte counter";
+  const dependent = "This conclusion depends on discarded-counter.";
+  const independent = "The shared validator trims the input.";
+  const report = stored({
+    problems: [mismatch],
+    pending: [{ ...pendingRanking, criterionId: mismatch.criterionId }],
+    verdicts: [verdict(mismatch.criterionId, "weak", dependent)],
+    summary: [independent, dependent].map((text) => ({
+      text,
+      evidenceIds: ["protocol"],
+      problemIds: [],
+      criterionIds: [],
+    })),
+  });
+  const attempt = execution({
+    id: "first",
+    index: 0,
+    status: "partial",
+    result: report.result!,
+    verdicts: report.result!.verdicts,
+    evidenceBundle: {
+      schema: "lorelum.judge.evidence-bundle/v1",
+      items: report.source.items.map((source) => ({
+        id: source.id,
+        schema: "lorelum.judge.evidence-item/v1",
+        status: "present",
+        contentIdentity: source.contentIdentity,
+        render: { state: "rendered", originalLength: 80, renderedLength: 80 },
+      })),
+    },
+    issues: [
+      {
+        code: "report_mismatch",
+        path: "$.problems[1].attribution",
+        message: "untrusted diagnostic",
+      },
+    ],
+    rawResult: { problems: [{}, { id: "discarded-counter", title: rejected }] },
+  });
+  report.execution = attempt;
+  expect(readEvaluation(report).summary).toContain("未通过一致性校验");
+  const projected = assessedObservations(report)!;
+  expect(projected.status).toBe("failed");
+  const issues = attempt.attempts[0].issues!;
+  const text = readObservations(projected.observations, issues);
+  expect(text).toContain("不能据此作整体判断或启动规划");
+  expect(text).toContain("design.md:55–63（修改后）");
+  expect(text).toContain(independent);
+  expect(text).toContain(pendingRanking.question);
+  expect(text).not.toContain("已定位的问题");
+  for (const leaked of [dependent, rejected, "untrusted diagnostic"])
+    expect(text).not.toContain(leaked);
+
+  report.result!.pending = [];
+  const items = attempt.attempts[0].evidenceBundle!.items;
+  items.push({
+    ...items[0]!,
+    id: "disagrees",
+    status: "contradiction",
+    conflictsWith: ["protocol"],
+  });
+  const conflicted = assessedObservations(report)!.observations.find((entry) =>
+    entry.text.includes(mismatch.title),
+  );
+  expect(conflicted?.kind).toBe("conditional");
+  expect(conflicted?.text).toContain("存在冲突");
+  items[0]!.render = { state: "withheld", originalLength: 80, renderedLength: 0 };
+  const withheld = assessedObservations(report);
+  expect(withheld?.observations.some((entry) => entry.text.includes(mismatch.title))).toBe(false);
+
+  report.result = { ...report.result!, problems: [] };
+  expect(assessedObservations(report)).toBeUndefined();
+  delete report.result;
+  expect(assessedObservations(report)).toBeUndefined();
+  expect(readEvaluation(report).summary).toContain("没有形成评价结果");
+});
+
+test("legacy notes and uncited projected findings do not acquire a confirmed location", () => {
+  const text = readObservations(
+    [
+      { text: "Legacy note", citations: [{ evidenceId: "a", location: "input.ts:8" }] },
+      { text: "Unlocated claim", kind: "finding", citations: [] },
+      { text: "p2 caused a regression.", citations: [] },
+      { text: "p20 remains open.", citations: [] },
+    ],
+    [{ code: "report_mismatch", path: "$.problems[1].locations", message: "invalid" }],
+  );
+  expect(text).not.toContain("已定位的问题");
+  expect(text).toContain("其他局部观察\n• Legacy note");
+  expect(text).toContain("条件或依据仍待核实\n• Unlocated claim");
+  expect(text).not.toContain("p2 caused a regression");
+  expect(text).toContain("p20 remains open");
+});
+
+test("post-review source excerpts stay in the coverage record beside the unanswered question", () => {
+  const line = "补读记录：src/read.ts:42（修改前，base） <script>old input</script>";
+  const report = stored({ pending: [pendingRanking] });
+  report.limitations.push(line);
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain(pendingRanking.question);
+  expect(summary).not.toContain(line);
+  expect(details).toContain(`正式评价后的补读范围\n• ${line}`);
+});
+
+test("only a recorded author decision leaves the reviewer's evidence queue", () => {
+  const author = "旧消费者还需要兼容多久？";
+  const coverage = "没有检查桌面客户端。";
+  const report = stored({
+    pending: [
+      { ...pendingRanking, kind: "author", question: author, reason: "发布期限不在代码中。" },
+      { ...pendingRanking, id: "reader", kind: "evidence" },
+      {
+        ...pendingRanking,
+        id: "desktop",
+        kind: "coverage",
+        question: coverage,
+        reason: "本轮只读后端。",
+      },
+    ],
+  });
+  const { summary, details } = readEvaluation(report);
+  expect(summary).toContain(pendingRanking.question);
+  expect(summary).not.toContain(author);
+  expect(details).toContain(`需要作者决定的事项\n• ${author}`);
+  expect(details).toContain(`本次未覆盖的范围\n• ${coverage}`);
 });

@@ -4,7 +4,10 @@ import { Input } from "@lorelum/lumen-ui/components/input";
 import { Textarea } from "@lorelum/lumen-ui/components/textarea";
 import { useEffect, useRef, useState } from "react";
 import { DisclosureView } from "./disclosure-view.js";
+import { REVIEW_TEST_CODE, REVIEW_TEST_TIMEOUT_MS } from "./review-test-sample.js";
+import type { ReviewTrace } from "./review-trace.js";
 import type { SubmittedTask } from "./task-stop.js";
+import { CopyReportText, TurnDiagnostic } from "./turn-details.js";
 import type { ActionPayloads, WorkspaceAction } from "./workspace-actions.js";
 import type { WorkspaceConnectionView } from "./workspace-connection.js";
 import { formLines } from "./workspace-inventory.js";
@@ -45,6 +48,58 @@ const connectionTestMessages: ActionPayloads["chat.preview"]["messages"] = [
   { role: "user", content: "连接检查：请回复“连接成功”。" },
 ];
 
+function SavedTraceLookup({ connection }: { connection: WorkspaceConnectionView }) {
+  const [id, setId] = useState("");
+  const [trace, setTrace] = useState<ReviewTrace | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  return (
+    <details className="section">
+      <summary>按诊断 ID 读取已保存的记录</summary>
+      <p>仅查看本地宿主保存的检查点，不会恢复对话、重新提交材料或调用模型。</p>
+      <form
+        onSubmit={async (event) => {
+          event.preventDefault();
+          if (loading || !id.trim()) return;
+          setError("");
+          setTrace(null);
+          setLoading(true);
+          try {
+            setTrace(await connection.readTrace(id.trim()));
+          } catch (reason) {
+            setError(reason instanceof Error ? reason.message : "无法读取诊断记录。");
+          } finally {
+            setLoading(false);
+          }
+        }}
+      >
+        <label className="field">
+          诊断 ID（UUID）
+          <Input
+            value={id}
+            disabled={loading}
+            autoComplete="off"
+            onChange={(event) => {
+              setId(event.target.value);
+              setError("");
+              setTrace(null);
+            }}
+          />
+        </label>
+        <Button type="submit" disabled={!connection.state || loading || !id.trim()}>
+          {loading ? "正在读取…" : "读取诊断记录"}
+        </Button>
+      </form>
+      {error && (
+        <p role="alert" className="notice error">
+          {error}
+        </p>
+      )}
+      {trace && <TurnDiagnostic trace={trace} />}
+    </details>
+  );
+}
+
 export function ModelSettings(
   props: DialogProps & {
     onOfflineSelected: (path: string) => void;
@@ -67,6 +122,17 @@ export function ModelSettings(
   const testRequest = useRef<string | null>(null);
   const testing = !!connection.localTask && connection.localTask.requestId === testRequest.current;
   const chatDisclosure = state?.chatDisclosure;
+  const reviewTest = state?.reviewTest;
+  const selectionId = state?.model?.selectionId;
+  const reviewTestText =
+    reviewTest &&
+    [
+      `评价自检：${{ running: "进行中", passed: "通过", failed: "失败", timed_out: "超时" }[reviewTest.status]}`,
+      `模型：${reviewTest.model}`,
+      `阶段：${reviewTest.stage === "formal" ? "正式评价" : "结果校验"}`,
+      `耗时：${(reviewTest.elapsedMs / 1000).toFixed(1)} 秒`,
+      reviewTest.message,
+    ].join("\n");
   const previewMatches =
     !!chatDisclosure &&
     JSON.stringify(chatDisclosure.request.messages) === JSON.stringify(connectionTestMessages);
@@ -168,7 +234,14 @@ export function ModelSettings(
           />
         </label>
         <Button
-          disabled={!state || requestPending || testing || !endpoint.trim() || !modelName.trim()}
+          disabled={
+            !state ||
+            requestPending ||
+            testing ||
+            reviewTest?.status === "running" ||
+            !endpoint.trim() ||
+            !modelName.trim()
+          }
           onClick={() => {
             const credential = apiKey;
             setApiKey("");
@@ -252,7 +325,7 @@ export function ModelSettings(
         <Button
           variant="flat"
           onClick={() => void action("model.configured", {})}
-          disabled={requestPending}
+          disabled={requestPending || reviewTest?.status === "running"}
         >
           使用宿主配置的模型
         </Button>
@@ -282,7 +355,7 @@ export function ModelSettings(
           </label>
           <Button
             variant="flat"
-            disabled={requestPending || !offlineTarget}
+            disabled={requestPending || reviewTest?.status === "running" || !offlineTarget}
             onClick={() => {
               void action("model.offline", {
                 targetPath: offlineTarget,
@@ -297,6 +370,42 @@ export function ModelSettings(
           </Button>
         </details>
       </Card>
+      <section className="section" aria-labelledby="review-test-title">
+        <h3 id="review-test-title">评价自检</h3>
+        <p>
+          检查所选模型能否完成一次正式评价。点击运行即授权将以下固定公开示例和 Judge
+          内置评价指令发送给所选模型一次， 限时 {REVIEW_TEST_TIMEOUT_MS / 1000}{" "}
+          秒，不发送对话、草稿、PR 或工作区文件。
+        </p>
+        {selectionId ? (
+          <p>
+            模型：{state?.model?.config?.model} · 接收方：{state?.model?.recipient}
+          </p>
+        ) : (
+          <p>请先选择要检查的真实模型。</p>
+        )}
+        <pre className="result-text">
+          <code>{REVIEW_TEST_CODE}</code>
+        </pre>
+        <Button
+          disabled={!canStart || !selectionId}
+          onClick={() => {
+            if (selectionId && connection.canSubmit())
+              void action("model.reviewTest", { selectionId });
+          }}
+        >
+          运行评价自检
+        </Button>
+        {reviewTestText && (
+          <>
+            <pre role="status" className="result-text">
+              {reviewTestText}
+            </pre>
+            <CopyReportText text={reviewTestText} label="复制自检诊断" />
+          </>
+        )}
+      </section>
+      <SavedTraceLookup connection={connection} />
     </dialog>
   );
 }

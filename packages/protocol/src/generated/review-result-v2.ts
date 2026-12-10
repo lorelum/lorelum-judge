@@ -51,6 +51,13 @@ id: string
 criterionId: string
 question: string
 reason: string
+kind?: ("author" | "evidence" | "coverage")
+read?: {
+path: string
+side: ("old" | "new")
+startLine: number
+endLine: number
+}
 evidenceIds: Ids
 }
 export interface FollowUp {

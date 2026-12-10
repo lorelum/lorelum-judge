@@ -44,50 +44,61 @@ describe("local workspace model ports", () => {
     expect(result.value.acceptanceProposed).toBe(true);
   });
 
-  test("configured port calls the configured local endpoint and rejects config substitution", async () => {
-    let calls = 0;
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      async fetch(request) {
-        calls++;
-        const body = (await request.json()) as { model: string; temperature: number };
-        expect(body.model).toBe("demo");
-        expect(body.temperature).toBe(0);
-        return Response.json({
-          choices: [{ message: { content: "real transport" }, finish_reason: "stop" }],
+  test.each([false, true])(
+    "fixed endpoint and generation settings also apply to fast review (fast: %s)",
+    async (fast) => {
+      const modelName = fast ? "deepseek-v4.1-flash" : "demo";
+      let calls = 0;
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        async fetch(request) {
+          calls++;
+          const body = (await request.json()) as {
+            model: string;
+            temperature: number;
+            thinking?: unknown;
+          };
+          expect(body.model).toBe(modelName);
+          expect(body.temperature).toBe(0);
+          expect(body.thinking).toEqual(fast ? { type: "disabled" } : undefined);
+          return Response.json({
+            choices: [{ message: { content: "real transport" }, finish_reason: "stop" }],
+          });
+        },
+      });
+      try {
+        const fixed = createConfiguredModel({
+          endpoint: `http://127.0.0.1:${server.port}/v1`,
+          config: { model: modelName, temperature: 0 },
         });
-      },
-    });
-    try {
-      const fixed = createConfiguredModel({
-        endpoint: `http://127.0.0.1:${server.port}/v1`,
-        config: { model: "demo", temperature: 0 },
-      });
-      const request = {
-        runId: "test",
-        stepIndex: 0,
-        signal,
-        tools: [],
-        messages: [{ role: "user" as const, content: "hello" }],
-      };
-      const response = await fixed.model.generate(request);
-      expect(response.kind).toBe("message");
-      const reordered = await fixed.model.generate({
-        ...request,
-        config: { temperature: 0, model: "demo" },
-      });
-      expect(reordered.kind).toBe("message");
-      await expect(
-        fixed.model.generate({ ...request, config: { model: "other" } }),
-      ).rejects.toThrow("differs");
-      expect(calls).toBe(2);
-    } finally {
-      server.stop(true);
-    }
-  });
+        const model = fast ? fixed.fastReviewModel : fixed.model;
+        if (!model) throw new Error("Missing expected model port");
+        const request = {
+          runId: "test",
+          stepIndex: 0,
+          signal,
+          tools: [],
+          messages: [{ role: "user" as const, content: "hello" }],
+        };
+        const response = await model.generate(request);
+        expect(response.kind).toBe("message");
+        const reordered = await model.generate({
+          ...request,
+          config: { temperature: 0, model: modelName },
+        });
+        expect(reordered.kind).toBe("message");
+        await expect(model.generate({ ...request, config: { model: "other" } })).rejects.toThrow(
+          "differs",
+        );
+        expect(calls).toBe(2);
+      } finally {
+        server.stop(true);
+      }
+    },
+  );
 
-  test("configured port sends the approved message only to the configured URL", async () => {
+  test.each([false, true])("never redirects the approved message (fast: %s)", async (fast) => {
     const visited: string[] = [];
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -101,10 +112,12 @@ describe("local workspace model ports", () => {
       },
     });
     try {
-      const { model } = createConfiguredModel({
+      const fixed = createConfiguredModel({
         endpoint: new URL("/v1", server.url).href,
-        config: { model: "demo" },
+        config: { model: "deepseek-v4.1-flash" },
       });
+      const model = fast ? fixed.fastReviewModel : fixed.model;
+      if (!model) throw new Error("Missing expected model port");
       await expect(
         model.generate({
           runId: "redirect",

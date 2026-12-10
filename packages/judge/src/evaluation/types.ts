@@ -1,4 +1,4 @@
-import type { CodeEvaluationReport, CodeTarget } from "@lorelum/judge-protocol";
+import type { CodeEvaluationReport, CodeTarget, SourceSnapshot } from "@lorelum/judge-protocol";
 import type { ReviewMethodInput, ReviewPorts } from "../review/types.js";
 import type { SourceOptions } from "../sources/types.js";
 
@@ -27,6 +27,8 @@ export interface EvaluationLimits {
 export interface EvaluationPorts extends ReviewPorts {
   readonly method: Extract<ReviewMethodInput, { readonly kind: "llm" }>;
   readonly sources?: SourceOptions;
+  /** Host-authenticated public GitHub material for this exact PR, instead of a live reader. */
+  readonly savedPullSource?: SourceSnapshot;
   /** Explicit permission to disclose source-reader content to the configured model. */
   readonly allowModelDisclosure?: boolean;
   readonly limits?: EvaluationLimits;

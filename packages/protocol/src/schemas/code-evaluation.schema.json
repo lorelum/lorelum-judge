@@ -138,6 +138,17 @@
         "criterionId": { "$ref": "#/$defs/id" },
         "question": { "$ref": "#/$defs/text" },
         "reason": { "$ref": "#/$defs/text" },
+        "kind": { "enum": ["author", "evidence", "coverage"] },
+        "read": {
+          "type": "object", "additionalProperties": false,
+          "required": ["path", "side", "startLine", "endLine"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1, "maxLength": 1024 },
+            "side": { "enum": ["old", "new"] },
+            "startLine": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+            "endLine": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+          }
+        },
         "evidenceIds": { "$ref": "#/$defs/ids" }
       }
     },
@@ -250,6 +261,29 @@
         "error": { "$ref": "#/$defs/text" }
       }
     },
+    "recovery": {
+      "type": "object", "additionalProperties": false,
+      "required": ["pendingId", "formalInputIdentity", "planIdentity", "sourceIdentity", "item"],
+      "properties": {
+        "pendingId": { "$ref": "#/$defs/id" },
+        "formalInputIdentity": { "$ref": "#/$defs/identity" },
+        "planIdentity": { "$ref": "#/$defs/identity" },
+        "sourceIdentity": { "$ref": "#/$defs/identity" },
+        "item": { "$ref": "#/$defs/item" },
+        "requestIdentity": { "$ref": "#/$defs/identity" },
+        "responseIdentity": { "$ref": "#/$defs/identity" },
+        "observation": {
+          "type": "object", "additionalProperties": false,
+          "required": ["interpretation", "startLine", "endLine", "quote"],
+          "properties": {
+            "interpretation": { "type": "string", "minLength": 1, "maxLength": 1200 },
+            "startLine": { "type": "integer", "minimum": 1 },
+            "endLine": { "type": "integer", "minimum": 1 },
+            "quote": { "type": "string", "minLength": 1, "maxLength": 4096 }
+          }
+        }
+      }
+    },
     "report": {
       "type": "object",
       "additionalProperties": false,
@@ -277,6 +311,7 @@
         "execution": { "$ref": "urn:lorelum:judge:review-execution:v2" },
         "preparation": { "type": "array", "items": { "$ref": "#/$defs/preparation" } },
         "result": { "$ref": "#/$defs/result" },
+        "evidenceRecovery": { "$ref": "#/$defs/recovery" },
         "issues": { "type": "array", "items": { "$ref": "#/$defs/issue" } },
         "limitations": { "$ref": "#/$defs/strings" },
         "previousReportIdentity": { "$ref": "#/$defs/identity" },

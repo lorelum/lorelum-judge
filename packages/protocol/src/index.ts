@@ -3,6 +3,7 @@ export * from "./calibration.js";
 export * from "./code-evaluation.js";
 export * from "./code-evaluation-assessment.js";
 export * from "./code-evaluation-completion.js";
+export { quotesRecoveryItem, recoverySourceIdentity } from "./code-evaluation-recovery.js";
 export * from "./code-evaluation-validation.js";
 export * from "./code-suggestion.js";
 export * from "./criterion.js";

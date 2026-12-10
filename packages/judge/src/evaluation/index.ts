@@ -14,10 +14,15 @@ import {
   snapshot,
   validateCodeEvaluationReport,
   validateCodeTarget,
+  validateSourceSnapshot,
 } from "@lorelum/judge-protocol";
 import { executeCodeReview } from "../review/index.js";
 import { validateMethod } from "../review/method.js";
+import { collectGithubSource } from "../sources/github.js";
 import { collectCodeSources } from "../sources/index.js";
+import { migrationJournals } from "../sources/pull-context.js";
+import { matchesSavedPullSource, SAVED_PULL_UNVERIFIED } from "../sources/saved-pull.js";
+import { DEFAULT_SOURCE_LIMITS } from "../sources/shared.js";
 import type { SourceSession } from "../sources/types.js";
 import { isRecord } from "../type-guards.js";
 import {
@@ -27,6 +32,7 @@ import {
 } from "./finalize.js";
 import { evaluationEvidence, makeEvaluationPlan } from "./plan.js";
 import { type ContextSelection, prepareEvaluation } from "./prepare.js";
+import { recoverEvidence } from "./recover.js";
 import { CODE_REPORT_RENDERER_VERSION, renderCodeEvaluation } from "./render.js";
 import type { EvaluateCodeInput, EvaluateCodeResult, EvaluationPorts } from "./types.js";
 
@@ -140,6 +146,7 @@ export async function evaluateCode(
 ): Promise<EvaluateCodeResult> {
   let input: EvaluateCodeInput;
   let target: CodeTarget;
+  let saved: SourceSnapshot | undefined;
   let explicitRequirements: { id: string; text: string; source: string }[];
   try {
     if (!isRecord(raw)) throw new Error("input must be an object");
@@ -180,6 +187,28 @@ export async function evaluateCode(
     if (input.previousReport !== undefined) {
       const previous = validateCodeEvaluationReport(input.previousReport);
       if (!previous.ok) throw new Error("previousReport is not a valid evaluation report");
+    }
+    if (ports.savedPullSource !== undefined) {
+      const checked = validateSourceSnapshot(ports.savedPullSource);
+      if (
+        !checked.ok ||
+        target.kind !== "github" ||
+        !matchesSavedPullSource(checked.value, target.url)
+      )
+        throw new Error("saved source does not match a pinned public GitHub PR snapshot");
+      if (
+        input.context?.length ||
+        input.requirementSources?.length ||
+        input.previousReport !== undefined
+      )
+        throw new Error("saved PR evaluation cannot mix live selectors or a previous report");
+      saved = checked.value;
+      const comparison = saved.comparisons[0]!;
+      saved.issues.push({
+        code: SAVED_PULL_UNVERIFIED,
+        message: `基于已保存版本 ${comparison.head}，GitHub 当前版本未核验`,
+        source: comparison.source,
+      });
     }
     explicitRequirements = normalizeRequirements(input);
     if (ports.method?.kind !== "llm" || ports.model === undefined)
@@ -257,9 +286,11 @@ export async function evaluateCode(
     rendererVersion: CODE_REPORT_RENDERER_VERSION,
   };
   const diagnostics: SourceIssue[] = [];
+  const limitations: string[] = [];
   let phase: EvaluationStage = "sources";
   let failureStage: EvaluationStage | undefined;
   let freshness: SourceSnapshot | undefined;
+  let verifiedBeforePlan = false;
   try {
     const selectors = [
       target,
@@ -283,9 +314,16 @@ export async function evaluateCode(
       limits: { ...ports.sources?.limits },
       signal: controller.signal,
     };
+    const maxRounds = saved ? 0 : (ports.limits?.maxContextRounds ?? 2);
+    const maxReads = ports.limits?.maxRequestsPerRound ?? 8;
     for (const [index, selector] of selectors.entries()) {
+      if (saved) break; // No live source session or verification for a historical snapshot.
       if (controller.signal.aborted) throw new Error("cancelled");
-      sessions.push(await collectCodeSources(selector, sourceOptions));
+      sessions.push(
+        selector.kind === "github" && maxRounds > 0
+          ? await collectGithubSource(selector, sourceOptions, maxReads * maxRounds)
+          : await collectCodeSources(selector, sourceOptions),
+      );
       roles.push(index === 0 ? undefined : index < contextEnd ? "context" : "requirement");
     }
     const references: {
@@ -331,7 +369,7 @@ export async function evaluateCode(
       }
     }
     const refresh = () => {
-      source = mergeSources(sessions, roles);
+      source = saved ? { ...saved, items: [...saved.items] } : mergeSources(sessions, roles);
       for (const reference of references)
         addReference(source, reference.id, reference.text, reference.role, reference.name);
       report.source = source;
@@ -356,25 +394,84 @@ export async function evaluateCode(
     phase = "preparation";
     const preparationPorts: EvaluationPorts = { ...ports, signal: controller.signal };
     let selection: ContextSelection | undefined;
-    const maxRounds = ports.limits?.maxContextRounds ?? 2;
+    let readsLeft = maxRounds * maxReads;
+    let focusedIds = new Set<string>();
+    const singlePull =
+      saved || sessions.length === 1
+        ? source.comparisons.find(({ kind }) => kind === "pull:merge-base")
+        : undefined;
+    const itemLimit = sourceOptions.limits.maxFiles ?? DEFAULT_SOURCE_LIMITS.maxFiles;
+    const sessionInventory = sessions.map((session, index) => ({
+      index,
+      target: selectors[index],
+      readSides: session.readSides,
+    }));
     const taskRequest = `${request}\n\n显式要求（必须保留，不得由模型排除）：${JSON.stringify(explicitRequirements)}\n需逐条核实/复查的引用：${JSON.stringify(requiredFollowUps)}`;
     for (let round = 0; round <= maxRounds; round += 1) {
       if (controller.signal.aborted) throw new Error("cancelled");
+      // Spread the remaining PR slots over the remaining rounds: the first
+      // caller or barrel may point to a second file we don't yet know to read.
+      const slots = itemLimit - (sessions[0]?.snapshot.items.length ?? 0);
+      const remainingRounds = maxRounds - round;
+      const roundReads =
+        remainingRounds === 0 || (singlePull && slots <= 0)
+          ? 0
+          : singlePull
+            ? Math.min(maxReads, Math.max(1, Math.floor(slots / remainingRounds)))
+            : maxReads;
+      // A PR supplementary read supplies code, not new requirement sources.
+      // No final planning call is needed just to hand that evidence to review.
+      if (singlePull && selection && !roundReads) break;
       selection = await prepareEvaluation(
         taskRequest,
         source,
-        selectors.map((selector, index) => ({ index, target: selector })),
+        sessionInventory,
         preparationPorts,
         controller.signal,
         preparation,
         round,
-        round < maxRounds,
+        roundReads,
+        focusedIds,
+        singlePull?.source,
       );
+      for (const id of selection.prioritize ?? []) focusedIds.add(id);
       if (selection.reads.length === 0) break;
+      const roundFocus = new Set<string>();
       for (const read of selection.reads) {
         if (controller.signal.aborted) throw new Error("cancelled");
-        await sessions[read.session]?.read(read.request);
+        const session = sessions[read.session];
+        if (!session) throw new Error("invalid read session");
+        const previousLength = session.snapshot.items.length;
+        await session.read(read.request);
+        readsLeft--;
+        if (read.request.kind === "list" || !session.snapshot.comparisons.length) continue;
+        // Promote an exact requested excerpt, including a deduplicated full read
+        // of an item that was withheld by the previous prompt's character limit.
+        const side = read.request.side === "old" ? "old" : "new";
+        for (const [index, item] of session.snapshot.items.entries()) {
+          if (read.request.kind === "search") {
+            // Only promote results actually acquired by this bounded search;
+            // other files in the searched directory are not evidence of a hit.
+            if (item.provenance === "github" && index >= previousLength) roundFocus.add(item.id);
+            continue;
+          }
+          if (
+            item.provenance === "github" &&
+            item.path === read.request.path &&
+            item.side === side &&
+            (index >= previousLength ||
+              (item.startLine === (read.request.startLine ?? 1) &&
+                (read.request.endLine === undefined
+                  ? item.complete
+                  : item.endLine === read.request.endLine)))
+          )
+            roundFocus.add(item.id);
+        }
       }
+      // Refinements from this round (e.g. a precise range in a previously
+      // truncated file) must precede whole-file reads from earlier rounds.
+      for (const id of focusedIds) roundFocus.add(id);
+      focusedIds = roundFocus;
       refresh();
     }
     if (selection === undefined) throw new Error("preparation returned no plan");
@@ -434,6 +531,7 @@ export async function evaluateCode(
             ? "requirements"
             : selection.task;
     for (const session of sessions) await session.verify();
+    verifiedBeforePlan = true;
     refresh();
     if (controller.signal.aborted) throw new Error("cancelled");
     if (!source.consistent) throw new Error("source changed while reading");
@@ -452,10 +550,41 @@ export async function evaluateCode(
     report.plan = plan;
     report.planIdentity = planId.identity;
     phase = "evaluation";
+    if (singlePull) {
+      // Keep the selected caller/baseline first, then the actual sources of
+      // contracts and follow-ups before unrelated changed files consume space.
+      for (const { id } of references) focusedIds.add(id);
+      for (const { source: origin } of selection.requirements) focusedIds.add(origin);
+      for (const id of requiredFollowUps) focusedIds.add(id);
+      if (!saved) {
+        const paths = source.items.map(({ path }) => path);
+        const journals = new Set(
+          migrationJournals(
+            source.items.filter(({ role }) => role === "target").map(({ path }) => path),
+            paths,
+          ),
+        );
+        // A small pinned registration list can settle a question that the
+        // changed SQL by itself cannot. Keep both sides and the migration;
+        // a large manifest still needs an explicit targeted read.
+        const compactLimit = (plan.evidenceBudget ?? 180_000) / 4;
+        for (const item of source.items) {
+          if (
+            item.text.length <= compactLimit &&
+            (journals.has(item.path) || (item.role === "target" && /\.sql$/i.test(item.path)))
+          )
+            focusedIds.add(item.id);
+        }
+      }
+    }
     const evaluated = await executeCodeReview(
       {
         definition: plan.definition,
-        evidence: evaluationEvidence(source),
+        evidence: evaluationEvidence(
+          source,
+          focusedIds,
+          singlePull ? plan.evidenceBudget : undefined,
+        ),
         method: ports.method,
         plan,
         source,
@@ -472,12 +601,40 @@ export async function evaluateCode(
     }
     report.execution = evaluated.value.execution;
     if (evaluated.value.result !== undefined) report.result = evaluated.value.result;
+    if (singlePull && report.result?.pending.length && !controller.signal.aborted) {
+      const supplement = await recoverEvidence(
+        report.result.pending,
+        source,
+        plan,
+        report.execution,
+        sessions[0],
+        saved ? (ports.limits?.maxContextRounds === 0 ? 0 : 1) : readsLeft,
+        ports,
+        controller.signal,
+        limitations,
+      );
+      if (supplement) report.evidenceRecovery = supplement;
+    }
     for (const session of sessions) await session.verify();
     if (controller.signal.aborted) throw new Error("cancelled");
     // Freshness observations do not replace the snapshot bound to the measured plan.
-    freshness = mergeSources(sessions, roles);
+    if (!saved) freshness = mergeSources(sessions, roles);
   } catch {
     failureStage = phase;
+    // A failed planner must not leave a newly acquired PR looking verified
+    // when its base/head or linked requirements moved during acquisition.
+    if (
+      !verifiedBeforePlan &&
+      !controller.signal.aborted &&
+      phase === "preparation" &&
+      sessions.length === 1 &&
+      sessions[0]?.snapshot.comparisons[0]?.kind === "pull:merge-base"
+    ) {
+      await sessions[0].verify();
+      freshness = sessions[0].snapshot;
+      report.source.consistent &&= freshness.consistent;
+      report.source.issues = [...freshness.issues];
+    }
     if (sessions.length > 0 && report.source.items.length === 0)
       report.source = mergeSources(sessions, roles);
   } finally {
@@ -493,6 +650,7 @@ export async function evaluateCode(
         : { kind: "failed" as const, stage: failureStage };
   const finalized = finalizeCodeEvaluationReport(report, {
     issues: diagnostics,
+    limitations,
     ...(stop === undefined ? {} : { stop }),
     ...(freshness === undefined ? {} : { freshness }),
   });
@@ -500,6 +658,7 @@ export async function evaluateCode(
   return { ok: true, value: finalized.value, text: renderCodeEvaluation(finalized.value) };
 }
 
+export { finalizeCodeEvaluationReport } from "./finalize.js";
 export { CODE_STANDARDS, CODE_STANDARDS_VERSION } from "./plan.js";
 export { CODE_REPORT_RENDERER_VERSION, renderCodeEvaluation } from "./render.js";
 export type {

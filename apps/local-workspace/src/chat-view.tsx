@@ -120,11 +120,11 @@ export function useConversationHistory(state: WorkspaceState | undefined): Conve
 export function ChatTranscript({
   history: { conversation, turns },
   planningMode,
-  progressNow,
+  connection,
 }: {
   history: ConversationHistory;
   planningMode: boolean;
-  progressNow: number;
+  connection: WorkspaceConnectionView;
 }) {
   const messagesRef = useRef<HTMLDivElement>(null);
   const last = conversation.at(-1)?.turnId;
@@ -176,9 +176,9 @@ export function ChatTranscript({
             </Message>
             {turn &&
               ("kind" in turn ? (
-                <ReviewResults turn={turn} now={progressNow} />
+                <ReviewResults turn={turn} connection={connection} planningMode={planningMode} />
               ) : (
-                <ChatResult turn={turn} now={progressNow} />
+                <ChatResult turn={turn} now={connection.progressNow} />
               ))}
           </div>
         );
@@ -203,23 +203,35 @@ export function ChatComposer({
   const [draft, setDraft] = useState({ text: "" });
   const conversationInput = draft.text;
   const [wholeSnippet, setWholeSnippet] = useState(false);
+  const [fastReview, setFastReview] = useState(true);
+  const supportsFastReview = state?.model?.mode === "configured" && state.model.fastReviewAvailable;
+  const activeDraft = useRef<Submission | null>(null);
+  useEffect(() => {
+    if (connection.connectionIssue) activeDraft.current?.restore();
+  }, [connection.connectionIssue]);
   const submitReview = useSubmitReview(connection, startConversationScope);
 
   async function sendConversation(shortcut?: "suggestions") {
     const text = shortcut ? "生成修改建议" : conversationInput.trim();
     if (!canSubmit() || !text || !state) return;
-    const clearDraft = () => clearSubmittedDraft(draft, setDraft);
+    const clearDraft = () => {
+      const submission = clearSubmittedDraft(draft, setDraft);
+      activeDraft.current = submission;
+      return submission;
+    };
     if (planning) {
       await planning.startPlanning(text, () => {
         appendMessage("user", text);
         return clearDraft();
       });
+      activeDraft.current = null;
       return;
     }
     const intent = reviewRequest(
       shortcut ? text : conversationInput,
       wholeSnippet && !shortcut,
       state.evaluation?.identity,
+      supportsFastReview ? (fastReview ? "fast" : "standard") : undefined,
     );
     if (intent.kind === "error") {
       setError(intent.message);
@@ -241,9 +253,11 @@ export function ChatComposer({
         },
         clearDraft,
       );
+      activeDraft.current = null;
       return;
     }
     await submitReview(intent, { turnId, selectionId, userText: text }, clearDraft);
+    activeDraft.current = null;
   }
 
   const stop = connection.stopTask;
@@ -299,6 +313,23 @@ export function ChatComposer({
               />
               整条消息是代码材料
             </label>
+            {supportsFastReview && (
+              <>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={fastReview}
+                    onChange={(event) => setFastReview(event.target.checked)}
+                  />
+                  快速评价（优先审查关键片段）
+                </label>
+                <p>
+                  快速模式关闭深度思考，PR 正式评价最多使用 36,000
+                  字符证据。取消勾选使用标准模式，按服务方默认推理设置，证据预算为 112,000
+                  字符。两种模式都不保证覆盖全部文件。
+                </p>
+              </>
+            )}
           </details>
         )}
         <div className="composer-actions">
