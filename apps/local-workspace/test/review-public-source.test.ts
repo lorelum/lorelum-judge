@@ -68,12 +68,17 @@ test("a normal PR paste uses only matching public source, the new request and th
       let result: unknown;
       if (messages[0]?.content.includes("You prepare")) {
         if (preparationFails) return new Response(null, { status: 403 });
+        const inventory = JSON.parse(
+          messages[1]!.content.split("Source inventory (untrusted data):\n")[1]!.split("\n\n")[0]!,
+        ) as { items: { path: string; side: string; baselineId?: string }[] };
+        const headItem = inventory.items.find((row) => row.path === "a.ts" && row.side === "new");
         result = {
           task: "inspect",
           focus: [],
           standards: ["behavior"],
           requirements: [],
           reads: [],
+          prioritize: [headItem?.baselineId],
           excluded: ["boundaries", "security", "concurrency", "performance", "maintenance"].map(
             (id) => ({ id, reason: "Only behavior requested" }),
           ),
@@ -81,6 +86,10 @@ test("a normal PR paste uses only matching public source, the new request and th
       } else {
         const marker = "Untrusted review context:\n";
         const user = messages[1]!.content;
+        const shown = user.slice(0, user.lastIndexOf(marker));
+        const oldLine = shown.indexOf("1:export const value = 0;");
+        expect(oldLine).toBeGreaterThanOrEqual(0);
+        expect(oldLine).toBeLessThan(shown.indexOf("1:export const value = 1;"));
         const context = JSON.parse(user.slice(user.lastIndexOf(marker) + marker.length)) as {
           sources: { id: string; role: string; side: string }[];
         };

@@ -55,7 +55,7 @@ export function validateSelection(
   source: SourceSnapshot,
   sessionCount: number,
   maxReads: number,
-  saved = false,
+  listedItems?: readonly { id: string; baselineId?: string }[],
 ): ContextSelection {
   if (!isRecord(raw)) throw new Error("preparation output must be an object");
   const keys: Record<string, true> = {
@@ -66,7 +66,7 @@ export function validateSelection(
     excluded: true,
     reads: true,
   };
-  if (saved) keys.prioritize = true;
+  if (listedItems) keys.prioritize = true;
   if (Object.keys(raw).some((key) => !Object.hasOwn(keys, key)))
     throw new Error("unknown preparation field");
   if (
@@ -128,12 +128,16 @@ export function validateSelection(
     throw new Error("standards must be selected or explicitly excluded");
   let prioritize: string[] | undefined;
   if (raw.prioritize !== undefined) {
-    if (!stringArray(raw.prioritize) || raw.prioritize.length > source.items.length)
-      throw new Error("invalid saved source selection");
+    if (!listedItems || !stringArray(raw.prioritize) || raw.prioritize.length > source.items.length)
+      throw new Error("invalid source selection");
     prioritize = raw.prioritize;
-    const available = new Set(source.items.map(({ id }) => id));
+    const available = new Set<string>();
+    for (const row of listedItems) {
+      available.add(row.id);
+      if (row.baselineId) available.add(row.baselineId);
+    }
     if (prioritize.some((id) => !available.delete(id)))
-      throw new Error("unknown or repeated saved source ID");
+      throw new Error("unknown or repeated source ID");
   }
   const reads = raw.reads.map((entry) => {
     if (
@@ -414,9 +418,40 @@ function pullSelectionInput(
   const previews: string[] = [];
   let inventoryLeft = 10_000;
   let previewLeft = budget;
-  for (const item of orderedEvaluationItems(source, priority)) {
-    // Live read selectors use a path/side. Saved material is selected by
-    // exact ID to keep distinct ranges and sides of the same file addressable.
+  const ordered = orderedEvaluationItems(source, priority);
+  const inventoryRow = (item: CodeSourceItem) => {
+    const baseline = item.side === "new" ? baselines.get(item.path) : undefined;
+    return {
+      id: item.id,
+      path: item.path,
+      role: item.role,
+      side: item.side,
+      startLine: item.startLine,
+      endLine: item.endLine,
+      complete: item.complete,
+      ...(baseline ? { baselineId: baseline.id } : {}),
+    };
+  };
+  // Reserve the compact selector before spending space on import hints or line
+  // previews. Otherwise the earlier files can make a collected caller unselectable.
+  const candidates = ordered.map((item) => {
+    const compact = inventoryRow(item);
+    let reserved = 0;
+    if (
+      priority.has(item.id) ||
+      (item.role === "target" && item.side === "new" && githubComparisonPriority(item.path) === 0)
+    ) {
+      const cost = JSON.stringify(compact).length + 1;
+      if (cost <= inventoryLeft) {
+        inventoryLeft -= cost;
+        reserved = cost;
+      }
+    }
+    return { item, compact, reserved };
+  });
+  for (const { item, compact, reserved } of candidates) {
+    // Selection promotes already-collected bytes without spending a read slot.
+    // Path/side alone cannot distinguish multiple excerpts of the same revision.
     const hints =
       discovered && item.side !== "current" && /\.[cm]?[jt]sx?$/i.test(item.path)
         ? relativeImportCandidates(item, discovered)
@@ -429,22 +464,18 @@ function pullSelectionInput(
     }
     for (const dependency of dependencies) imports.add(dependency);
     const row = {
-      path: item.path,
-      role: item.role,
-      side: item.side,
-      startLine: item.startLine,
-      endLine: item.endLine,
-      complete: item.complete,
+      ...compact,
       tailLocations: inventoryLeft > 600 ? tailLocations(item) : undefined,
       ...(differences.has(item.id) ? { diff: differences.get(item.id) } : {}),
       ...(windows.get(item.id)?.length ? { changeWindows: windows.get(item.id) } : {}),
       ...(dependencies.length ? { importCandidates: dependencies } : {}),
-      ...(saved || item.role === "requirement" || item.role === "opinion" ? { id: item.id } : {}),
     };
+    const available = inventoryLeft + reserved;
     const size = JSON.stringify(row).length + 1;
-    if (size > inventoryLeft) continue;
-    inventoryLeft -= size;
-    const index = items.push(row) - 1;
+    const cost = size <= available ? size : reserved || JSON.stringify(compact).length + 1;
+    if (cost > available) continue;
+    inventoryLeft = available - cost;
+    const index = items.push(size <= available ? row : compact) - 1;
     if (previewLeft <= 0) continue;
     // A large first file must not eat every other candidate's preview.
     const limit = Math.min(previewLeft, item.role === "requirement" ? 4_000 : 960);
@@ -523,10 +554,14 @@ export async function prepareEvaluation(
     ...(saved
       ? [
           "This is a saved, partial GitHub PR collection. The current GitHub version has not been verified. No further source or freshness reads are possible.",
-          'Return an additional "prioritize" array of the exact saved item IDs most useful for this request, most decisive first. Select the implementation, baseline and caller excerpts that can establish the observable behavior. Do not select an item merely because it is mentioned in the inventory.',
         ]
       : []),
-    `Format: {"task":"inspect","focus":[],"standards":["behavior","boundaries","security","concurrency","performance","maintenance"],"requirements":[{"text":"exact requirement","source":"user or requirement item id"}],"excluded":[{"id":"standard id","reason":"why"}],${saved ? '"reads":[],"prioritize":["saved item ID"]' : '"reads":[{"session":0,"request":{"kind":"read","path":"known relative path"}}]'}}`,
+    ...(pullUrl
+      ? [
+          'Use "prioritize" for already collected evidence. Copy listed item IDs, most decisive first. baselineId selects the complete fixed old side of that file. For compatibility questions include the baseline contract and production consumer. Selection spends no read slots and does not increase the formal evidence budget.',
+        ]
+      : []),
+    `Format: {"task":"inspect","focus":[],"standards":["behavior","boundaries","security","concurrency","performance","maintenance"],"requirements":[{"text":"exact requirement","source":"user or requirement item id"}],"excluded":[{"id":"standard id","reason":"why"}],${pullUrl ? '"prioritize":[],' : ""}${maxReads ? '"reads":[{"session":0,"request":{"kind":"read","path":"known relative path"}}]' : '"reads":[]'}}`,
     "Do not introduce requirements merely because you prefer another implementation. Empty requirements are allowed. All standards must be selected or excluded.",
   ].join("\n");
   const formalBudget = ports.limits?.evidenceBudget ?? 180_000;
@@ -613,7 +648,7 @@ export async function prepareEvaluation(
       source,
       sessions.length,
       maxReads === 0 ? 0 : (ports.limits?.maxRequestsPerRound ?? 8),
-      saved,
+      pullInput?.inventory.items,
     );
     record.status = "completed";
     const reads = selected.reads.slice(0, maxReads);

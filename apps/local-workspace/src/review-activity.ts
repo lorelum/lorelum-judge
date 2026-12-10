@@ -7,6 +7,7 @@ import {
   MAX_REVIEW_TRACE_CALLS,
   type ReviewTrace,
   type ReviewTraceCall,
+  reviewFieldPath,
   sanitizeReviewTrace,
 } from "./review-trace.js";
 import {
@@ -83,10 +84,6 @@ function knownReviewCode(code?: string): string | undefined {
     : undefined;
 }
 
-// A validator can report a path derived from an untrusted object key. Admit only
-// protocol field names and bounded array indices; never copy an arbitrary path or message.
-const reviewFieldPath =
-  /^\$(?:\.(?:schema|result|summary|problems|pending|followUps|verdicts|id|text|criterionId|criterionIds|problemIds|evidenceIds|verdict|rationale|title|severity|condition|impact|locations|attribution|itemId|startLine|endLine|question|reason|reference|outcome|execution|attempts|rawResult|suggestions|omissions)|\[(?:0|[1-9]\d{0,5})\]){0,12}$/;
 type ValidationDiagnostic = { failureCode: string; validationPath: string };
 function validationDiagnostic(
   issues?: readonly { code: string; path?: string; message: string }[] | null,

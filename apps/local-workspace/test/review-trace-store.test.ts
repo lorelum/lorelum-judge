@@ -53,6 +53,7 @@ test("a restarted host can retrieve the exact last observed checkpoint; never tr
     expect(createReviewTraceStore(dir).read(trace.id)).toEqual(trace);
     trace.calls[0]!.firstTextAt = 4;
     trace.calls[0]!.finishedAt = trace.updatedAt = 5;
+    trace.validationPath = "$.pending[1].read";
     trace.failureCode = trace.calls[0]!.failureCode = "network_error";
     trace.status = "failed";
     store.write(trace);

@@ -4,6 +4,8 @@ type ReviewIssue = { code: string; message: string; path?: string };
 export type ReviewObservation = {
   /** Absent in older snapshots; an unclassified note must not become a finding. */
   kind?: "finding" | "minor" | "conditional" | "question" | "concern" | "note";
+  /** Which assessed field supplied this text; absent in older projections. */
+  origin?: "problem" | "pending" | "summary" | "verdict" | "followUp";
   text: string;
   citations: { evidenceId: string; location: string }[];
 };
@@ -14,11 +16,12 @@ export type ReviewState<T = unknown> = {
   bodyFormat?: "model-paragraphs" | "action-brief";
   /** Display-only entries from a protocol-assessed result. Never an evaluation or planning input. */
   observations?: ReviewObservation[];
+  /** Collection/projection facts retained before discarding an unusable formal report. */
+  materialGaps?: string;
   issues: readonly ReviewIssue[] | null;
 };
 
-export const invalidEvaluationMessage =
-  "本次评价未通过一致性校验，没有可用的评价结论。请重新评价。";
+export const invalidEvaluationMessage = "本次审查没有形成可信的结论，请重新评价。";
 
 export const pinnedSourceLimitation =
   "本次正式评价复用了先前已固定的来源版本、评价计划与证据投影，未重新核验当前来源。";

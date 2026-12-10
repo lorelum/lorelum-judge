@@ -43,7 +43,7 @@ function readAnalysis(
       hideReport: true,
       summary:
         !report && !result.text && result.observations?.length
-          ? readObservations(result.observations, result.issues)
+          ? readObservations(result.observations, result.issues, result.materialGaps)
           : invalidEvaluationMessage,
     };
   if (report?.result) return readEvaluation(report);
@@ -171,7 +171,7 @@ function AnalysisReply({
   } = useMemo(() => readAnalysis(kind, result, progress), [kind, result, progress]);
   const summary =
     savedPullHead && !(kind === "evaluation" && result.report?.result)
-      ? `${reading}\n\n本轮使用已保存的 PR 版本 ${savedPullHead}，GitHub 当前版本未核验。`
+      ? `${reading}\n\n本轮使用已保存的 PR 版本 ${savedPullHead.slice(0, 8)}，GitHub 当前版本未核验。`
       : reading;
   const hasConclusion =
     (!hideReport && !!result.report?.result) ||

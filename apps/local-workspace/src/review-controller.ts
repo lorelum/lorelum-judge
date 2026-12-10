@@ -12,6 +12,7 @@ import {
   type CodeSuggestionReport,
   codeEvaluationReportIdentity,
   type Identity,
+  projectVisibleCodeSource,
   validateCodeEvaluationReport,
 } from "@lorelum/judge-protocol";
 import { isModelPortError, type ModelPort } from "@lorelum/judge-runtime";
@@ -37,6 +38,7 @@ import {
   retainsVerifiedSource,
   type SavedPublicPull,
 } from "./public-pull-source.js";
+import { concreteMaterialGaps } from "./reading-material-gaps.js";
 import { assessedObservations } from "./reading-observations.js";
 import { ReviewActivity, restoredProgress } from "./review-activity.js";
 import { parsePullRequestUrl } from "./review-input.js";
@@ -730,8 +732,16 @@ export class ReviewController {
     let state = await settle(phase, work);
     const rejected = rejectedEvaluation(state);
     if (rejected) {
-      const observations = state.report && assessedObservations(state.report);
-      state = { ...rejected, ...observations };
+      const report = state.report;
+      const observations = report && assessedObservations(report);
+      state =
+        observations && report
+          ? {
+              ...rejected,
+              ...observations,
+              materialGaps: concreteMaterialGaps(report, projectVisibleCodeSource),
+            }
+          : rejected;
     } else if (
       state.report?.result &&
       (state.status === "completed" || state.status === "partial")

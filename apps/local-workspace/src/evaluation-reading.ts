@@ -1,5 +1,6 @@
 import type { CodeEvaluationReport, CodeProblem } from "@lorelum/judge-protocol";
 import { renderFinding } from "./reading-finding.js";
+import { concreteMaterialGaps, identifiers, mentioned } from "./reading-material-gaps.js";
 import {
   hasEvaluationMismatch,
   invalidEvaluationMessage,
@@ -17,22 +18,6 @@ const followUp = {
   persists: "复查时原问题仍存在",
 } as const;
 
-const leaf = (path: string) => path.split(/[/\\]/).at(-1) || path;
-
-function namesOf(path: string): string[] {
-  const file = leaf(path);
-  return [path, file, file.replace(/\.[^.]+$/, "")];
-}
-
-function mentioned(path: string, words: ReadonlySet<string>): boolean {
-  // Strip one extension only: a mention of “reader” does not identify reader.test.ts.
-  return namesOf(path).some((name) => words.has(name));
-}
-
-function identifiers(text: string): Set<string> {
-  return new Set(text.match(/[\w@/-]+(?:\.[\w@/-]+)*/g) ?? []);
-}
-
 type Sources = ReadonlyMap<string, CodeEvaluationReport["source"]["items"][number]>;
 
 // A result cites sources for the whole statement, not for each clause. Even a real code
@@ -46,116 +31,6 @@ function evidenceKind(ids: readonly string[], sources: Sources) {
     if (source.role === "opinion" || source.role === "requirement") kind = "reference";
   }
   return kind;
-}
-
-function coverage(report: CodeEvaluationReport, result: Result, pending: Result["pending"]) {
-  const words = identifiers(
-    [
-      ...pending.map((p) => `${p.read?.path ?? ""} ${p.question} ${p.reason}`),
-      ...result.verdicts
-        .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
-        .map((v) => v.rationale),
-    ].join(" "),
-  );
-  const omitted = [...new Set(report.source.omitted)];
-  const relevant = omitted.filter((path) => mentioned(path, words));
-  const limits: string[] = [];
-  const comparison =
-    report.source.comparisons.length === 1 ? report.source.comparisons[0] : undefined;
-  // Preparation may recover a revision as context after its original target read failed.
-  // Collection is not the same as showing the complete file to the reviewer.
-  const rendered = new Set<string>();
-  for (const attempt of report.execution?.attempts ?? []) {
-    if (attempt.status !== "completed" && attempt.status !== "partial") continue;
-    for (const item of attempt.evidenceBundle?.items ?? []) {
-      if (item.status === "present" && item.render?.state === "rendered") rendered.add(item.id);
-    }
-  }
-  const visibleSources = report.source.items.filter((s) => {
-    if ((s.role !== "target" && s.role !== "context") || !s.complete || !rendered.has(s.id))
-      return false;
-    const restriction = report.execution?.shownLines?.[s.id];
-    if (!restriction || !s.endLine) return true;
-    const lines = new Set(restriction);
-    for (let line = s.startLine; line <= s.endLine; line++) if (!lines.has(line)) return false;
-    return true;
-  });
-  const missing = new Set<string>();
-  const priorOmissions = new Set<string>();
-  const names = relevant.length ? relevant : omitted;
-  for (const path of names) {
-    // With no named question, give one concrete gap, searching past recovered revisions.
-    if (!relevant.length && missing.size) break;
-    const name = relevant.some((other) => other !== path && leaf(other) === leaf(path))
-      ? path
-      : leaf(path);
-    const versions = report.source.items.filter(
-      (item) => item.path === path && (item.role === "target" || item.role === "context"),
-    );
-    if (!comparison) {
-      if (!versions.length) {
-        missing.add(name);
-      } else if (!versions.some((item) => visibleSources.includes(item))) priorOmissions.add(name);
-      continue;
-    }
-    const old = versions.filter(
-      (s) =>
-        s.side === "old" && (s.version === comparison.base || s.version === comparison.mergeBase),
-    );
-    const head = versions.filter((s) => s.side === "new" && s.version === comparison.head);
-    const added = comparison.addedPaths?.includes(path);
-    const deleted = comparison.deletedPaths?.includes(path);
-    if (!head.length && (added || (old.length && deleted === false))) {
-      missing.add(`${name}（修改后）`);
-    } else if (!old.length && (deleted || (head.length && added === false))) {
-      missing.add(`${name}（修改前）`);
-    } else if (old.length || head.length) {
-      const expected = [...(added ? [] : [old]), ...(deleted ? [] : [head])];
-      if (!expected.every((side) => side.some((item) => visibleSources.includes(item))))
-        priorOmissions.add(name);
-    } else {
-      missing.add(name);
-    }
-  }
-  if (missing.size) limits.push(`未取得的材料包括 ${[...missing].join("、")}。`);
-  if (priorOmissions.size && (relevant.length || !missing.size)) {
-    const historical = relevant.length
-      ? [...priorOmissions].join("、")
-      : priorOmissions.values().next().value;
-    limits.push(`采集时曾未取得 ${historical}，不能仅据此判断最终覆盖范围。`);
-  }
-
-  // A file withheld on one attempt may have been read on another.
-  const attempts = report.execution?.attempts;
-  const projection =
-    attempts?.length === 1
-      ? new Map(attempts[0].evidenceBundle?.items.map((item) => [item.id, item.render?.state]))
-      : undefined;
-  const incomplete = report.source.items.filter(
-    (item) =>
-      item.role === "target" &&
-      (!item.complete ||
-        (report.execution?.shownLines?.[item.id]?.length ?? Infinity) <
-          item.endLine - item.startLine + 1 ||
-        projection?.get(item.id) === "withheld" ||
-        projection?.get(item.id) === "truncated") &&
-      !visibleSources.some(
-        (s) => s.path === item.path && s.side === item.side && s.version === item.version,
-      ),
-  );
-  const cited = new Set(pending.flatMap((p) => p.evidenceIds));
-  const named = incomplete.filter((item) => cited.has(item.id) || mentioned(item.path, words));
-  const partial = named.length ? named : limits.length ? [] : incomplete.slice(0, 1);
-  if (partial.length) {
-    const labels = new Set(
-      partial.map(
-        (item) =>
-          `${item.path}${item.side === "old" ? "（修改前）" : item.side === "new" ? "（修改后）" : ""}`,
-      ),
-    );
-    limits.push(`未看到完整内容：${[...labels].join("、")}。`);
-  }
-  return limits.join("");
 }
 
 function section(title: string, lines: Iterable<string>): string {
@@ -300,7 +175,7 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
   // the question open; neither reading changes the formal result.
   const recovered = observation && result.pending.find((p) => p.id === recovery?.pendingId);
   const pending = result.pending.filter((p) => p !== recovered);
-  const scope = coverage(report, result, pending);
+  const scope = concreteMaterialGaps(report);
   const priorities = new Map<string, Set<string>>();
   const review = new Map<string, Set<string>>();
   const author = new Map<string, Set<string>>();

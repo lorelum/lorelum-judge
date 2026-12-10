@@ -1,8 +1,12 @@
 import type { CodeEvaluationReport, CodeProblem } from "@lorelum/judge-protocol";
-import { attribution } from "./reading-finding.js";
+import { adviceFrom, attribution } from "./reading-finding.js";
+import {
+  independentText,
+  observationBrief,
+  questionsPremise,
+} from "./reading-observation-brief.js";
 import {
   hasEvaluationMismatch,
-  invalidEvaluationMessage,
   type ReviewObservation,
   type ReviewState,
 } from "./review-validity.js";
@@ -23,15 +27,16 @@ const followUp = {
 // Original ordinals identify rejected entries. Never index the compacted result by them.
 function rejectedIds(issues: Issues, raw?: unknown): Set<string> {
   const ids = new Set<string>();
-  const original =
-    raw && typeof raw === "object" && "problems" in raw && Array.isArray(raw.problems)
-      ? raw.problems
-      : [];
+  const original = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   for (const issue of issues ?? []) {
-    const index = /^\$\.problems\[(\d+)\]/.exec(issue.path ?? "")?.[1];
-    if (index === undefined) continue;
-    ids.add(`p${Number(index) + 1}`);
-    const entry: unknown = original[Number(index)];
+    const match = indexedEntry.exec(issue.path ?? "");
+    if (!match) continue;
+    const [, collection, index] = match;
+    if (collection === "problems") ids.add(`p${Number(index) + 1}`);
+    if (collection !== "problems" && collection !== "pending" && collection !== "followUps")
+      continue;
+    const entries = original[collection];
+    const entry: unknown = Array.isArray(entries) ? entries[Number(index)] : undefined;
     if (
       entry &&
       typeof entry === "object" &&
@@ -42,16 +47,6 @@ function rejectedIds(issues: Issues, raw?: unknown): Set<string> {
       ids.add(entry.id.toLowerCase());
   }
   return ids;
-}
-
-function citesRejected(text: string, ids: Set<string>) {
-  const lower = text.toLowerCase();
-  for (const id of ids) {
-    for (let i = lower.indexOf(id); i >= 0; i = lower.indexOf(id, i + id.length))
-      if (!/[\w-]/.test(lower[i - 1] ?? "") && !/[\w-]/.test(lower[i + id.length] ?? ""))
-        return true;
-  }
-  return false;
 }
 
 /** Extract local observations from the Judge's assessed output while the host still owns the report. */
@@ -94,13 +89,14 @@ export function assessedObservations(report: CodeEvaluationReport) {
   }
   const observations: ReviewObservation[] = [];
   const append = (
+    origin: NonNullable<ReviewObservation["origin"]>,
     kind: Kind,
     text: string,
     evidence: readonly string[],
     locations: CodeProblem["locations"] = [],
   ) => {
-    if (!text.trim() || citesRejected(text, ids) || (!evidence.length && kind !== "question"))
-      return;
+    text = independentText(text, ids, origin === "problem" || origin === "pending");
+    if (!text || (!evidence.length && kind !== "question")) return;
     const citations: ReviewObservation["citations"] = [];
     let reference = false;
     let disputed = false;
@@ -130,7 +126,7 @@ export function assessedObservations(report: CodeEvaluationReport) {
       if (reference) text = `引用了意见或要求，尚待独立核实：${text}`;
       if (disputed) text = `所引材料存在冲突，尚待核实：${text}`;
     }
-    observations.push({ kind, text, citations });
+    observations.push({ origin, kind, text, citations });
   };
   const comparison = report.source.comparisons.length > 0;
   const measured = new Set(
@@ -152,7 +148,8 @@ export function assessedObservations(report: CodeEvaluationReport) {
     const open = result.pending.some(
       (p) =>
         p.criterionId === problem.criterionId &&
-        p.evidenceIds.some((id) => problem.evidenceIds.includes(id)),
+        p.evidenceIds.some((id) => problem.evidenceIds.includes(id)) &&
+        questionsPremise(`${problem.title}\n${problem.condition}`, `${p.question}\n${p.reason}`),
     );
     const kind = context
       ? "note"
@@ -164,34 +161,45 @@ export function assessedObservations(report: CodeEvaluationReport) {
     const title = comparison
       ? `${attribution[problem.attribution]}：${problem.title}`
       : problem.title;
-    const text = [title, problem.condition, problem.impact, problem.rationale].join("\n");
-    append(kind, text, problem.evidenceIds, problem.locations);
+    const parts = [title, problem.condition, problem.impact, problem.rationale];
+    for (const paragraph of result.summary) {
+      if (
+        paragraph.problemIds.length !== 1 ||
+        paragraph.problemIds[0] !== problem.id ||
+        !paragraph.evidenceIds.length ||
+        !paragraph.evidenceIds.every((id) => problem.evidenceIds.includes(id))
+      )
+        continue;
+      for (const advice of adviceFrom(independentText(paragraph.text, ids, true)))
+        if (!parts.some((part) => part.includes(advice))) parts.push(advice);
+    }
+    const text = parts.join("\n");
+    append("problem", kind, text, problem.evidenceIds, problem.locations);
   }
   for (const item of result.pending) {
     const owner =
       item.kind === "author" ? "需要作者决定：" : item.kind === "coverage" ? "未覆盖：" : "";
-    append("question", `${owner}${item.question}\n${item.reason}`, item.evidenceIds);
+    append("pending", "question", `${owner}${item.question}\n${item.reason}`, item.evidenceIds);
   }
   for (const entry of result.summary) {
-    if (!entry.problemIds.length) append("note", entry.text, entry.evidenceIds);
+    if (!entry.problemIds.length) append("summary", "note", entry.text, entry.evidenceIds);
   }
   for (const v of result.verdicts) {
     if (!v.rationale || !v.evidenceIds.length) continue;
     const gap = v.verdict === "unknown" || v.verdict === "insufficient";
-    const covered = result.problems.some(
-      (p) =>
-        p.criterionId === v.criterionId && p.evidenceIds.some((id) => v.evidenceIds.includes(id)),
+    // Sharing a criterion and a file with a finding is not topic identity:
+    // an adverse verdict may be the only record of a second concrete risk.
+    append(
+      "verdict",
+      gap ? "question" : ["weak", "unmet", "worse"].includes(v.verdict) ? "concern" : "note",
+      v.rationale,
+      v.evidenceIds,
     );
-    if (gap || !covered)
-      append(
-        gap ? "question" : ["weak", "unmet", "worse"].includes(v.verdict) ? "concern" : "note",
-        v.rationale,
-        v.evidenceIds,
-      );
   }
   for (const item of result.followUps) {
     if (ids.has(item.reference.toLowerCase())) continue;
     append(
+      "followUp",
       item.outcome === "conditional" || item.outcome === "unresolved" ? "question" : "note",
       `${sources.get(item.reference)?.path ?? item.reference}：${followUp[item.outcome]}。${item.rationale}`,
       item.evidenceIds,
@@ -205,82 +213,17 @@ export function assessedObservations(report: CodeEvaluationReport) {
   return { observations, status: citationsOnly ? ("partial" as const) : ("failed" as const) };
 }
 
-const sections = {
-  finding: "已定位的问题（限于所列条件和材料）",
-  question: "待核实的事项",
-  conditional: "条件或依据仍待核实",
-  concern: "值得跟进的观察",
-  minor: "影响较小的发现",
-  note: "其他局部观察",
-} as const;
-const omitted = {
-  problems: "条发现",
-  summary: "段摘要",
-  pending: "个待核实项",
-  verdicts: "项判断",
-  followUps: "条复查意见",
-} as const;
-
-/** Read the host's display-only projection, including older unclassified notes. */
+/** Read the display-only projection, including records written before field provenance was saved. */
 export function readObservations(
   observations: readonly ReviewObservation[],
   issues: Issues,
+  scope?: string,
 ): string {
-  const groups = new Map<Kind, Set<string>>();
   const rejected = rejectedIds(issues);
+  const independent: ReviewObservation[] = [];
   for (const entry of observations) {
-    if (!entry.text.trim() || citesRejected(entry.text, rejected)) continue;
-    const locations = new Map<string, string>();
-    for (const citation of entry.citations) {
-      if (!citation.location || !citation.evidenceId) continue;
-      const prior = locations.get(citation.location);
-      if (prior === undefined) locations.set(citation.location, citation.evidenceId);
-      else if (prior !== citation.evidenceId) locations.set(citation.location, "");
-    }
-    const places = new Set<string>();
-    for (const citation of entry.citations) {
-      const source = locations.get(citation.location);
-      if (source !== undefined && citation.evidenceId)
-        places.add(source ? citation.location : `${citation.location} [${citation.evidenceId}]`);
-    }
-    let kind = entry.kind ?? (entry.text.startsWith("尚待核实：") ? "question" : "note");
-    if (!places.size && (kind === "finding" || kind === "minor")) kind = "conditional";
-    const text = places.size ? `${entry.text}\n依据：${[...places].join("；")}` : entry.text;
-    const lines = groups.get(kind);
-    if (lines) lines.add(text);
-    else groups.set(kind, new Set([text]));
+    const text = independentText(entry.text, rejected);
+    if (text) independent.push(text === entry.text ? entry : { ...entry, text });
   }
-  const firstQuestion = groups.get("question")?.values().next().value?.split("\n", 1)[0];
-  const decision = groups.has("finding")
-    ? "先查看已定位问题的触发条件、影响和引用位置。"
-    : firstQuestion
-      ? /^(需要作者决定|未覆盖)：/.test(firstQuestion)
-        ? firstQuestion
-        : `先由审查方核实：${firstQuestion}`
-      : groups.has("conditional")
-        ? "先核实下列条件和依据。"
-        : "现有观察只覆盖所列材料。";
-  const body = [
-    groups.size
-      ? `结论：${decision}这是部分评价，不能据此作整体判断或启动规划。`
-      : invalidEvaluationMessage,
-  ];
-  for (const [kind, title] of Object.entries(sections)) {
-    const lines = groups.get(kind as Kind);
-    if (lines?.size) body.push(`${title}\n• ${[...lines].join("\n• ")}`);
-  }
-  const skipped = new Set<string>();
-  for (const issue of issues ?? []) {
-    const m = indexedEntry.exec(issue.path ?? "");
-    if (!m) continue;
-    const reason =
-      m[3] === "attribution"
-        ? "改动前后的归因依据未能核实"
-        : m[3] === "evidenceIds" || m[3] === "locations"
-          ? "所引材料或位置未能核实"
-          : "该条目未通过校验";
-    skipped.add(`第 ${Number(m[2]) + 1} ${omitted[m[1] as keyof typeof omitted]}：${reason}。`);
-  }
-  if (skipped.size) body.push(`未采纳的内容\n• ${[...skipped].join("\n• ")}`);
-  return body.join("\n\n");
+  return observationBrief(independent, scope);
 }

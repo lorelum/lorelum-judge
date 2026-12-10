@@ -247,7 +247,7 @@ test("expansion retains separate evidence gaps under one criterion and independe
   });
   record.source.omitted.push("reader.ts", "unread-other.ts");
   const { summary, details } = readEvaluation(record);
-  expect(summary).toContain("未取得的材料包括 reader.ts");
+  expect(summary).toContain("未取得 reader.ts");
   expect(summary).not.toContain(separateGap);
   expect(details).toContain(separateGap);
   expect((summary + details).split(pendingRanking.question)).toHaveLength(2);
@@ -361,7 +361,7 @@ test("without an open question the reader can still see a concrete missing sourc
   report.source.omitted.push("ranking.ts");
   report.source.consistent = false;
   const { summary } = readEvaluation(report);
-  expect(summary).toContain("未取得的材料包括 ranking.ts");
+  expect(summary).toContain("未取得 ranking.ts");
   expect(summary).toContain("只对应当时检查的版本");
 });
 
@@ -540,7 +540,7 @@ test("preparation can recover the exact omitted revision as context", () => {
     { ...source("old", path), side: "old", version: "base" },
     { ...source("recovered", path), role: "context" },
   );
-  expect(readEvaluation(report).summary).toContain("采集时曾未取得 reader.ts");
+  expect(readEvaluation(report).summary).toContain("src/reader.ts（修改后）：无展示范围记录");
   report.execution = execution({
     id: "first",
     index: 0,
@@ -562,7 +562,7 @@ test("preparation can recover the exact omitted revision as context", () => {
   report.source.omitted.push("src/remaining.ts");
   report.source.comparisons[0]!.addedPaths = ["src/remaining.ts"];
   const remaining = readEvaluation(report).summary;
-  expect(remaining).toContain("未取得的材料包括 remaining.ts（修改后）");
+  expect(remaining).toContain("未取得 src/remaining.ts（修改后）");
   expect(remaining).not.toContain("reader.ts");
   report.source.items.find((s) => s.id === "recovered")!.version = "other";
   expect(readEvaluation(report).summary).toContain("reader.ts（修改后）");
@@ -673,12 +673,12 @@ test("only assessed entries survive a rejected finding and only as a local obser
     rawResult: { problems: [{}, { id: "discarded-counter", title: rejected }] },
   });
   report.execution = attempt;
-  expect(readEvaluation(report).summary).toContain("未通过一致性校验");
+  expect(readEvaluation(report).summary).toContain("没有形成可信的结论");
   const projected = assessedObservations(report)!;
   expect(projected.status).toBe("failed");
   const issues = attempt.attempts[0].issues!;
   const text = readObservations(projected.observations, issues);
-  expect(text).toContain("不能据此作整体判断或启动规划");
+  expect(text).toContain("这是部分评价");
   expect(text).toContain("design.md:55–63（修改后）");
   expect(text).toContain(independent);
   expect(text).toContain(pendingRanking.question);

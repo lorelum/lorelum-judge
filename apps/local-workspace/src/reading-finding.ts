@@ -33,7 +33,7 @@ function placeOf(
 
 // A linked summary is another telling of the same finding, not a second finding.
 // Keep recorded actions (including their conditions), not a second scenario or test plan.
-function adviceFrom(paragraph: string): string[] {
+export function adviceFrom(paragraph: string): string[] {
   return paragraph
     .split(/\n+|(?<=[。！？])|(?<=[.!?])\s+/)
     .map((line) => line.trim())
