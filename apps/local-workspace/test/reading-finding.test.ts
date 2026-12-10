@@ -126,3 +126,17 @@ test("a cited place in the explanation does not hide a different file or a short
   expect(text).toContain(rationale);
   expect(text.split("位置：")[1]).toBe("reader.ts:1");
 });
+
+test("keeps conditional advice once when the linked summary also retells the scenario", () => {
+  const advice = "若消费者仍读旧包，请保留兼容分支。";
+  const finding = { ...problem, rationale: `${problem.rationale}${advice}` };
+  const text = renderFinding(
+    finding,
+    sources,
+    true,
+    `标题的另一种写法\n${problem.condition}${problem.impact}\n${advice}\n验证方式：模拟中断窗口。`,
+  );
+  for (const once of [problem.condition, problem.impact, problem.rationale, advice])
+    expect(text.split(once)).toHaveLength(2);
+  expect(text).not.toMatch(/标题的另一种写法|模拟中断窗口/);
+});

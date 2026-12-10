@@ -48,10 +48,10 @@ function evidenceKind(ids: readonly string[], sources: Sources) {
   return kind;
 }
 
-function coverage(report: CodeEvaluationReport, result: Result) {
+function coverage(report: CodeEvaluationReport, result: Result, pending: Result["pending"]) {
   const words = identifiers(
     [
-      ...result.pending.map((p) => `${p.question} ${p.reason}`),
+      ...pending.map((p) => `${p.read?.path ?? ""} ${p.question} ${p.reason}`),
       ...result.verdicts
         .filter((v) => v.verdict === "unknown" || v.verdict === "insufficient")
         .map((v) => v.rationale),
@@ -82,7 +82,6 @@ function coverage(report: CodeEvaluationReport, result: Result) {
   });
   const missing = new Set<string>();
   const priorOmissions = new Set<string>();
-  const unresolvedPaths = new Set<string>();
   const names = relevant.length ? relevant : omitted;
   for (const path of names) {
     // With no named question, give one concrete gap, searching past recovered revisions.
@@ -96,7 +95,6 @@ function coverage(report: CodeEvaluationReport, result: Result) {
     if (!comparison) {
       if (!versions.length) {
         missing.add(name);
-        unresolvedPaths.add(path);
       } else if (!versions.some((item) => visibleSources.includes(item))) priorOmissions.add(name);
       continue;
     }
@@ -109,17 +107,14 @@ function coverage(report: CodeEvaluationReport, result: Result) {
     const deleted = comparison.deletedPaths?.includes(path);
     if (!head.length && (added || (old.length && deleted === false))) {
       missing.add(`${name}（修改后）`);
-      unresolvedPaths.add(path);
     } else if (!old.length && (deleted || (head.length && added === false))) {
       missing.add(`${name}（修改前）`);
-      unresolvedPaths.add(path);
     } else if (old.length || head.length) {
       const expected = [...(added ? [] : [old]), ...(deleted ? [] : [head])];
       if (!expected.every((side) => side.some((item) => visibleSources.includes(item))))
         priorOmissions.add(name);
     } else {
       missing.add(name);
-      unresolvedPaths.add(path);
     }
   }
   if (missing.size) limits.push(`未取得的材料包括 ${[...missing].join("、")}。`);
@@ -140,13 +135,16 @@ function coverage(report: CodeEvaluationReport, result: Result) {
     (item) =>
       item.role === "target" &&
       (!item.complete ||
+        (report.execution?.shownLines?.[item.id]?.length ?? Infinity) <
+          item.endLine - item.startLine + 1 ||
         projection?.get(item.id) === "withheld" ||
         projection?.get(item.id) === "truncated") &&
       !visibleSources.some(
         (s) => s.path === item.path && s.side === item.side && s.version === item.version,
       ),
   );
-  const named = incomplete.filter((item) => mentioned(item.path, words));
+  const cited = new Set(pending.flatMap((p) => p.evidenceIds));
+  const named = incomplete.filter((item) => cited.has(item.id) || mentioned(item.path, words));
   const partial = named.length ? named : limits.length ? [] : incomplete.slice(0, 1);
   if (partial.length) {
     const labels = new Set(
@@ -157,10 +155,7 @@ function coverage(report: CodeEvaluationReport, result: Result) {
     );
     limits.push(`未看到完整内容：${[...labels].join("、")}。`);
   }
-  return {
-    text: limits.join(""),
-    relevant: relevant.filter((path) => unresolvedPaths.has(path)),
-  };
+  return limits.join("");
 }
 
 function section(title: string, lines: Iterable<string>): string {
@@ -189,6 +184,82 @@ function findingParagraphs(result: Result, sources: Sources) {
     }
   }
   return paragraphs;
+}
+
+type Pending = Result["pending"][number];
+const unresolved = (v: Result["verdicts"][number]) =>
+  v.verdict === "unknown" || v.verdict === "insufficient";
+
+// A missing file is not a blocker. For historical records without a mandatory
+// criterion, require the reviewer to have recorded both a premise and a consequence.
+function decisionGap(p: Pending, report: CodeEvaluationReport, sources: Sources) {
+  if (p.kind !== "evidence" || evidenceKind(p.evidenceIds, sources) !== "material") return false;
+  if (report.plan?.definition.criteria.some((c) => c.id === p.criterionId && c.mandatory))
+    return true;
+  const conditional = /如果|若|一旦|当.+时|\b(?:if|unless|when)\b/i;
+  const harm =
+    /(?:可能|会|将|导致).{0,32}(?:失败|报错|失效|丢失|不可用|泄露|泄漏|损坏|耗尽)|\b(?:lose|fail|corrupt|reject|exhaust)(?:s|ed)?\b/i;
+  const negated = /不(?:会|至于|可能)|不会导致|\b(?:never|not|without)\b/i;
+  return p.reason
+    .split(/[；;。！？]|(?<=[.!?])\s+/)
+    .some(
+      (alternative) =>
+        conditional.test(alternative) &&
+        alternative.split(/[，,]/).some((clause) => harm.test(clause) && !negated.test(clause)),
+    );
+}
+
+// Only abbreviate known revisions, never an arbitrary digest, evidence ID, path or symbol.
+function authorRevisions(report: CodeEvaluationReport, text: string) {
+  const revisions = report.source.comparisons
+    .flatMap((c) => [c.base, c.mergeBase, c.head])
+    .filter((value): value is string => !!value && /^[a-f\d]{40}$/i.test(value));
+  if (!revisions.length) return text;
+  const ids = new Set(report.source.items.flatMap((s) => [s.id, s.path]));
+  return text.replace(/(?<![\w/.:=-])[a-f\d]{40}(?![\w/.-])/gi, (hash) => {
+    if (!revisions.includes(hash) || ids.has(hash)) return hash;
+    let length = 8;
+    while (revisions.some((r) => r !== hash && r.startsWith(hash.slice(0, length)))) length++;
+    return hash.slice(0, length);
+  });
+}
+
+// Historical verdicts sometimes restate the structured question before giving
+// their independent uncertainty. Remove only the restated question clause.
+function checkText(
+  reason: string,
+  pending: Pending[],
+  scopeNotes: Set<string>,
+  focusPaths: string[],
+) {
+  if (!pending.length && !focusPaths.length) return reason;
+  return reason
+    .split(/(?<=[，；。])/)
+    .filter((part) => {
+      if (
+        /(?:第\s*\d+\s*行|:\d+|\blines?\s+\d+).*(?:未显示|未展示|未覆盖|not shown|not visible)/i.test(
+          part,
+        ) &&
+        focusPaths.some((path) => mentioned(path, identifiers(part)))
+      ) {
+        scopeNotes.add(part.trim().replace(/[，；。]$/, "") + "。");
+        return false;
+      }
+      const clause = part.trim().replace(/(?:也|仍)?未(?:显示|展示|覆盖|核实)[，；。]?$/, "");
+      if (clause === part.trim()) return true;
+      const question = /^(.+?(?:是否|能否)(?:把|将)?)(.+)$/.exec(clause);
+      if (!question) return true;
+      const subject = question[1]!;
+      const predicate = question[2]!.trim();
+      return !pending.some((p) => {
+        const beginning = p.question.indexOf(subject);
+        if (beginning < 0) return false;
+        const remainder = p.question.slice(beginning + subject.length).split(/[，；。？]/, 1)[0]!;
+        return remainder.includes(predicate);
+      });
+    })
+    .join("")
+    .trim();
 }
 
 /** Reader text for the stored report, independent of the formal renderer and of live session state. */
@@ -223,230 +294,227 @@ export function readEvaluation(report: CodeEvaluationReport): { summary: string;
       !comparison || problem.attribution === "introduced" || problem.attribution === "amplified";
     (primary ? changes : other).push(problem);
   }
-  const scope = coverage(report, result);
-  const unknown = result.verdicts.filter(
-    (v) => v.verdict === "unknown" || v.verdict === "insufficient",
-  );
-  const limited =
-    report.status !== "completed" ||
-    !!scope.text ||
-    result.pending.length > 0 ||
-    unknown.length > 0;
-  const conclusion =
-    limited || references.length
-      ? "本次审查只形成了局部判断，结论限于已检查的材料。"
-      : changes.length
-        ? "已审材料中发现了具体问题。"
-        : comparison
-          ? "在已检查的改动中，未确认有本次新增或加重的问题。"
-          : "已检查的材料中没有单独列出的具体问题。";
-  const summary = [`结论：${stopped}${conclusion}`];
-  if (stopped) summary[0] += "以下仅是停止前取得的观察。";
-  let freshness = "";
-  if (!report.source.consistent || report.issues.some((issue) => issue.code === "source_changed"))
-    freshness = "来源已变化，结论只对应当时检查的版本。";
-  else if (report.issues.some((issue) => issue.code === "verification_unavailable"))
-    freshness = "未能确认当前版本是否仍与审查时一致。";
-
-  const questions = new Set<string>();
-  const locatedQuestions = new Set<string>();
-  const authorQuestions = new Set<string>();
-  const coverageQuestions = new Set<string>();
-  const reviewedScope = new Set<string>();
-  const remainingScope = new Set<string>();
-  const observed = new Set<string>();
-  const concerns = new Set<string>();
-  const reported = new Set<string>();
+  const recovery = report.evidenceRecovery;
+  const observation = recovery?.observation;
+  // Pair the supplemental reading with its question. An excerpt alone leaves
+  // the question open; neither reading changes the formal result.
+  const recovered = observation && result.pending.find((p) => p.id === recovery?.pendingId);
+  const pending = result.pending.filter((p) => p !== recovered);
+  const scope = coverage(report, result, pending);
+  const priorities = new Map<string, Set<string>>();
+  const review = new Map<string, Set<string>>();
+  const author = new Map<string, Set<string>>();
   const used = new Set(
     result.problems.flatMap((p) =>
       [p.title, p.condition, p.impact, p.rationale].map((s) => s.trim()),
     ),
   );
-  if (paragraphs) {
-    for (const text of paragraphs.values()) if (text) used.add(text);
-  }
-  const pendingGroups = new Map<Set<string>, Map<string, Set<string>>>();
-  for (const pending of result.pending) {
-    const reason = pending.reason.trim();
-    const question = pending.question.trim();
-    used.add(reason);
-    used.add(question);
-    used.add(`${question} ${reason}`);
-    used.add(`${question}\n${reason}`);
-    // The scope line already names these files. Keep the question and any further premise.
-    const reasonWords = identifiers(reason);
-    const missing = scope.relevant.filter((path) => mentioned(path, reasonWords));
-    const mentionsMissing = missing.length > 0;
-    const [premise, ...rest] = reason.split(/(?<=[，；。])/);
-    const aliases = new Set(missing.flatMap(namesOf));
-    const shortened =
-      mentionsMissing &&
-      premise &&
-      /^(?:缺少|缺失|未看到|未见|没有看到).+的(?:可见)?实现[，。]?$/.test(premise) &&
-      [...identifiers(premise)].every((word) => aliases.has(word));
-    // Historical reports without an owner stay with the reviewer unless they
-    // explicitly address the author. Prefer the recorded kind whenever available.
-    const author =
-      /^(?:需要作者确认|作者决定|作者需确认|author decision|required author decision)\s*[：:]/i;
-    const destination =
-      pending.kind === "author" || (!pending.kind && (author.test(question) || author.test(reason)))
-        ? authorQuestions
-        : pending.kind === "coverage"
-          ? coverageQuestions
-          : shortened
-            ? remainingScope
-            : mentionsMissing
-              ? locatedQuestions
-              : questions;
-    let grouped = pendingGroups.get(destination);
-    if (!grouped) {
-      grouped = new Map();
-      pendingGroups.set(destination, grouped);
+  for (const p of result.pending) {
+    const q = p.question.trim();
+    const why = p.reason.trim();
+    for (const text of [q, why, `${q} ${why}`, `${q}\n${why}`]) used.add(text);
+    if (p === recovered) continue;
+    const authorDecision =
+      p.kind === "author" ||
+      (!p.kind &&
+        /^(?:需要作者确认|作者决定|作者需确认|author decision|required author decision)\s*[：:]/im.test(
+          `${q}\n${why}`,
+        ));
+    const group = authorDecision ? author : decisionGap(p, report, sources) ? priorities : review;
+    const reasons = group.get(q) ?? new Set<string>();
+    if (why && why !== q) reasons.add(why);
+    if (p.read) {
+      const { path, side, startLine, endLine } = p.read;
+      reasons.add(
+        `补查 ${path}:${startLine}–${endLine}（${side === "old" ? "修改前" : "修改后"}）。`,
+      );
     }
-    let reasons = grouped.get(question);
-    if (!reasons) {
-      reasons = new Set();
-      grouped.set(question, reasons);
-    }
-    const retained = shortened ? rest.join("").trim() : reason;
-    if (retained && retained !== question) reasons.add(retained);
+    group.set(q, reasons);
   }
-  for (const [destination, grouped] of pendingGroups)
-    for (const [question, reasons] of grouped) destination.add([question, ...reasons].join(" "));
-  for (const verdict of result.verdicts) {
-    const reason = verdict.rationale?.trim();
+  const entries = (group: Map<string, Set<string>>) =>
+    Array.from(group, ([question, reasons]) => [question, ...reasons].join(" "));
+  const checks = entries(review);
+  const concerns = new Set<string>();
+  const observations = new Set<string>();
+  const reported = new Set<string>();
+  const scopeNotes = new Set<string>();
+  const focusPaths = pending
+    .filter((p) => priorities.has(p.question.trim()))
+    .flatMap((p) =>
+      p.evidenceIds.map((id) => sources.get(id)?.path).filter((path): path is string => !!path),
+    );
+  for (const v of result.verdicts) {
+    const reason = v.rationale?.trim();
     if (!reason || used.has(reason)) continue;
-    const basis = evidenceKind(verdict.evidenceIds, sources);
+    const basis = evidenceKind(v.evidenceIds, sources);
     if (basis === "reference") {
       reported.add(reason);
-      continue;
-    }
-    if (verdict.verdict === "unknown" || verdict.verdict === "insufficient") {
-      // A shared source list is not proof of a shared doubt. Drop only the repeated
-      // “files were not visible” clause, retaining the substantive uncertainty after it.
-      const words = identifiers(reason);
-      const missing = scope.relevant.filter((p) => mentioned(p, words));
-      const alreadyNamed =
-        missing.length > 0 &&
-        result.pending.some((p) => {
-          const premise = identifiers(p.reason);
-          return (
-            p.criterionId === verdict.criterionId &&
-            missing.every((path) => mentioned(path, premise))
-          );
-        });
-      if (!alreadyNamed) remainingScope.add(reason);
-      else {
-        for (const statement of reason.split(/[；;]/)) {
-          if (/^(?:可见证据|已读材料|已审材料)/.test(statement) && basis === "material") {
-            reviewedScope.add(statement);
-            continue;
-          }
-          const [first, ...rest] = statement.split(/(?<=[，。])/);
-          const aliases = new Set(missing.flatMap(namesOf));
-          const scopeOnly = first
-            ?.replace(/[\w@/-]+(?:\.[\w@/-]+)*/g, (word) => (aliases.has(word) ? "" : word))
-            .replace(/[\s、]/g, "");
-          if (
-            scopeOnly &&
-            /^(?:核心)?(?:的(?:最终|实际|可见)?(?:实现|内容))?(?:没有显示|未显示|未展示|不可见|没有看到)[。，]?$/.test(
-              scopeOnly,
-            )
-          ) {
-            if (rest.length) remainingScope.add(rest.join(""));
-          } else remainingScope.add(statement);
-        }
-      }
-    } else if (
-      basis === "material" &&
-      !result.problems.some(
-        (p) =>
-          p.criterionId === verdict.criterionId &&
-          p.evidenceIds.some((id) => verdict.evidenceIds.includes(id)),
+    } else if (unresolved(v)) {
+      const check = checkText(
+        reason,
+        pending.filter((p) => p.criterionId === v.criterionId),
+        scopeNotes,
+        focusPaths,
+      );
+      if (check && !used.has(check)) checks.push(check);
+    } else if (basis === "material") {
+      const refersToFinding =
+        /(?:见|参见).{0,8}(?:问题项|上述问题|对应问题|该发现)|\bsee (?:the )?(?:finding|issue)\b/i.test(
+          reason,
+        );
+      if (
+        refersToFinding &&
+        result.problems.some(
+          (p) =>
+            p.criterionId === v.criterionId &&
+            v.evidenceIds.every((id) => p.evidenceIds.includes(id)),
+        )
       )
-    ) {
-      if (["weak", "unmet", "worse"].includes(verdict.verdict)) concerns.add(reason);
-      else {
-        // “Adequate” often combines a concrete observation with a separately recorded open question.
-        const statements = reason.split(/[；;]/);
-        const pending = result.pending.filter((item) => item.criterionId === verdict.criterionId);
-        for (const statement of statements) {
-          const gap = /未看到|没有看到|无法确认|未能确认|仍未见/.test(statement);
-          if (gap) {
-            const caveat = statement.replace(/，属于有限不足[。.]?$/, "。").trim();
-            if (!pending.some((p) => p.question.trim() === caveat || p.reason.trim() === caveat)) {
-              remainingScope.add(caveat);
-            }
-          } else observed.add(statement.trim());
+        continue;
+      if (v.verdict === "weak" || v.verdict === "unmet" || v.verdict === "worse") {
+        concerns.add(reason);
+      } else {
+        // An adequate verdict may explicitly qualify a positive observation. Keep the
+        // recorded trade-off together with its uncertainty; never infer a defect from it.
+        const contrast = /[；;，,。]\s*(?:但(?:是)?|然而|不过|\bbut\b|\bhowever\b)[，,]?\s*/i.exec(
+          reason,
+        );
+        if (contrast) {
+          concerns.add(reason.slice(contrast.index + contrast[0].length));
+        } else {
+          const statedQuestions = reason
+            .split(/[；;]/)
+            .filter((clause) =>
+              /[?？]|(?:未看到|未确认|无法确认).{0,80}(?:是否|能否)|\b(?:unknown|unclear) whether\b/i.test(
+                clause,
+              ),
+            );
+          if (statedQuestions.length) {
+            for (const clause of statedQuestions)
+              if (!used.has(clause.trim())) checks.push(clause.trim());
+          } else observations.add(reason);
         }
       }
-    } else continue;
+    }
     used.add(reason);
   }
   for (const s of result.summary) {
     const text = s.text.trim();
-    if (used.has(text)) continue;
+    if (s.problemIds.length || used.has(text)) continue;
     const basis = evidenceKind(s.evidenceIds, sources);
     if (basis === "reference") reported.add(text);
-    else if (!s.problemIds.length && basis === "material") observed.add(text);
+    else if (basis === "material") observations.add(text);
   }
 
-  // When no concrete path was recorded, the first open question explains the scope up front.
-  const firstGap =
-    !scope.text && limited
-      ? (remainingScope.values().next().value ??
-        locatedQuestions.values().next().value ??
-        questions.values().next().value)
-      : undefined;
-  if (firstGap) {
-    remainingScope.delete(firstGap);
-    locatedQuestions.delete(firstGap);
-    questions.delete(firstGap);
+  const major = changes.filter((p) => p.severity !== "low");
+  const minor = changes.filter((p) => p.severity === "low");
+  const high = major.some((p) => p.severity === "high");
+  const limited =
+    report.status !== "completed" || !!scope || pending.length || result.verdicts.some(unresolved);
+  let decision: string;
+  if (stopped) decision = `${stopped}以下仅是停止前取得的观察。`;
+  else if (comparison && priorities.size) decision = "暂不建议合并，先核实下列风险。";
+  else if (comparison && high) decision = "暂不建议合并，先处理已定位的高优先级问题。";
+  else if (priorities.size || checks.length) decision = "建议补审后再作判断。";
+  else if (changes.length)
+    decision = major.length ? "建议先处理以下问题。" : "已定位的问题优先级较低。";
+  else if (limited || references.length) decision = "结论限于已检查的材料。";
+  else if (comparison) decision = "在已检查的改动中，未确认有本次新增或加重的问题。";
+  else decision = "已检查的材料中没有单独列出的具体问题。";
+  const summary = [`审查结论：${decision}`];
+  if (
+    !priorities.size &&
+    !changes.length &&
+    comparison &&
+    other.length &&
+    limited &&
+    !references.length
+  )
+    summary.push("在已检查的改动中，未确认有本次新增或加重的问题。");
+  if (priorities.size) summary.push(section("优先核实", entries(priorities)));
+  let quoteLine: string | undefined;
+  if (observation && recovered && recovery) {
+    const { path, side, version } = recovery.item;
+    summary.push(
+      `已补读｜${recovered.question}\n${observation.interpretation}\n${path}:${observation.startLine}–${observation.endLine}（${side === "old" ? "修改前" : "修改后"}，${version}）`,
+    );
+    quoteLine = observation.quote;
+    summary.push(quoteLine);
   }
-  const inspected = [...reviewedScope].map((text) => `${text}。`).join("");
-  summary.push(
-    `审查范围：${inspected}${scope.text}${firstGap ? `审查方还需核实：${firstGap} ` : ""}${freshness}本次仅静态阅读，未运行代码或测试。`,
-  );
+  const describe = (p: CodeProblem) =>
+    renderFinding(p, sources, comparison, paragraphs?.get(p.id) ?? undefined);
   const details: string[] = [];
-  const supplements = report.limitations.filter((line) => line.startsWith("补读记录："));
+  if (!priorities.size && !major.length && !concerns.size && checks.length)
+    summary.push(`审查方还需核实：${checks.shift()}`);
+  if (major.length) summary.push(section("建议处理", major.map(describe)));
+  if (concerns.size) summary.push(section("需要关注", concerns));
+  if (minor.length) {
+    const compact = !!(major.length || priorities.size || concerns.size);
+    summary.push(
+      section(
+        "低优先级",
+        minor.map((problem) =>
+          renderFinding(
+            problem,
+            sources,
+            comparison,
+            paragraphs?.get(problem.id) ?? undefined,
+            compact,
+          ),
+        ),
+      ),
+    );
+  }
+  if (
+    !changes.length &&
+    !priorities.size &&
+    !pending.length &&
+    !concerns.size &&
+    !other.length &&
+    !result.verdicts.some(unresolved)
+  ) {
+    const first = observations.values().next().value;
+    if (first) summary.push(`材料中可见：${first}`);
+  }
+  let freshness = "";
+  if (!report.source.consistent || report.issues.some((issue) => issue.code === "source_changed"))
+    freshness = "来源已变化，结论只对应当时检查的版本。";
+  else if (report.issues.some((issue) => issue.code === "verification_unavailable"))
+    freshness = "未能确认当前版本是否仍与审查时一致。";
+  const scopeLine = `${[...scopeNotes].join("")}${scope}${freshness}本次仅静态阅读，未运行代码或测试。`;
+  if (priorities.size && (scope || scopeNotes.size)) summary.splice(2, 0, scopeLine);
+  else summary.push(scopeLine);
+  details.push(section("还需核实", checks));
+  details.push(section("需要作者决定的事项", entries(author)));
+  details.push(section("其他问题（与本次改动的关系见归因）", other.map(describe)));
+  details.push(section("有待独立核实的发现", references.map(describe)));
+  details.push(section("引用了意见或要求，尚待独立核实", reported));
+  const supplements = report.limitations
+    .filter((line) => line.startsWith("补读记录："))
+    .flatMap((line) => {
+      const parent = result.pending.find((p) => line.startsWith(`补读记录：${p.question} — `));
+      if (!parent) return [line];
+      if (parent === recovered) return [];
+      return [line.slice(`补读记录：${parent.question} — `.length)];
+    });
   if (supplements.length) details.push(section("正式评价后的补读范围", supplements));
   if (report.limitations.includes(pinnedSourceLimitation)) details.push(pinnedSourceLimitation);
   const saved = report.source.issues.find((issue) => issue.code === "saved_pull_unverified");
   if (saved) details.push(saved.message);
-  const describe = (problem: CodeProblem) =>
-    renderFinding(problem, sources, comparison, paragraphs?.get(problem.id) ?? undefined);
-  if (changes.length)
-    summary.push(section(comparison ? "本次改动的发现" : "审查发现", changes.map(describe)));
-  else if (comparison && limited && !references.length && other.length)
-    summary.push("在已检查的改动中，未确认有本次新增或加重的问题。");
-  if (concerns.size) summary.push(section("已读材料反映的限制", concerns));
-  if (!changes.length && !concerns.size && !firstGap && !other.length && observed.size) {
-    const first = observed.values().next().value;
-    if (first) {
-      summary.push(`材料中可见：${first}`);
-      observed.delete(first);
-    }
-  }
-  details.push(section("审查方需补读并核实", [...locatedQuestions, ...questions]));
-  details.push(section("需要作者决定的事项", authorQuestions));
-  details.push(section("本次未覆盖的范围", coverageQuestions));
-  details.push(section("其他问题（与本次改动的关系见归因）", other.map(describe)));
-  details.push(section("有待独立核实的发现", references.map(describe)));
-  details.push(section("材料中可见（不代表测试已通过）", observed));
-  details.push(section("引用了意见或要求，尚待独立核实", reported));
-  details.push(section("尚未覆盖，需补审", remainingScope));
   details.push(
     section(
       "既有意见的复查结果",
       result.followUps.map((item) => {
-        const source = sources.get(item.reference);
         const reason = item.rationale.trim();
-        const shown =
-          summary.some((text) => text.includes(reason)) ||
-          details.some((text) => text.includes(reason));
-        return `${source?.path ?? item.reference}：${followUp[item.outcome]}。${shown ? "" : reason}`;
+        const shown = [...summary, ...details].some((s) => s.includes(reason));
+        return `${sources.get(item.reference)?.path ?? item.reference}：${followUp[item.outcome]}。${shown ? "" : reason}`;
       }),
     ),
   );
-  return { summary: summary.join("\n\n"), details: details.filter(Boolean).join("\n\n") };
+  return {
+    summary: summary
+      .map((line) => (line === quoteLine ? line : authorRevisions(report, line)))
+      .join("\n\n"),
+    details: authorRevisions(report, details.filter(Boolean).join("\n\n")),
+  };
 }

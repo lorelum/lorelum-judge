@@ -3,7 +3,11 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateCodeEvaluationReport, validateReviewExecutionV2 } from "@lorelum/judge-protocol";
+import {
+  recoverySourceIdentity,
+  validateCodeEvaluationReport,
+  validateReviewExecutionV2,
+} from "@lorelum/judge-protocol";
 import type { ModelPort, ModelRequest } from "@lorelum/judge-runtime";
 import {
   CODE_REPORT_RENDERER_VERSION,
@@ -228,7 +232,7 @@ test("the same saved public PR answers a new request from pinned source, without
   expect(network).toBe(0);
 });
 
-test("a new question about saved pins can inspect a withheld range without a live reader", async () => {
+async function inspectSavedConsumer(projection: "withheld" | "truncated") {
   const target = "https://github.com/up/project/pull/7";
   const base = "a".repeat(40),
     head = "b".repeat(40);
@@ -277,7 +281,7 @@ test("a new question about saved pins can inspect a withheld range without a liv
               kind: "message",
               content: JSON.stringify({
                 ...preparation,
-                prioritize: [collector.snapshot.items[0]!.id],
+                prioritize: [collector.snapshot.items[projection === "truncated" ? 1 : 0]!.id],
               }),
             };
           if (request.runId.startsWith("code-recovery-")) {
@@ -293,6 +297,27 @@ test("a new question about saved pins can inspect a withheld range without a liv
             };
           }
           expect(user).not.toContain(quote);
+          const context = JSON.parse(user.split("Untrusted review context:\n")[1]!);
+          const selected = context.sources[0];
+          expect(context.readCandidates).toContain(selected.path);
+          expect(selected).toMatchObject(
+            projection === "truncated"
+              ? {
+                  path: "caller.ts",
+                  startLine: 1,
+                  endLine: 1,
+                  complete: false,
+                  collected: { startLine: 1, endLine: 3, complete: true },
+                }
+              : {
+                  path: "entry.ts",
+                  startLine: null,
+                  endLine: null,
+                  complete: false,
+                  collected: { startLine: 1, endLine: 1, complete: true },
+                },
+          );
+          const line = projection === "truncated" ? selected.endLine + 1 : 2;
           const response = evaluatedResponse(request);
           return {
             kind: "message",
@@ -306,7 +331,7 @@ test("a new question about saved pins can inspect a withheld range without a liv
                   question: "是否返回回退值？",
                   reason: "调用行为尚未核实。",
                   evidenceIds: [],
-                  read: { path: "caller.ts", side: "new", startLine: 2, endLine: 2 },
+                  read: { path: "caller.ts", side: "new", startLine: line, endLine: line },
                 },
               ],
             }),
@@ -325,7 +350,146 @@ test("a new question about saved pins can inspect a withheld range without a liv
   });
   expect(result.value.source.items).toEqual(collector.snapshot.items);
   expect(result.text).toContain("GitHub 当前版本未核验");
-});
+}
+
+test.each(["withheld", "truncated"] as const)(
+  "a new question about saved pins can inspect a %s consumer without a live reader",
+  inspectSavedConsumer,
+);
+
+test.each(["records", "parts", "ambiguous"] as const)(
+  "an evidence gap without a selector recovers the pinned %s count comparison beyond the preview",
+  async (unit) => {
+    const target = "https://github.com/up/project/pull/12";
+    const head = "b".repeat(40);
+    const base = "a".repeat(40);
+    const collector = new SourceCollector({});
+    collector.snapshot.comparisons.push({
+      source: target,
+      kind: "pull:merge-base",
+      base,
+      mergeBase: base,
+      head,
+    });
+    const filler = "// other storage operations\n".repeat(100);
+    const writer = "function store(records) { checkpoint.entryTotal = records.length; }";
+    const count = unit === "parts" ? "parts" : "records";
+    const binding = `  const ${count} = ${unit === "parts" ? "countParts()" : "countRecords()"};`;
+    const quote = `  if (checkpoint.entryTotal !== ${count}) rebuild();`;
+    const text = [
+      writer,
+      "const countParts = () => parts.select('record_id').all().length;",
+      "const countRecords = () => distinctRecords().length;",
+      filler,
+      "function writeRows(payload) { if (checkpoint.entryTotal !== payload.length) reject(); }",
+      filler,
+      "function open() {",
+      binding,
+      quote,
+      "}",
+      ...(unit === "ambiguous" ? [filler, "function reopen() {", quote, "}"] : []),
+    ].join("\n");
+    collector.add({
+      path: "lib/checkpoint.ts",
+      bytes: new TextEncoder().encode(text),
+      version: head,
+      provenance: "github",
+      side: "new",
+    });
+    const id = collector.snapshot.items[0]!.id;
+    const interpretation =
+      unit === "parts" ? "按明细行复核，多行记录会触发重建。" : "读写双方按记录数核对。";
+    let supplements = 0;
+    const result = await evaluateCode(
+      { target },
+      {
+        method,
+        allowModelDisclosure: true,
+        savedPullSource: collector.snapshot,
+        limits: { evidenceBudget: 650 },
+        model: {
+          async generate(request) {
+            const user = request.messages[1]!.content;
+            if (request.runId.startsWith("code-preparation-"))
+              return {
+                kind: "message",
+                content: JSON.stringify({ ...preparation, prioritize: [id] }),
+              };
+            if (request.runId.startsWith("code-recovery-")) {
+              supplements++;
+              const n = text.split("\n").indexOf(quote) + 1;
+              expect(user).toContain(`${n - 1}:${binding}`);
+              expect(user).toContain(`${n}:${quote}`);
+              return {
+                kind: "message",
+                content: JSON.stringify({ interpretation, startLine: n, endLine: n, quote }),
+              };
+            }
+            const evidence = user.split("Untrusted review context:")[0];
+            expect(evidence).toContain(writer);
+            expect(evidence).not.toContain(quote);
+            return {
+              kind: "message",
+              content: JSON.stringify({
+                ...evaluatedResponse(request),
+                summary: [],
+                verdicts: [
+                  {
+                    schema: "lorelum.judge.verdict/v1",
+                    criterionId: "behavior",
+                    verdict: "unknown",
+                    rationale: "未展示读取端。",
+                    evidenceIds: [id],
+                  },
+                ],
+                pending: [
+                  {
+                    id: "units",
+                    criterionId: "behavior",
+                    kind: "evidence",
+                    question:
+                      "读取 checkpoint.entry_total 时，它与 Record 数还是 Part 数比较？另有 countParts 方法。",
+                    reason: "多条明细属于同一记录时，这决定能否重用索引。",
+                    evidenceIds: [id],
+                  },
+                ],
+              }),
+            };
+          },
+        },
+      },
+    );
+    if (!result.ok) throw new Error(JSON.stringify(result.issues));
+    expect(result.value.result?.pending[0]?.read).toBeUndefined();
+    expect(result.value.result?.verdicts[0]?.verdict).toBe("unknown");
+    expect(supplements).toBe(unit === "ambiguous" ? 0 : 1);
+    const supplement = result.value.evidenceRecovery;
+    if (unit === "ambiguous") expect(supplement).toBeUndefined();
+    else {
+      expect(supplement?.observation).toMatchObject({ quote, interpretation });
+      expect(supplement?.item.version).toBe(head);
+      expect(supplement!.item.startLine).toBeGreaterThan(90);
+      expect(supplement!.item.endLine - supplement!.item.startLine).toBeLessThan(24);
+      // Even a correctly re-hashed excerpt cannot substitute a guess for
+      // the retained lines, or pass already shown lines off as a new read.
+      for (const item of [
+        { ...supplement!.item, text: supplement!.item.text.replace(quote, "  return;") },
+        { ...supplement!.item, startLine: 1, endLine: 1, text: writer },
+      ]) {
+        const hash = recoverySourceIdentity(result.value.sourceIdentity, item);
+        if (!hash.ok) throw new Error("unhashable test excerpt");
+        const { observation: _, ...record } = supplement!;
+        expect(
+          validateCodeEvaluationReport({
+            ...result.value,
+            evidenceRecovery: { ...record, item, sourceIdentity: hash.identity },
+          }).ok,
+        ).toBe(false);
+      }
+    }
+    expect(validateCodeEvaluationReport(result.value).ok).toBe(true);
+  },
+);
 
 test("source disclosure is denied before a model call and leaves the target unchanged", async () => {
   const root = await mkdtemp(join(tmpdir(), "judge-disclosure-"));
@@ -416,7 +580,9 @@ test("explicit requirements remain enforceable when preparation omits them", asy
   expect(result.text.match(/引用资料：代码片段/g)).toHaveLength(1);
   expect(result.text.match(/The visible implementation returns all items/g)).toHaveLength(1);
   expect(result.text).not.toMatch(/存在有限不足|存在实质问题/);
-  expect(result.text.match(/可见实现与明确的条数约定不一致。/g)).toHaveLength(1);
+  const linkedSummary = result.value.result?.summary[0];
+  expect(linkedSummary?.problemIds).toEqual(["limit"]);
+  expect(result.text).not.toContain(linkedSummary!.text);
 });
 
 test("findings at one location share metadata and only share identical explanations", async () => {

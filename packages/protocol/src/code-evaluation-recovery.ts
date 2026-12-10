@@ -3,6 +3,7 @@ import {
   type CodeSourceItem,
   codeSourceLines,
   type EvidenceRecovery,
+  projectVisibleCodeSource,
 } from "./code-evaluation.js";
 import { identityOf } from "./identity.js";
 
@@ -39,20 +40,16 @@ export function matchesRecoveryRecord(
   const pin = report.source.comparisons[0];
   if (
     parent?.kind !== "evidence" ||
-    !read ||
+    (item.side !== "old" && item.side !== "new") ||
     !pin ||
     report.source.comparisons.length !== 1 ||
     pin.kind !== "pull:merge-base" ||
     recovery.planIdentity !== report.planIdentity ||
     recovery.formalInputIdentity !== report.execution?.inputIdentity ||
-    !report.source.discovered.includes(read.path) ||
-    item.path !== read.path ||
-    item.side !== read.side ||
+    !report.source.discovered.includes(item.path) ||
     item.provenance !== "github" ||
     (item.role !== "target" && item.role !== "context") ||
-    item.version !== (read.side === "old" ? pin.mergeBase : pin.head) ||
-    item.startLine !== read.startLine ||
-    item.endLine > read.endLine ||
+    item.version !== (item.side === "old" ? pin.mergeBase : pin.head) ||
     item.endLine < item.startLine ||
     codeSourceLines(item.text).length !== item.endLine - item.startLine + 1 ||
     (recovery.responseIdentity && !recovery.requestIdentity) ||
@@ -60,6 +57,45 @@ export function matchesRecoveryRecord(
       (!recovery.responseIdentity || !quotesRecoveryItem(item, recovery.observation)))
   )
     return false;
+  if (read) {
+    if (
+      item.path !== read.path ||
+      item.side !== read.side ||
+      item.startLine !== read.startLine ||
+      item.endLine > read.endLine
+    )
+      return false;
+  } else {
+    // Without an explicit selector, no new source is authorized. Bind the
+    // entire excerpt to a cited, already acquired item and an unseen line.
+    const bundle = report.execution?.attempts.find((attempt) => attempt.result)?.evidenceBundle;
+    if (
+      item.endLine - item.startLine >= 24 ||
+      !report.source.items.some((prior) => {
+        if (
+          !parent.evidenceIds.includes(prior.id) ||
+          prior.provenance !== "github" ||
+          prior.role !== item.role ||
+          prior.path !== item.path ||
+          prior.side !== item.side ||
+          prior.startLine > item.startLine ||
+          prior.endLine < item.endLine ||
+          (item.complete &&
+            (!prior.complete ||
+              prior.startLine !== item.startLine ||
+              prior.endLine !== item.endLine))
+        )
+          return false;
+        const render = bundle?.items.find(({ id }) => id === prior.id)?.render;
+        if (render?.state !== "truncated") return false;
+        const shown = projectVisibleCodeSource(prior, render, "escaped").completeLines;
+        for (let line = item.startLine; line <= item.endLine; line++)
+          if (!shown.has(line)) return true;
+        return false;
+      })
+    )
+      return false;
+  }
   for (const prior of report.source.items) {
     if (prior.path !== item.path || prior.side !== item.side) continue;
     if (prior.contentIdentity !== item.contentIdentity || prior.version !== item.version)

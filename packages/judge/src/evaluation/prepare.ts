@@ -247,6 +247,28 @@ function codePreview(item: CodeSourceItem, windows: ChangeWindow[] | undefined, 
   });
 }
 
+// Navigational hints from retained text, never invented locations or findings.
+// The last few comparisons often include an unchanged consumption/check well
+// outside both the syntax preamble and the changed windows. For a prose
+// contract, section headings are a better locator than guesses at line ranges.
+function tailLocations(item: CodeSourceItem) {
+  if (item.text.length <= 960 || (item.role !== "target" && item.role !== "context")) return;
+  const prose = /\.(?:mdx?|rst|adoc)$/i.test(item.path);
+  if (!prose && githubComparisonPriority(item.path) !== 0) return;
+  const locations: [number, string][] = [];
+  const lines = codeSourceLines(item.text);
+  for (let i = lines.length - 1; i >= 0 && locations.length < 4; i--) {
+    const line = lines[i]!.trim();
+    if (
+      prose
+        ? /^#{1,6}\s+\S|^={1,6}\s+\S/.test(line)
+        : !/^(?:\/\/|\/\*|\*|#|--)/.test(line) && /[!=]=|<>/.test(line)
+    )
+      locations.push([item.startLine + i, line.slice(0, 120).replace(/[\uD800-\uDBFF]$/, "")]);
+  }
+  return locations.length ? locations.reverse() : undefined;
+}
+
 // Selection hints only, not a module resolver. Never turn source text into a
 // read outside the pinned inventory. Include imports below the preview cutoff.
 function relativeImportCandidates(item: CodeSourceItem, inventory: ReadonlySet<string>) {
@@ -412,6 +434,8 @@ function pullSelectionInput(
       side: item.side,
       startLine: item.startLine,
       endLine: item.endLine,
+      complete: item.complete,
+      tailLocations: inventoryLeft > 600 ? tailLocations(item) : undefined,
       ...(differences.has(item.id) ? { diff: differences.get(item.id) } : {}),
       ...(windows.get(item.id)?.length ? { changeWindows: windows.get(item.id) } : {}),
       ...(dependencies.length ? { importCandidates: dependencies } : {}),
@@ -488,12 +512,13 @@ export async function prepareEvaluation(
           "Try to disprove the proposed failure: inspect the actual production consumer, relevant tests, and recovery/compatibility paths that could contradict it. A test source is evidence of an expectation, not proof it ran or passed.",
           "changeWindows are original line ranges bounding textual differences on each side, not proof of a behavioral regression. Compare the corresponding symbol, its checks and caller on both pins. For a large implementation use the relevant windows rather than requesting the entire pair. Resolve old and new imports on their own sides when compatibility logic moved.",
           "diff is factual whole-line comparison of the captured sides (equal prefix and suffix, old/new middle lengths). A middle can contain unchanged lines; a zero-length middle is an insertion/deletion anchor, not code on that side.",
-          "For a suspected wrong count, follow the value from writer to display and integrity checks. Collect the code defining its unit, including unchanged consumers. Before asking about duplicate or missing results, inspect the production grouping, filter or fallback that controls what reaches users.",
+          "Prioritize consequential missing links over secondary cleanup. For a stored aggregate, read the writer's unit, the production reader's comparison/reuse or invalidation branch, and the spec section defining the unit when it matters. For cost, inspect the query projection, whether rows are materialized or counted by the database, and how often the caller executes it. Do not assume row width, frequency or mismatch. Before asking about duplicate or missing results inspect the actual grouping, filter or fallback.",
+          "A file's collected startLine/endLine are not preview coverage. tailLocations are original line numbers and short prefixes of selected comparisons or headings, not findings. If one can settle the question, request a small surrounding range on that exact path/side (also for an already partially shown file). Otherwise search the exact pinned path for a distinctive field or reader symbol from the source. For a referenced spec search its relevant heading/term; do not promote speculative prose to a requirement.",
           "For migrations compare the old and new registration of each affected backend, including unchanged sibling journals. Inspect the version gate and runner before claiming upgrade behavior. Batch complementary reads now; a partial manifest cannot establish a missing entry elsewhere.",
         ]
       : []),
     maxReads > 0
-      ? "Use only bounded read/list/literal search in existing sessions, never commands or URLs. Join the listed directory prefix and filename to get a path. Prioritize exact reads of decisive files whose code is absent or truncated, including an already collected file if its lines were not shown. Use line bounds only for known locations; if the relevant location is unknown request the exact file without invented bounds. Put the most decisive read first."
+      ? "Use only bounded read/list/literal search in existing sessions, never commands or URLs. Join the listed directory prefix and filename to get a path. Put the most decisive read first. Use observed locations for ranges, or locate the code by literal search. Use a whole-file read for a small decisive file, not to restart a large excerpt from line one. Reachable code is the reviewer's work, not a question for the author."
       : "No further context reads are available. Return reads:[]; unresolved context will be disclosed.",
     ...(saved
       ? [

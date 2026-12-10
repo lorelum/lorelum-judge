@@ -201,32 +201,26 @@ test("historical results lead with the limits of the review and relevant missing
   });
   record.issues.push({ code: "byte_or_file_limit", message: "已取得材料达到数量上限。" });
   const { summary, details } = readEvaluation(record);
-  expect(summary.split("\n")[0]).toContain("结论限于已检查的材料");
+  expect(summary.split("\n")[0]).toContain("补审");
   expect(summary + details).not.toContain("批准");
-  const scope = summary.split("\n\n")[1] ?? "";
+  const scope = summary.split("\n\n").at(-1)!;
   for (const name of ["query-service.ts", "reader.ts", "projection.ts", "metadata.ts（修改后）"])
     expect(scope).toContain(name);
-  expect(scope).toContain("规格和协议");
+  expect(details).toContain("规格和协议");
   expect(scope).not.toContain("reader.test.ts");
   expect(scope).toContain("未运行代码或测试");
   expect(summary).toContain(mismatch.condition);
   expect(summary).toContain("design.md:55–63");
-  expect(details).toContain("审查方需补读并核实");
-  expect(details.indexOf("SEMANTIC_INDEX_VERSION")).toBeLessThan(details.indexOf("CACHE_ROOT"));
+  expect(details).toContain(pendingRanking.question);
   expect(details).toContain("无法判断旧索引是否会失效");
   expect(details).toContain("如果路由抛出普通错误");
   expect(details).toContain("runtime_unavailable");
-  expect(details).toContain("尚未覆盖，需补审");
-  expect(details).toContain(pendingRanking.question);
+  expect(details).toContain("SEMANTIC_INDEX_VERSION");
   expect(details).toContain("未读到 lease 的实现");
-  expect(details).toContain("协议校验五个字段、N/K 和 Profile");
-  expect(details).toContain("缓存测试检查输出中不含路径");
-  expect(details).not.toContain(pendingRanking.reason);
+  expect(summary + details).not.toContain("缓存测试检查输出中不含路径");
   for (const text of [mismatch.title, mismatch.impact, mismatch.rationale, "design.md:55–63"])
     expect((summary + details).split(text)).toHaveLength(2);
-  expect(summary + details).not.toMatch(
-    /有限不足|协议状态名不一致会让 runner 出错|byte_or_file_limit|正式投影/,
-  );
+  expect(summary + details).not.toMatch(/有限不足|byte_or_file_limit|正式投影/);
   expect(summary + details).not.toContain("应由作者补");
 });
 
@@ -256,10 +250,10 @@ test("expansion retains separate evidence gaps under one criterion and independe
   expect(summary).toContain("未取得的材料包括 reader.ts");
   expect(summary).not.toContain(separateGap);
   expect(details).toContain(separateGap);
-  expect(details.split(pendingRanking.question)).toHaveLength(2);
-  expect(details).toContain(pendingRanking.reason);
+  expect((summary + details).split(pendingRanking.question)).toHaveLength(2);
+  expect((summary + details).split(pendingRanking.reason)).toHaveLength(2);
   expect(details).toContain("无法确认超时后是否取消游标");
-  expect(details).toContain(independent);
+  expect(summary + details).not.toContain(independent);
   expect(details).not.toContain("unread-other.ts");
 });
 
@@ -408,7 +402,7 @@ test("unrelated basenames, added and removed files do not imply a missing head r
   expect(summary).toContain("wire.ts（修改前）");
   expect(summary).toContain("config.ini");
   expect(summary).not.toMatch(/other\.ini|config\.ini（修改后）/);
-  expect(details).toContain("Which codec does the new decoder use?");
+  expect(summary + details).toContain("Which codec does the new decoder use?");
 });
 
 test("a completed static review retains supported observations, not approval or uncited praise", () => {
@@ -482,7 +476,7 @@ test("a recorded request for a missing head revision stays a coverage gap", () =
   report.source.comparisons[0]!.addedPaths = ["new.ini"];
   const { summary, details } = readEvaluation(report);
   expect(summary).toContain("new.ini（修改后）");
-  expect(details).toContain(reason);
+  expect(summary + details).toContain(reason);
   expect(summary + details).not.toContain("批准");
 });
 
@@ -507,7 +501,7 @@ test("a head citation does not turn a question about the old reader into a head 
   const { summary, details } = readEvaluation(report);
   expect(summary).toContain("reader.ts（修改后）");
   expect(summary).not.toContain("批准");
-  expect(details).toContain("What did the old reader.ts return?");
+  expect(summary + details).toContain("What did the old reader.ts return?");
 });
 
 test("an adequate verdict can record a second CACHE_ROOT uncertainty under the same criterion", () => {
@@ -763,5 +757,123 @@ test("only a recorded author decision leaves the reviewer's evidence queue", () 
   expect(summary).toContain(pendingRanking.question);
   expect(summary).not.toContain(author);
   expect(details).toContain(`需要作者决定的事项\n• ${author}`);
-  expect(details).toContain(`本次未覆盖的范围\n• ${coverage}`);
+  expect(details).toContain(`还需核实\n• ${coverage}`);
+});
+
+test("a consumer decision and an observed cost precede a repeated low-priority migration", () => {
+  const head = "1234567890abcdef".repeat(2) + "00000000";
+  const question = "读取队列用批次数还是包数判断游标是否有效？";
+  const impact = "如果把批次数和包数比较，多包批次会导致有效游标失效。";
+  const cost = "collectRows 把所有行读入内存，实际调用频率尚不清楚。";
+  const check = "执行器是否把同一批的准备和发布放进一个事务，还有哪些旁路写入？";
+  const finding = {
+    ...mismatch,
+    title: "过渡迁移重复重建队列",
+    condition: "只运行第一步时。",
+    impact: "旧队列无法接受新数据。",
+    rationale: "新旧约束使用不同的标签。",
+    locations: [],
+  };
+  const advice = "如果尚未部署，建议合并迁移。";
+  const report = stored({
+    problems: [finding],
+    pending: [
+      {
+        ...pendingRanking,
+        criterionId: "atomicity",
+        kind: "coverage",
+        question: check,
+        reason: "执行器未展示。",
+      },
+      { ...pendingRanking, id: "consumer", kind: "evidence", question, reason: impact },
+    ],
+    summary: [
+      {
+        problemIds: [finding.id],
+        criterionIds: [],
+        evidenceIds: ["design"],
+        text: `${finding.title}\n${finding.condition}${finding.impact}\n${advice}\n验证方式：制造迁移中断。`,
+      },
+    ],
+    verdicts: [
+      verdict("cost", "adequate", `写入大小有上限；但${cost}`),
+      verdict("contract", "adequate", "类型和解析一致，检查范围内没有看到分歧。"),
+      verdict(
+        "atomicity",
+        "unknown",
+        "design.md 第 80 行之后未展示，执行器是否把准备和发布放进一个事务也未显示，重放能否恢复游标仍未确定。",
+      ),
+    ],
+  });
+  report.source.omitted = ["doc/queue-format.md"];
+  report.source.comparisons[0]!.head = head;
+  for (const s of report.source.items) s.version = head;
+  const { summary, details } = readEvaluation(report);
+  const text = summary + details;
+  expect(summary.split("\n")[0]).toContain("暂不建议合并");
+  for (const evidence of [question, impact, "queue-format.md", "第 80 行之后未展示", cost]) {
+    expect(summary).toContain(evidence);
+    expect(summary.indexOf(evidence)).toBeLessThan(summary.indexOf(finding.title));
+  }
+  for (const once of [finding.title, finding.impact, finding.rationale, check, advice, cost])
+    expect(text.split(once)).toHaveLength(2);
+  expect(text).not.toMatch(
+    /没有看到分歧|制造迁移中断|写入大小有上限|准备和发布放进一个事务也未显示/,
+  );
+  expect(details).toContain("重放能否恢复游标");
+  expect(text).not.toContain(head);
+  expect(text).toContain(head.slice(0, 8));
+  for (const s of report.source.items) expect(text).toContain(s.path);
+});
+
+test("show the linked supplemental answer with its quoted lines and retain independent questions", () => {
+  const question = "重放端用事件数还是段数检查序号？";
+  const why = "如果按事件数比较，拆段会导致重放失败。";
+  const read = { path: "src/resume.ts", side: "new" as const, startLine: 31, endLine: 32 };
+  const other = "归档读取也使用这个分支吗？";
+  const report = stored({
+    pending: [
+      { ...pendingRanking, id: "resume", kind: "evidence", question, reason: why, read },
+      {
+        ...pendingRanking,
+        id: "archive",
+        kind: "evidence",
+        question: other,
+        reason: "归档入口另有实现。",
+      },
+    ],
+  });
+  const quote = "return state.parts === segmentCount;";
+  const item = {
+    ...source("consumer", read.path),
+    startLine: 31,
+    endLine: 31,
+    complete: false,
+    text: quote,
+  };
+  report.evidenceRecovery = {
+    pendingId: "resume",
+    formalInputIdentity: "input",
+    planIdentity: "plan",
+    sourceIdentity: "supplement",
+    item,
+  };
+  const partial = readEvaluation(report);
+  expect(partial.summary).toContain("暂不建议合并");
+  expect(partial.summary).toContain(why);
+  expect(partial.summary).not.toContain("已补读");
+  const interpretation = "重放分支按段数比较。";
+  report.evidenceRecovery.requestIdentity = "recheck";
+  report.evidenceRecovery.responseIdentity = "answer";
+  report.evidenceRecovery.observation = { interpretation, quote, startLine: 31, endLine: 31 };
+  report.limitations.push(`补读记录：${question} — ${interpretation} ${quote}`);
+  for (const explanation of [interpretation, "该分支按段数比较，归档分支仍无法确认。"]) {
+    report.evidenceRecovery.observation.interpretation = explanation;
+    const { summary, details } = readEvaluation(report);
+    for (const once of [question, explanation, quote, other])
+      expect((summary + details).split(once)).toHaveLength(2);
+    expect(summary).toContain("src/resume.ts:31");
+    expect(summary).not.toMatch(/暂不建议合并|已解决/);
+    expect(summary + details).not.toContain("补查 src/resume.ts");
+  }
 });

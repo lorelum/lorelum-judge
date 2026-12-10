@@ -31,11 +31,25 @@ function placeOf(
   return place;
 }
 
+// A linked summary is another telling of the same finding, not a second finding.
+// Keep recorded actions (including their conditions), not a second scenario or test plan.
+function adviceFrom(paragraph: string): string[] {
+  return paragraph
+    .split(/\n+|(?<=[。！？])|(?<=[.!?])\s+/)
+    .map((line) => line.trim())
+    .filter((line) =>
+      /^(?:(?:若|如果|如|仅当|当|除非|if\b|unless\b).+?[,，:：]\s*)?(?:建议|请|先核对|先确认|需先|可考虑|可将|应将|保持|要改的是|改为|改用|将.+改为|合并为|recommend\b|consider\b|check\b|confirm\b|use\b|replace\b|keep\b)/i.test(
+        line,
+      ),
+    );
+}
+
 export function renderFinding(
   problem: CodeProblem,
   sources: ReadonlyMap<string, CodeSourceItem>,
   comparison: boolean,
   paragraph?: string,
+  compact = false,
 ): string {
   const citedPlaces = new Set<string>();
   const unlocated = new Set(problem.evidenceIds);
@@ -62,17 +76,39 @@ export function renderFinding(
     .filter((s) => !shown.has(s.trim()))
     .join("")
     .trim();
+  if (compact && citedPlaces.size) {
+    const advice = paragraph ? adviceFrom(paragraph) : [];
+    const lead = comparison ? `${attribution[problem.attribution]}：${title}` : title;
+    const bySide = new Map<string, string>();
+    for (const loc of problem.locations) {
+      const source = sources.get(loc.itemId);
+      if (source && !bySide.has(source.side))
+        bySide.set(source.side, placeOf(source, loc.startLine, loc.endLine, sources));
+    }
+    return [
+      ...new Set([
+        lead,
+        problem.condition.trim(),
+        ...(advice.length ? advice : [problem.impact.trim(), rationale]),
+      ]),
+      `位置：${[...bySide.values()].join("；")}`,
+    ]
+      .filter(Boolean)
+      .join("\n");
+  }
   const prose = [
     comparison ? `${attribution[problem.attribution]}：${title}` : title,
     body,
     rationale,
   ];
-  // Keep the recorded paragraph intact if it adds anything. Removing a repeated
-  // sentence in isolation could detach a qualification from its premise.
-  if (paragraph && paragraph !== body && paragraph !== problem.rationale.trim()) {
+  if (paragraph) {
     for (const sentence of rationale.split(boundary)) shown.add(sentence.trim());
-    if (paragraph.split(boundary).some((s) => s.trim() && !shown.has(s.trim())))
-      prose.push(paragraph);
+    const actions = adviceFrom(paragraph).filter((action) => {
+      if (shown.has(action)) return false;
+      shown.add(action);
+      return true;
+    });
+    if (actions.length) prose.push(actions.join(""));
   }
   const notShown = (place: string) => {
     // Do not mistake src/reader.ts:12 for reader.ts:1 in prose.
@@ -81,19 +117,23 @@ export function renderFinding(
     return !prose.some((line) => line && mention.test(line));
   };
   const places = [...citedPlaces].filter(notShown);
-  const extra: string[] = [];
+  const extra = new Map<string, string[]>();
   for (const id of unlocated) {
     const source = sources.get(id);
-    if (!source) extra.push(id);
-    else {
-      const place = placeOf(source, source.startLine, source.endLine, sources);
-      if (notShown(place)) extra.push(`${place}（${source.version}）`);
-    }
+    const version = source?.version ?? "";
+    const place = source ? placeOf(source, source.startLine, source.endLine, sources) : id;
+    if (!notShown(place)) continue;
+    const group = extra.get(version);
+    if (group) group.push(place);
+    else extra.set(version, [place]);
   }
   return [
     reference ? "引用了意见或要求，尚待独立核实：" : "",
     ...prose,
-    extra.length ? `依据材料：${extra.join("；")}` : "",
+    ...Array.from(
+      extra,
+      ([version, places]) => `依据材料${version ? `（${version}）` : ""}：${places.join("；")}`,
+    ),
     places.length ? `位置：${places.join("；")}` : "",
   ]
     .filter(Boolean)

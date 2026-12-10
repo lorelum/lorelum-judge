@@ -10,7 +10,7 @@ import { SAVED_PULL_UNVERIFIED } from "../sources/saved-pull.js";
 import { completionLimitations } from "./finalize.js";
 import { CODE_STANDARDS } from "./plan.js";
 
-export const CODE_REPORT_RENDERER_VERSION = "lorelum.judge.code-report-renderer/v9";
+export const CODE_REPORT_RENDERER_VERSION = "lorelum.judge.code-report-renderer/v10";
 
 const severity = { high: "重要影响", medium: "局部影响", low: "有限影响" } as const;
 const attribution = {
@@ -88,7 +88,6 @@ function appendProblems(
   title: string,
   problems: readonly CodeProblem[],
   sources: ReadonlyMap<string, CodeSourceItem>,
-  notes: ReadonlyMap<string, readonly string[]>,
 ): void {
   if (!problems.length) return;
   lines.push(`## ${title}`);
@@ -109,15 +108,8 @@ function appendProblems(
     if (!first) continue;
     const locationIds = new Set(first.locations.map((loc) => loc.itemId));
     const bodies = new Map<string, Map<string, Set<string>>>();
-    const byBody = new Map<string, Set<string>>();
     for (const problem of group) {
       const body = `${plain(problem.condition)}\n${plain(problem.impact)}\n\n${plain(problem.rationale)}`;
-      for (const note of notes.get(problem.id) ?? []) {
-        if (body.includes(note)) continue;
-        const paragraphs = byBody.get(body);
-        if (paragraphs) paragraphs.add(note);
-        else byBody.set(body, new Set([note]));
-      }
       const support = evidenceSummary(
         problem.evidenceIds.filter((id) => !locationIds.has(id)),
         sources,
@@ -135,7 +127,6 @@ function appendProblems(
     for (const [body, bySupport] of bodies) {
       const titles = [...bySupport.values()].flatMap((names) => [...names]);
       lines.push("", `### ${titles.join(" / ")}`, "", body);
-      for (const note of byBody.get(body) ?? []) lines.push("", note);
       for (const [support, names] of bySupport) {
         if (!support) continue;
         const owner = bySupport.size === 1 ? "" : `（${[...names].join(" / ")}）`;
@@ -284,38 +275,21 @@ export function renderCodeEvaluation(report: CodeEvaluationReport): string {
   else if (report.status === "failed") lines.push("本次评价未完成，不能据此判断代码没有问题。");
   const result = report.result;
   const allProblems = result?.problems ?? [];
-  const byId = new Map(allProblems.map((problem) => [problem.id, problem]));
-  const notes = new Map<string, string[]>();
-  for (const summary of result?.summary ?? []) {
-    if (summary.problemIds.length !== 1) continue;
-    const problem = byId.get(summary.problemIds[0]!);
-    if (
-      !problem ||
-      !summary.evidenceIds.length ||
-      !summary.evidenceIds.every((id) => problem.evidenceIds.includes(id)) ||
-      (summary.criterionIds.length && !summary.criterionIds.includes(problem.criterionId))
-    )
-      continue;
-    const note = plain(summary.text).trim();
-    if (!note || note === plain(problem.title)) continue;
-    const previous = notes.get(problem.id);
-    if (previous) previous.push(note);
-    else notes.set(problem.id, [note]);
-  }
   const comparison = report.source.comparisons.length > 0;
   const problems = comparison
     ? allProblems.filter(
         (item) => item.attribution === "introduced" || item.attribution === "amplified",
       )
     : allProblems;
-  appendProblems(lines, comparison ? "本次变更的问题" : "发现", problems, sources, notes);
-  if (result !== undefined && comparison && !problems.length)
-    lines.push("在已检查的改动中，暂未确认这次变更新增或加重了问题。");
-  const summaries = result?.summary.filter((summary) => summary.problemIds.length === 0) ?? [];
+  // Single-problem summaries in earlier reports are alternate narratives of that finding.
+  // Render its structured account once; the original summary remains in the audit record.
+  const summaries = result?.summary.filter((summary) => summary.problemIds.length !== 1) ?? [];
   if (summaries.length) {
-    lines.push("", "## 评价结论", "");
+    lines.push("## 评价结论", "");
     for (const summary of summaries) lines.push(plain(summary.text));
-  } else if (result !== undefined && !comparison && !problems.length) {
+  } else if (result !== undefined && comparison && !problems.length) {
+    lines.push("在已检查的改动中，暂未确认这次变更新增或加重了问题。");
+  } else if (result !== undefined && !problems.length) {
     const hasConcerns = result.verdicts.some(
       (verdict) =>
         verdict.verdict === "weak" || verdict.verdict === "unmet" || verdict.verdict === "adequate",
@@ -330,6 +304,8 @@ export function renderCodeEvaluation(report: CodeEvaluationReport): string {
           : "本次检查未形成可核实的问题结论。",
     );
   }
+  if (problems.length && lines.length) lines.push("");
+  appendProblems(lines, comparison ? "本次变更的问题" : "发现", problems, sources);
   if (result !== undefined && result.verdicts.length > 0) {
     lines.push("", "## 标准与要求对照", "");
     const judgmentsByBasis = new Map<string, string[]>();
@@ -398,7 +374,6 @@ export function renderCodeEvaluation(report: CodeEvaluationReport): string {
         (item) => item.attribution !== "introduced" && item.attribution !== "amplified",
       ),
       sources,
-      notes,
     );
   }
   lines.push("", "## 检查范围与限制", "");

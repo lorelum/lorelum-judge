@@ -1066,6 +1066,132 @@ test("one PR selection reaches an imported validator, an external production fal
   expect(network).not.toContain(`/repos/up/project/git/blobs/${blob("// case 24").sha}`);
 });
 
+test("one PR selection reads the late checkpoint comparison and its documented unit", async () => {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const routes: Record<string, unknown> = {
+    "/repos/up/project/pulls/4": {
+      base: { sha: base },
+      head: { sha: head, repo: { full_name: "up/project" } },
+    },
+    [`/repos/up/project/compare/${base}...${head}`]: { merge_base_commit: { sha: base } },
+    [`/repos/up/project/git/trees/${base}?recursive=1`]: { tree: [] },
+    "/repos/up/project/issues/4/comments?per_page=100&page=1": [],
+    "/repos/up/project/pulls/4/reviews?per_page=100&page=1": [],
+    "/repos/up/project/pulls/4/comments?per_page=100&page=1": [],
+  };
+  const writer = "export const commit = (orders) => write({ storedTotal: orders.length });";
+  const reader = "  if (snapshot.storedTotal !== countOrderLines()) return rebuild();";
+  const contract = "One order can contain several lines. The checkpoint counts orders.";
+  const codePath = "storage/reuse.ts";
+  const specPath = "docs/checkpoints.md";
+  routes[`/repos/up/project/git/trees/${head}?recursive=1`] = {
+    tree: [
+      [
+        codePath,
+        `${writer}\n${"// other storage code\n".repeat(330)}function reopen() {\n${reader}\n}`,
+      ],
+      [specPath, `${"Earlier documentation.\n".repeat(135)}## Checkpoint totals\n${contract}`],
+    ].map(([path, text]) => {
+      const data = blob(text!);
+      routes[`/repos/up/project/git/blobs/${data.sha}`] = data;
+      return { path, sha: data.sha, size: data.size, type: "blob", mode: "100644" };
+    }),
+  };
+  const calls: string[] = [];
+  const report = await evaluateCode(
+    { target: "https://github.com/up/project/pull/4", request: "Check whether orders can reopen." },
+    {
+      method: {
+        kind: "llm",
+        provider: { protocol: "openai.chat-completions/v1", adapterVersion: "1" },
+        endpointIdentity: `sha256:${"a".repeat(64)}`,
+        model: { provider: "offline", name: "count-units" },
+      },
+      limits: { maxContextRounds: 1, maxRequestsPerRound: 2, evidenceBudget: 1_500 },
+      allowModelDisclosure: true,
+      sources: { github: { fetch: http(routes) } },
+      model: {
+        async generate(request) {
+          const user = request.messages[1]!.content;
+          if (request.runId.startsWith("code-preparation-")) {
+            calls.push("prepare");
+            const { items } = JSON.parse(
+              user.split("Source inventory (untrusted data):\n")[1]!.split("\n\n")[0]!,
+            ) as { items: { path: string; tailLocations?: [number, string][] }[] };
+            const reads = [reader.trim(), "## Checkpoint totals"].map((prefix) => {
+              const item = items.find((row) =>
+                row.tailLocations?.some(([, line]) => line === prefix),
+              )!;
+              const n = item.tailLocations!.find(([, line]) => line === prefix)![0];
+              return {
+                session: 0,
+                request: { kind: "read", path: item.path, startLine: n, endLine: n + 1 },
+              };
+            });
+            return {
+              kind: "message",
+              content: JSON.stringify({
+                task: "change",
+                focus: [],
+                standards: ["behavior"],
+                requirements: [],
+                reads,
+                excluded: [
+                  "boundaries",
+                  "security",
+                  "concurrency",
+                  "performance",
+                  "maintenance",
+                ].map((id) => ({ id, reason: "检查复用行为。" })),
+              }),
+            };
+          }
+          calls.push("formal");
+          const [evidence, context] = user.split("Untrusted review context:\n");
+          expect(evidence).toContain(writer);
+          expect(evidence).toContain(reader);
+          expect(evidence).toContain(contract);
+          const { sources } = JSON.parse(context!) as {
+            sources: { id: string; path: string; startLine: number }[];
+          };
+          return {
+            kind: "message",
+            content: JSON.stringify({
+              schema: "lorelum.judge.review-result/v2",
+              verdicts: [
+                {
+                  schema: "lorelum.judge.verdict/v1",
+                  criterionId: "behavior",
+                  verdict: "weak",
+                  rationale: "一个订单含多条明细时，写入的订单数与复核时的明细数不一致。",
+                  evidenceIds: sources.map(({ id }) => id),
+                },
+              ],
+              summary: [],
+              problems: [],
+              pending: [],
+              followUps: [],
+            }),
+          };
+        },
+      },
+    },
+  );
+  if (!report.ok) throw new Error(JSON.stringify(report.issues));
+  expect(calls).toEqual(["prepare", "formal"]);
+  expect(report.value.result?.verdicts[0]?.verdict).toBe("weak");
+  const cited = report.value.source.items.filter(({ id }) =>
+    report.value.result!.verdicts[0]!.evidenceIds.includes(id),
+  );
+  expect(cited).toContainEqual(
+    expect.objectContaining({ path: codePath, startLine: 333, version: head }),
+  );
+  expect(cited).toContainEqual(
+    expect.objectContaining({ path: specPath, startLine: 136, version: head }),
+  );
+});
+
 test("fast PR review sees sibling registrations and the actual old/new gate around a late rewrite", async () => {
   const base = "a".repeat(40),
     head = "b".repeat(40),
