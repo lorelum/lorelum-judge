@@ -19,15 +19,35 @@ import {
 import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 
 import { candidateMaterial, checkMaterial, type WorkflowCandidateFile } from "./evidence-view.js";
+import { failureCode, type ImplementationReasonCode } from "./execution-failure.js";
+import { type SandboxDispatch, sandboxDispatch } from "./sandbox-dispatch.js";
 
 type ObservedCheck = WorkflowEvidence["checks"][number] & {
   readonly error?: string;
+  readonly errorCode?: ImplementationReasonCode;
 };
 export type EvidenceAuthorizationStage =
   | "before_check"
   | "after_check"
   | "before_review"
   | "after_review";
+export interface EvidenceLifecycleEvent {
+  readonly kind: "check" | "review";
+  readonly id: string;
+  readonly stage: "proposed" | "authorization" | "started" | "result";
+  readonly status:
+    | "proposed"
+    | "allowed"
+    | "denied"
+    | "started"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "timed_out"
+    | "truncated"
+    | "unavailable"
+    | "unknown";
+}
 export interface EvidenceReviewInput {
   /** An independently created, frozen candidate copy, never the implementer's working tree. */
   readonly root: string;
@@ -37,6 +57,9 @@ export interface EvidenceReviewInput {
   readonly checks: readonly WorkflowCheckSpec[];
   readonly sandbox: SandboxPort;
   readonly signal: AbortSignal;
+  readonly onEvent?: (event: EvidenceLifecycleEvent) => void;
+  /** Required when observing events. Revalidates authority without reserving budget. */
+  readonly guard?: () => void;
   /** Must revalidate current authority and reserve applicable budget before side effects. Throws on denial. */
   readonly authorize: (
     stage: EvidenceAuthorizationStage,
@@ -62,6 +85,7 @@ export interface EvidenceReviewResult {
   readonly completeness: "complete" | "incomplete";
   readonly enforcement: "eligible" | "ineligible" | "unknown";
   readonly stopReason: string | null;
+  readonly stopReasonCode: ImplementationReasonCode | null;
   readonly usage: { readonly commands: number; readonly outputBytes: number };
 }
 
@@ -119,7 +143,67 @@ function isCompleted({ result }: ObservedCheck): boolean {
 }
 
 /** Runs checks against a read-only sandbox mount. The caller owns and authenticates the snapshot. */
-export async function runEvidenceReview(input: EvidenceReviewInput): Promise<EvidenceReviewResult> {
+export function runEvidenceReview(input: EvidenceReviewInput): Promise<EvidenceReviewResult> {
+  return runEvidenceReviewWithDispatch(input, sandboxDispatch(input.sandbox));
+}
+
+export async function runEvidenceReviewWithDispatch(
+  input: Omit<EvidenceReviewInput, "sandbox">,
+  dispatch: SandboxDispatch,
+): Promise<EvidenceReviewResult> {
+  const { onEvent, guard } = input;
+  if (onEvent !== undefined && typeof guard !== "function") {
+    throw new Error("Lifecycle observation requires a non-reserving authority guard");
+  }
+  function emit(
+    kind: EvidenceLifecycleEvent["kind"],
+    id: string,
+    stage: EvidenceLifecycleEvent["stage"],
+    status: EvidenceLifecycleEvent["status"],
+  ): void {
+    try {
+      onEvent?.({ kind, id, stage, status });
+    } catch {
+      // Observers do not decide the outcome.
+    }
+  }
+  function guardCurrent(): void {
+    input.signal.throwIfAborted();
+    guard?.();
+    input.signal.throwIfAborted();
+  }
+  function revalidate(kind: EvidenceLifecycleEvent["kind"], id: string): void {
+    try {
+      guardCurrent();
+    } catch (error) {
+      if (!input.signal.aborted) emit(kind, id, "authorization", "denied");
+      throw error;
+    }
+  }
+  async function authorize(
+    stage: EvidenceAuthorizationStage,
+    kind: EvidenceLifecycleEvent["kind"],
+    id: string,
+    check?: WorkflowCheckSpec,
+  ): Promise<void> {
+    try {
+      guardCurrent();
+      await input.authorize(stage, check);
+    } catch (error) {
+      emit(kind, id, "authorization", "denied");
+      throw error;
+    }
+    emit(kind, id, "authorization", "allowed");
+  }
+  // Revalidate authority to continue without changing the observed action's outcome.
+  async function authorizeContinuation(
+    stage: "after_check" | "after_review",
+    check?: WorkflowCheckSpec,
+  ): Promise<void> {
+    guardCurrent();
+    await input.authorize(stage, check);
+    guardCurrent();
+  }
   const candidateIdentity = input.candidateIdentity;
   const root = input.root;
   const checks = input.checks.map(snapshotCheck);
@@ -128,73 +212,97 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
   );
   const results: ObservedCheck[] = [];
   let outputBytes = 0;
-  let stopReason: string | null = null;
+  let stop: { detail: string; code: ImplementationReasonCode } | null = null;
+  function stopped(error: unknown, detail: string) {
+    return {
+      code: failureCode(error, input.signal),
+      detail: input.signal.aborted ? "cancelled" : detail,
+    };
+  }
   let commands = 0;
   let review: ExecuteReviewResult | null = null;
   let gate: ValidationResult<ReviewGateResult> | null = null;
   for (const check of checks) {
-    if (stopReason !== null || input.signal.aborted) {
-      stopReason ??= "cancelled";
+    if (stop !== null || input.signal.aborted) {
+      stop ??= stopped(undefined, "cancelled");
       results.push({ spec: check, result: unobserved("not_started") });
       continue;
     }
+    emit("check", check.id, "proposed", "proposed");
+    let allowed = false;
+    let dispatched = false;
     try {
-      await input.authorize("before_check", check);
-      if (input.signal.aborted) throw new Error("cancelled");
-    } catch (error) {
-      stopReason = input.signal.aborted
-        ? "cancelled"
-        : `authorization or budget: ${message(error)}`;
-      results.push({ spec: check, result: unobserved("not_started") });
-      continue;
-    }
-    commands++;
-    try {
-      const outcome = await input.sandbox.run({
-        root,
-        writablePaths: [],
-        executable: check.executable,
-        args: check.args,
-        cwd: check.cwd,
-        timeoutMs: check.timeoutMs,
-        maxOutputBytes: check.maxOutputBytes,
-        signal: input.signal,
-      });
+      await authorize("before_check", "check", check.id, check);
+      allowed = true;
+      guardCurrent();
+      const outcome = await dispatch(
+        {
+          root,
+          writablePaths: [],
+          executable: check.executable,
+          args: check.args,
+          cwd: check.cwd,
+          timeoutMs: check.timeoutMs,
+          maxOutputBytes: check.maxOutputBytes,
+          signal: input.signal,
+        },
+        () => {
+          dispatched = true;
+          commands++;
+          emit("check", check.id, "started", "started");
+        },
+      );
       const result = observed(outcome);
       outputBytes +=
         Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
       results.push({ spec: check, result });
     } catch (error) {
+      if (!dispatched) {
+        if (allowed && !input.signal.aborted) emit("check", check.id, "authorization", "denied");
+        stop = stopped(error, `authorization or budget: ${message(error)}`);
+        results.push({ spec: check, result: unobserved("not_started") });
+        continue;
+      }
       results.push({
         spec: check,
         result: unobserved(input.signal.aborted ? "cancelled" : "unavailable"),
         error: message(error),
+        errorCode: failureCode(error, input.signal),
       });
     }
+    const status = results[results.length - 1]!.result.status;
+    emit(
+      "check",
+      check.id,
+      "result",
+      status === "passed" ? "completed" : status === "not_started" ? "unknown" : status,
+    );
     try {
-      await input.authorize("after_check", check);
-      if (input.signal.aborted) throw new Error("cancelled");
+      await authorizeContinuation("after_check", check);
     } catch (error) {
-      stopReason = input.signal.aborted
-        ? "cancelled"
-        : `authorization or budget: ${message(error)}`;
+      stop = stopped(error, `authorization or budget: ${message(error)}`);
     }
-    if (results[results.length - 1]?.result.status === "cancelled") stopReason ??= "cancelled";
+    if (status === "cancelled") stop ??= { detail: "cancelled", code: "cancelled_or_revoked" };
   }
-  if (stopReason === null && !input.signal.aborted) {
+  if (stop === null && !input.signal.aborted) {
+    const reviewId = input.review.input.id ?? "review";
+    let awaitingResult = false;
+    emit("review", reviewId, "proposed", "proposed");
     try {
-      await input.authorize("before_review");
-      if (input.signal.aborted) throw new Error("cancelled");
+      await authorize("before_review", "review", reviewId);
+      revalidate("review", reviewId);
       const evidence = [
         ...candidateEvidence,
         ...results.map((check) => checkMaterial(candidateIdentity, check)),
       ];
+      awaitingResult = true;
+      emit("review", reviewId, "started", "started");
+      revalidate("review", reviewId);
       review = await executeReview(
         { ...input.review.input, evidence, signal: input.signal },
         input.review.ports,
       );
-      await input.authorize("after_review");
-      if (input.signal.aborted) throw new Error("cancelled");
+      await authorizeContinuation("after_review");
       if (review.ok && input.review.gate !== undefined) {
         gate = evaluateReviewGate({
           ...input.review.gate,
@@ -204,18 +312,35 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
           instrument: review.value.instrument,
         });
       }
+      awaitingResult = false;
+      emit(
+        "review",
+        reviewId,
+        "result",
+        input.signal.aborted
+          ? "cancelled"
+          : !review.ok
+            ? "failed"
+            : review.value.completeness === "complete"
+              ? "completed"
+              : review.value.completeness === "failed" || review.value.completeness === "cancelled"
+                ? review.value.completeness
+                : "unknown",
+      );
+      guardCurrent();
     } catch (error) {
+      if (awaitingResult) {
+        emit("review", reviewId, "result", input.signal.aborted ? "cancelled" : "unavailable");
+      }
       review = null;
       gate = null;
-      stopReason = input.signal.aborted
-        ? "cancelled"
-        : `authorization, budget, or review: ${message(error)}`;
+      stop = stopped(error, `authorization, budget, or review: ${message(error)}`);
     }
-  } else if (input.signal.aborted) stopReason ??= "cancelled";
+  } else if (input.signal.aborted) stop ??= stopped(undefined, "cancelled");
   const completeness = results.length > 0 && results.every(isCompleted) ? "complete" : "incomplete";
   const candidateEvidenceAvailable = candidateEvidence.length > 0;
   const enforcement =
-    stopReason !== null ||
+    stop !== null ||
     completeness !== "complete" ||
     results.some(({ result }) => result.status !== "passed")
       ? "ineligible"
@@ -235,7 +360,8 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
     gate,
     completeness,
     enforcement,
-    stopReason,
+    stopReason: stop?.detail ?? null,
+    stopReasonCode: stop?.code ?? null,
     usage: { commands, outputBytes },
   };
 }
@@ -284,6 +410,7 @@ export function composeEvidenceReport(
     enforcement: result.enforcement,
     usage: result.usage,
     stopReason: result.stopReason,
+    stopReasonCode: result.stopReasonCode,
     unknowns: [
       ...(result.candidateEvidenceAvailable ? [] : ["candidate code evidence unavailable"]),
       ...result.checks
@@ -292,12 +419,12 @@ export function composeEvidenceReport(
       ...result.checks
         .filter((check) => !isCompleted(check))
         .map(
-          ({ spec, result, error }) =>
-            `check ${spec.id}: ${result.status}${error ? `: ${error}` : ""}`,
+          ({ spec, result, errorCode }) =>
+            `check ${spec.id}: ${result.status}${errorCode ? `: ${errorCode}` : ""}`,
         ),
       ...(result.review === null || !result.review.ok ? ["review unavailable"] : []),
       ...(result.gate === null || !result.gate.ok ? ["gate unavailable"] : []),
-      ...(result.stopReason === null ? [] : [result.stopReason]),
+      ...(result.stopReasonCode === null ? [] : [result.stopReasonCode]),
     ],
   };
 }

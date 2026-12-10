@@ -59,7 +59,7 @@ describe("atomic authorized writes", () => {
           signal: new AbortController().signal,
           resolveTarget: async () => target,
         }),
-      ).rejects.toThrow("precondition");
+      ).rejects.toMatchObject({ reasonCode: "precondition_changed" });
       expect(await readFile(target, "utf8")).toBe("concurrent change");
       expect(await readdir(directory)).toEqual(["file.txt"]);
     } finally {

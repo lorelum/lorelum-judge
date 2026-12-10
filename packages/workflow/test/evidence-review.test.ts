@@ -3,6 +3,7 @@ import type { ProgramCheckerInput } from "@lorelum/judge";
 import type { SandboxPort } from "@lorelum/judge-runtime";
 import {
   composeEvidenceReport,
+  type EvidenceLifecycleEvent,
   type EvidenceReviewInput,
   runEvidenceReview,
 } from "../src/evidence-review.js";
@@ -390,7 +391,7 @@ describe("independent evidence review", () => {
           return { status: "truncated", exitCode: null, stdout: "partial output", stderr: "" };
         if (position === 2)
           return { status: "timed_out", exitCode: null, stdout: "timed output", stderr: "" };
-        throw new Error("sandbox unavailable");
+        throw new Error("changed workspace");
       },
     };
     const options = input(sandbox);
@@ -446,7 +447,7 @@ describe("independent evidence review", () => {
     }
     expect(result.checks[1]?.result.stdout).toBe("partial output");
     expect(result.checks[2]?.result.stdout).toBe("timed output");
-    expect(result.checks[3]?.error).toContain("sandbox unavailable");
+    expect(result.checks[3]?.errorCode).toBe("error_or_unavailable");
     expect(result.review?.ok).toBe(true);
     if (!result.review?.ok) return;
     expect(result.review.value.completeness).toBe("partial");
@@ -466,16 +467,26 @@ describe("independent evidence review", () => {
       },
     };
     const options = input(sandbox);
+    const events: EvidenceLifecycleEvent[] = [];
     const result = await runEvidenceReview({
       ...options,
+      guard: () => {},
+      onEvent: (event) => events.push(event),
       checks: [check, { ...check, id: "other" }],
       authorize(stage) {
         if (stage === "after_check") throw new Error("revoked");
       },
     });
     expect(calls).toBe(1);
+    expect(events.at(-1)).toEqual({
+      kind: "check",
+      id: "test",
+      stage: "result",
+      status: "completed",
+    });
     expect(result.checks[1]?.result.status).toBe("not_started");
     expect(result.stopReason).toContain("revoked");
+    expect(result.stopReasonCode).toBe("error_or_unavailable");
     expect(result.review).toBeNull();
     expect(result.enforcement).toBe("ineligible");
   });
@@ -490,6 +501,7 @@ describe("independent evidence review", () => {
     const cancelled = await runEvidenceReview({ ...input(sandbox), signal: controller.signal });
     expect(cancelled.checks[0]?.result.status).toBe("not_started");
     expect(cancelled.stopReason).toBe("cancelled");
+    expect(cancelled.stopReasonCode).toBe("cancelled_or_revoked");
     const ok: SandboxPort = {
       async run() {
         return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
@@ -504,5 +516,218 @@ describe("independent evidence review", () => {
     expect(revoked.review).toBeNull();
     expect(revoked.gate).toBeNull();
     expect(revoked.enforcement).toBe("ineligible");
+  });
+  test("emits real lifecycle checkpoints without exposing evidence or output", async () => {
+    const events: EvidenceLifecycleEvent[] = [];
+    const authorizations: string[] = [];
+    const result = await runEvidenceReview({
+      ...input({
+        async run() {
+          return { status: "exited", exitCode: 0, stdout: "secret output", stderr: "" };
+        },
+      }),
+      guard: () => {},
+      authorize(stage) {
+        authorizations.push(stage);
+      },
+      onEvent(event) {
+        events.push(event);
+        throw new Error("observer failure");
+      },
+    });
+    expect(result.review?.ok).toBe(true);
+    expect(authorizations).toEqual([
+      "before_check",
+      "after_check",
+      "before_review",
+      "after_review",
+    ]);
+    expect(events).toEqual([
+      { kind: "check", id: "test", stage: "proposed", status: "proposed" },
+      { kind: "check", id: "test", stage: "authorization", status: "allowed" },
+      { kind: "check", id: "test", stage: "started", status: "started" },
+      { kind: "check", id: "test", stage: "result", status: "completed" },
+      { kind: "review", id: "review", stage: "proposed", status: "proposed" },
+      { kind: "review", id: "review", stage: "authorization", status: "allowed" },
+      { kind: "review", id: "review", stage: "started", status: "started" },
+      { kind: "review", id: "review", stage: "result", status: "completed" },
+    ]);
+    expect(JSON.stringify(events)).not.toContain("secret");
+  });
+
+  test("reports check outcomes and denial without inventing starts", async () => {
+    const events: EvidenceLifecycleEvent[] = [];
+    const result = await runEvidenceReview({
+      ...input({
+        async run() {
+          return { status: "truncated", exitCode: null, stdout: "private", stderr: "" };
+        },
+      }),
+      checks: [check, { ...check, id: "denied" }],
+      guard: () => {},
+      authorize(stage, current) {
+        if (stage === "before_check" && current?.id === "denied") throw new Error("private denial");
+      },
+      onEvent: (event) => events.push(event),
+    });
+    expect(result.checks.map(({ result }) => result.status)).toEqual(["truncated", "not_started"]);
+    expect(events).toContainEqual({
+      kind: "check",
+      id: "test",
+      stage: "result",
+      status: "truncated",
+    });
+    expect(events).toContainEqual({
+      kind: "check",
+      id: "denied",
+      stage: "authorization",
+      status: "denied",
+    });
+    expect(events.some((event) => event.id === "denied" && event.stage === "started")).toBe(false);
+    expect(JSON.stringify(events)).not.toContain("private");
+  });
+
+  test("requires a guard and prevents side effects when an observer revokes authority", async () => {
+    let runs = 0;
+    let authorized = true;
+    const options = input({
+      async run() {
+        runs++;
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(runEvidenceReview({ ...options, onEvent: () => {} })).rejects.toThrow("guard");
+    const events: EvidenceLifecycleEvent[] = [];
+    const result = await runEvidenceReview({
+      ...options,
+      guard() {
+        if (!authorized) throw new Error("revoked");
+      },
+      onEvent(event) {
+        events.push(event);
+        if (event.kind === "check" && event.status === "allowed") authorized = false;
+      },
+    });
+    expect(runs).toBe(0);
+    expect(result.usage.commands).toBe(0);
+    expect(events.some((event) => event.stage === "started")).toBe(false);
+    expect(result.checks[0]?.result.status).toBe("not_started");
+    expect(events).toContainEqual({
+      kind: "check",
+      id: "test",
+      stage: "authorization",
+      status: "denied",
+    });
+    expect(events.some((event) => event.kind === "review")).toBe(false);
+  });
+
+  test("a synchronous stop on check start cancels an already dispatched sandbox call", async () => {
+    const controller = new AbortController();
+    const order: string[] = [];
+    const result = await runEvidenceReview({
+      ...input({
+        async run({ signal }) {
+          order.push("port");
+          await Promise.resolve();
+          return signal.aborted
+            ? { status: "cancelled", exitCode: null, stdout: "", stderr: "" }
+            : { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+        },
+      }),
+      signal: controller.signal,
+      guard: () => {},
+      onEvent(event) {
+        order.push(event.status);
+        if (event.stage === "started") controller.abort();
+      },
+    });
+    expect(order).toEqual(["proposed", "allowed", "port", "started", "cancelled"]);
+    expect(result.usage.commands).toBe(1);
+    expect(result.checks[0]?.result.status).toBe("cancelled");
+    expect(result.review).toBeNull();
+  });
+
+  test("observer cancellation prevents the next side effect", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const result = await runEvidenceReview({
+      ...input({
+        async run() {
+          calls++;
+          return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+        },
+      }),
+      signal: controller.signal,
+      guard: () => {},
+      onEvent(event) {
+        if (event.stage === "proposed") controller.abort();
+      },
+    });
+    expect(calls).toBe(0);
+    expect(result.stopReason).toBe("cancelled");
+  });
+  test("reports failures and cancellation from sandbox results", async () => {
+    const events: EvidenceLifecycleEvent[] = [];
+    let calls = 0;
+    const result = await runEvidenceReview({
+      ...input({
+        async run() {
+          calls++;
+          return calls === 1
+            ? { status: "exited", exitCode: 1, stdout: "", stderr: "" }
+            : { status: "cancelled", exitCode: null, stdout: "", stderr: "" };
+        },
+      }),
+      checks: [check, { ...check, id: "cancelled" }],
+      guard: () => {},
+      onEvent: (event) => events.push(event),
+    });
+    expect(result.checks.map(({ result }) => result.status)).toEqual(["failed", "cancelled"]);
+    expect(events).toContainEqual({ kind: "check", id: "test", stage: "result", status: "failed" });
+    expect(events).toContainEqual({
+      kind: "check",
+      id: "cancelled",
+      stage: "result",
+      status: "cancelled",
+    });
+    expect(events.some((event) => event.kind === "review")).toBe(false);
+  });
+
+  test("a review observer can revoke authority before the checker starts", async () => {
+    let authorized = true;
+    let checkerCalls = 0;
+    const options = input({
+      async run() {
+        return { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const events: EvidenceLifecycleEvent[] = [];
+    const result = await runEvidenceReview({
+      ...options,
+      guard() {
+        if (!authorized) throw new Error("revoked");
+      },
+      onEvent(event) {
+        events.push(event);
+        if (event.kind === "review" && event.stage === "started") authorized = false;
+      },
+      review: {
+        ...options.review,
+        ports: {
+          checker: () => {
+            checkerCalls++;
+            return { verdicts: [] };
+          },
+        },
+      },
+    });
+    expect(checkerCalls).toBe(0);
+    expect(result.review).toBeNull();
+    expect(events).toContainEqual({
+      kind: "review",
+      id: "review",
+      stage: "authorization",
+      status: "denied",
+    });
   });
 });

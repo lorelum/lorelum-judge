@@ -22,14 +22,26 @@ export async function runWorkflowExecution() {
   const signal = new AbortController().signal;
   return withExampleWorkspace(signal, async (workspace) => {
     const plan = new PlanningSession("execution-plan", premises);
-    const disclosureIdentity = plan.grantModelDisclosure(planner);
-    const recipient = { model: planner, disclosureIdentity, signal };
-    const draft = await plan.generate({ ...recipient, runId: "initial" });
+    const initialPreview = plan.previewModelDisclosure(planner);
+    const initialGrant = plan.authorizeModelDisclosure(planner, initialPreview.identity);
+    assert(initialGrant.ok, "initial planning disclosure must be authorized");
+    const draft = await plan.generate({
+      model: planner,
+      disclosureIdentity: initialGrant.value,
+      signal,
+      runId: "initial",
+    });
     assert(draft.ok && !draft.value.eligible, "initial plan must await confirmation");
+    const instructions = "Preserve the user's untracked file";
+    const revisionPreview = plan.previewModelDisclosure(planner, instructions);
+    const revisionGrant = plan.authorizeModelDisclosure(planner, revisionPreview.identity);
+    assert(revisionGrant.ok, "revision disclosure must be authorized");
     const revised = await plan.generate({
-      ...recipient,
+      model: planner,
+      disclosureIdentity: revisionGrant.value,
+      signal,
       runId: "adjusted",
-      instructions: "Preserve the user's untracked file",
+      instructions,
     });
     assert(revised.ok, "revision must produce a plan for review");
     const confirmed = plan.confirm(
@@ -59,12 +71,30 @@ export async function runWorkflowExecution() {
         "consumer:authorize-content-check",
         checker,
       );
+      const events = [];
       result = await session.implement({
         model: implementer,
         sandbox: createBubblewrapSandbox(),
         runId: "implementation",
         signal,
+        onEvent: (event) => events.push(event),
       });
+      assert(
+        events.some(
+          (event) =>
+            event.kind === "write" && event.stage === "result" && event.status === "completed",
+        ),
+        "the actual completed write must be observable",
+      );
+      assert(
+        events.some((event) => event.kind === "check" && event.stage === "result"),
+        "the actual independent check result must be observable",
+      );
+      const terminal = events.at(-1);
+      assert(
+        terminal?.kind === "terminal" && terminal.status === result.status,
+        "the terminal event must match the execution result",
+      );
       assert(result.status === "completed", `controlled execution failed: ${result.reason}`);
       assert(
         result.records && validateWorkflowRecordChain(result.records).ok,

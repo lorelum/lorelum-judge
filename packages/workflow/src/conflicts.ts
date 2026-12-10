@@ -30,7 +30,7 @@ export interface RevisionPlan {
 }
 
 function isResolutionDecision(decision: WorkflowDecision): decision is ResolutionDecision {
-  return decision.action === "resolve";
+  return decision.action === "resolve" && decision.conflictIds !== undefined;
 }
 
 export function planRevision(

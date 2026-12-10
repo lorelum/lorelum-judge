@@ -5,13 +5,13 @@ import {
   type WorkflowSource,
   workflowPlanIdentity,
 } from "@lorelum/judge-protocol";
-import type { ModelRequest, ModelResponse } from "@lorelum/judge-runtime";
+import type { ModelGenerationConfig, ModelResponse, RuntimeMessage } from "@lorelum/judge-runtime";
 import type { RevisionPlan } from "./conflicts.js";
 import type { PlanningInputs } from "./inputs.js";
 import { readProposal } from "./model.js";
 import {
   type Draft,
-  type GeneratePlanOptions,
+  type PlanningDisclosureRequest,
   type PlanningResult,
   responseError,
 } from "./planning-types.js";
@@ -41,40 +41,42 @@ description and nonempty sourceIds: string array). Every acceptance id must be r
 and a check. Report missing information and unresolved conflicts rather than inventing facts.
 Known conflicts are carried by the host; output only new conflicts, each with a new id.`;
 
-export function buildRequest(
+export function disclosureRequest(
   id: string,
   revision: RevisionPlan,
   inputs: PlanningInputs,
-  options: Pick<GeneratePlanOptions, "runId" | "signal" | "config"> & {
-    readonly instructions: string;
-  },
-): ModelRequest {
-  const { runId, signal, config, instructions } = options;
+  instructions: string,
+  config: ModelGenerationConfig | null,
+): PlanningDisclosureRequest {
   const { resolvedBy } = revision;
   return {
-    runId,
-    stepIndex: 0,
-    signal,
-    tools: [],
-    ...(config === undefined ? {} : { config }),
-    messages: [
-      { role: "system", content: systemPrompt },
-      {
-        role: "user",
-        content: JSON.stringify({
-          id,
-          revision: revision.revision,
-          task: inputs.task,
-          sources: inputs.sources,
-          ...revision.context,
-          resolution: resolvedBy
-            ? { planIdentity: resolvedBy.planIdentity, conflictIds: resolvedBy.conflictIds }
-            : undefined,
-          instructions,
-        }),
-      },
-    ],
+    id,
+    revision: revision.revision,
+    task: inputs.task,
+    sources: inputs.sources,
+    ...revision.context,
+    ...(resolvedBy
+      ? {
+          resolution: {
+            planIdentity: resolvedBy.planIdentity,
+            conflictIds: resolvedBy.conflictIds,
+          },
+        }
+      : {}),
+    instructions,
+    config,
   };
+}
+
+/** Both consent presentation and the model call use this exact serialization. */
+export function planningModelMessages({
+  config: _config,
+  ...payload
+}: PlanningDisclosureRequest): readonly RuntimeMessage[] {
+  return [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: JSON.stringify(payload) },
+  ];
 }
 
 function matchesTask(plan: WorkflowPlan, task: PlanningInputs["task"]): boolean {

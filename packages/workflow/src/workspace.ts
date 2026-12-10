@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
+import { ExecutionFailure } from "./execution-failure.js";
 import { safePath } from "./execution-paths.js";
 import { captureWorkspaceRecord } from "./execution-records.js";
 import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
@@ -130,7 +131,7 @@ async function gitOutput(
   try {
     const result = await promise;
     signal?.throwIfAborted();
-    return new TextDecoder("utf-8", { fatal: true }).decode(result);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result);
   } finally {
     signal?.removeEventListener("abort", terminate);
     terminate();
@@ -166,6 +167,7 @@ export async function discoverWorkspace(
   signal?: AbortSignal,
 ): Promise<WorkspaceCandidateReview> {
   signal?.throwIfAborted();
+  if (/[\r\n]/.test(root)) throw new Error("Project paths must not contain CR or LF");
   if (!isAbsolute(root)) throw new Error("Project root must be absolute");
   const absolute = resolve(root);
   if ((await realpath(absolute)) !== absolute)
@@ -193,7 +195,10 @@ async function inspectWorkspace(
   const rootIdentity = { dev: rootHandle.dev, ino: rootHandle.ino };
   const gitIdentity = await gitMetadataIdentity(absolute, signal);
   if (approvedGitIdentity !== undefined && gitIdentity !== approvedGitIdentity)
-    throw new Error("Workspace changed after review: Git metadata");
+    throw new ExecutionFailure(
+      "precondition_changed",
+      "Workspace changed after review: Git metadata",
+    );
   const topOutput = await gitOutput(absolute, ["rev-parse", "--show-toplevel"], signal);
   const top = topOutput.endsWith("\n") ? topOutput.slice(0, -1) : topOutput;
   if (resolve(top) !== absolute || relative(absolute, top).split(sep).includes(".."))
@@ -217,6 +222,18 @@ async function inspectWorkspace(
     if (entry[1] !== " ") throw new Error("Invalid Git index tag");
     paths.add(entry.slice(2));
   }
+
+  // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
+  const parents = new Set<string>();
+  for (const path of paths) {
+    if (/[\r\n]/.test(path)) throw new Error("Unsupported Git path (including CR or LF)");
+    if (!safePath(path)) throw new Error("Unsupported Git path");
+    if (excluded.has(path)) continue;
+    for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
+      parents.add(path.slice(0, end));
+  }
+  for (const path of excluded.keys())
+    if (!paths.has(path)) throw new Error("Excluded path does not exactly match a Git candidate");
   const diffFlags = [
     "--name-only",
     "-z",
@@ -229,17 +246,6 @@ async function inspectWorkspace(
     ...(await git(absolute, ["diff", ...diffFlags], signal)),
     ...(await git(absolute, ["diff", "--cached", ...diffFlags], signal)),
   ]);
-  for (const path of excluded.keys())
-    if (!paths.has(path)) throw new Error(`Excluded path is not a candidate: ${path}`);
-
-  // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
-  const parents = new Set<string>();
-  for (const path of paths) {
-    if (!safePath(path)) throw new Error(`Unsupported Git path: ${path}`);
-    if (excluded.has(path)) continue;
-    for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
-      parents.add(path.slice(0, end));
-  }
   const directories: CandidateDirectory[] = [];
   for (const path of [...parents].sort()) {
     const mode = await readSafeDirectoryMode(absolute, path, rootHandle, signal);
@@ -272,14 +278,14 @@ async function inspectWorkspace(
     });
   }
   if ((await gitMetadataIdentity(absolute, signal)) !== gitIdentity)
-    throw new Error("Git metadata changed during discovery");
+    throw new ExecutionFailure("precondition_changed", "Git metadata changed during discovery");
   // HEAD and the index do not include untracked paths (including ignored files).
   const finalUntracked = await git(absolute, ["ls-files", "-z", "--others"], signal);
   if (
     finalUntracked.length !== untracked.size ||
     finalUntracked.some((path) => !untracked.has(path))
   )
-    throw new Error("Workspace changed during inventory");
+    throw new ExecutionFailure("precondition_changed", "Workspace changed during inventory");
   await verifySafeSourceRoot(absolute, rootHandle, signal);
   signal?.throwIfAborted();
   const review = { root: absolute, rootIdentity, gitIdentity, candidates, directories };
@@ -326,9 +332,15 @@ export async function createWorkspaceSnapshot(
             expected.size !== entry.data.byteLength ||
             expected.contentIdentity !== entry.identity
           )
-            throw new Error(`Workspace changed after review: ${entry.path}`);
+            throw new ExecutionFailure(
+              "precondition_changed",
+              `Workspace changed after review: ${entry.path}`,
+            );
         } else if (expectedDirs.get(entry.path) !== entry.mode) {
-          throw new Error(`Workspace changed after review: ${entry.path}`);
+          throw new ExecutionFailure(
+            "precondition_changed",
+            `Workspace changed after review: ${entry.path}`,
+          );
         }
         await write(entry);
         baseline.set(entry.path, entry);
@@ -342,7 +354,8 @@ export async function createWorkspaceSnapshot(
         captured.gitIdentity,
       );
       guard();
-      if (current.identity !== captured.identity) throw new Error("Workspace changed after review");
+      if (current.identity !== captured.identity)
+        throw new ExecutionFailure("precondition_changed", "Workspace changed after review");
       return baseline;
     },
     signal,

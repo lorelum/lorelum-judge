@@ -6,8 +6,9 @@ import type {
   WorkflowSource,
 } from "@lorelum/judge-protocol";
 import type { JsonValue, ModelPort, ModelResponse } from "@lorelum/judge-runtime";
-import { PlanningSession } from "@lorelum/judge-workflow";
+import { PlanningSession, planningModelMessages } from "@lorelum/judge-workflow";
 import {
+  expectReviewedRequest,
   generate,
   generateWithDisclosure,
   inputs,
@@ -52,6 +53,27 @@ async function conflictingDraft() {
     } satisfies WorkflowDecision,
   };
   return { session, first: first.value, options };
+}
+
+function rejectedResolution(
+  session: PlanningSession,
+  {
+    model,
+    instructions,
+    resolution,
+  }: {
+    model: ModelPort;
+    instructions: string;
+    resolution: WorkflowDecision;
+  },
+) {
+  try {
+    session.previewModelDisclosure(model, instructions, undefined, resolution);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    return error.cause;
+  }
+  throw new Error("Expected resolution preview to fail");
 }
 
 describe("planning session", () => {
@@ -195,21 +217,40 @@ describe("planning session", () => {
 
   test("partial resolution records the host decision but keeps other conflicts blocking confirmation", async () => {
     const { session, first, options } = await conflictingDraft();
-    const next = await generateWithDisclosure(session, {
-      ...options,
-      model: modelFor((plan, request) => {
-        const prompt = JSON.parse(required(request.messages[1]).content);
-        expect(prompt.previousPlan).toEqual(first.plan);
-        expect(prompt.selectedConflicts).toBeUndefined();
-        expect(prompt.knownConflicts).toEqual([format]);
-        expect(prompt.resolution).toEqual({
-          planIdentity: options.resolution.planIdentity,
-          conflictIds: [shape.id],
-        });
-        expect(JSON.stringify(request)).not.toContain(options.resolution.hostDecisionRef);
-        return plan;
-      }),
+    let calls = 0;
+    const model = modelFor((plan, request) => {
+      calls++;
+      expectReviewedRequest(request, preview);
+      expect(JSON.stringify(request)).not.toContain(options.resolution.hostDecisionRef);
+      return plan;
     });
+    const preview = session.previewModelDisclosure(
+      model,
+      options.instructions,
+      undefined,
+      options.resolution,
+    );
+    expect(preview.request.previousPlan).toEqual(first.plan);
+    expect(preview.request.selectedConflicts).toBeUndefined();
+    expect(preview.request.knownConflicts).toEqual([format]);
+    expect(preview.request.resolution).toEqual({
+      planIdentity: options.resolution.planIdentity,
+      conflictIds: [shape.id],
+    });
+    expect(JSON.stringify(preview)).not.toContain(options.resolution.hostDecisionRef);
+    const grant = session.authorizeModelDisclosure(model, preview.identity);
+    if (!grant.ok) throw new Error("expected resolution authorization");
+    const approved = { ...options, model, disclosureIdentity: grant.value };
+    for (const changed of [
+      { hostDecisionRef: "event:other" },
+      { conflictIds: [format.id] as [string] },
+    ]) {
+      expect(
+        await session.generate({ ...approved, resolution: { ...options.resolution, ...changed } }),
+      ).toMatchObject({ ok: false, error: { kind: "state" } });
+    }
+    expect(calls).toBe(0);
+    const next = await session.generate(approved);
     if (!next.ok) throw new Error("expected partially resolved draft");
     expect(next.value.status).toBe("draft");
     expect(next.value.resolvedBy).toEqual(options.resolution);
@@ -346,7 +387,17 @@ describe("planning session", () => {
       return plan;
     });
     for (let round = 0; round < 2; round++) {
-      const next = await generate(session, safe);
+      const preview = session.previewModelDisclosure(safe);
+      expect(JSON.stringify(preview.request)).not.toContain(quote);
+      expect(JSON.stringify(planningModelMessages(preview.request))).not.toContain(quote);
+      const grant = session.authorizeModelDisclosure(safe, preview.identity);
+      if (!grant.ok) throw new Error("expected disclosure authorization");
+      const next = await session.generate({
+        model: safe,
+        signal,
+        runId: "revise",
+        disclosureIdentity: grant.value,
+      });
       if (!next.ok) throw new Error("expected a revised draft");
       expect(next.value.plan.conflicts).toEqual([conflict]);
       expect(session.confirm(next.value.identity, next.value.revision, "event:confirm").ok).toBe(
@@ -360,11 +411,11 @@ describe("planning session", () => {
     const updated = { task, sources: [...sources, { ...guide, version: "2" }] };
     expect(session.updateInputs(updated).ok).toBe(true);
     expect(
-      await generateWithDisclosure(session, {
+      rejectedResolution(session, {
         ...options,
         resolution: { ...options.resolution, conflictIds: [format.id] },
       }),
-    ).toMatchObject({ ok: false, error: { kind: "state" } });
+    ).toMatchObject({ kind: "state" });
     const next = await generateWithDisclosure(session, {
       ...options,
       model: modelFor((plan, request) => {
@@ -400,8 +451,9 @@ describe("planning session", () => {
       { ...resolution, revision: first.revision },
       { ...resolution, planId: "another-plan" },
     ]) {
-      const result = await generateWithDisclosure(session, { ...options, resolution: stale });
-      expect(result).toMatchObject({ ok: false, error: { kind: "state" } });
+      expect(rejectedResolution(session, { ...options, resolution: stale })).toMatchObject({
+        kind: "state",
+      });
     }
     for (const invalid of [
       { resolution: { ...resolution, action: "confirm" as const } },
@@ -411,16 +463,16 @@ describe("planning session", () => {
       { resolution: { ...resolution, hostDecisionRef: "  " } },
       { resolution, instructions: "  " },
     ] satisfies Array<{ resolution: WorkflowDecision; instructions?: string }>) {
-      const result = await generateWithDisclosure(session, { ...options, ...invalid });
-      if (result.ok || result.error.kind !== "input") throw new Error("expected input issues");
-      expect(result.error.issues.length).toBeGreaterThan(0);
+      expect(rejectedResolution(session, { ...options, ...invalid })).toMatchObject({
+        kind: "input",
+        issues: expect.arrayContaining([expect.objectContaining({ path: expect.any(String) })]),
+      });
       expect(session.review()?.identity).toBe(revision.value.identity);
     }
     const changed = { ...withGuide, task: { ...task, text: "Updated task" } };
     expect(session.updateInputs(changed).ok).toBe(true);
-    expect(await generateWithDisclosure(session, { ...options, resolution })).toMatchObject({
-      ok: false,
-      error: { kind: "state" },
+    expect(rejectedResolution(session, { ...options, resolution })).toMatchObject({
+      kind: "state",
     });
   });
 
@@ -593,6 +645,9 @@ describe("planning session", () => {
       }),
     ).toEqual({ ok: false, error: { kind: "model", error } });
     expect(session.isEligible(first.value.identity, first.value.revision)).toBe(false);
+    expect(session.confirm(first.value.identity, first.value.revision, "event:retry").ok).toBe(
+      false,
+    );
     expect(
       (
         await generate(session, {
@@ -742,11 +797,10 @@ describe("planning session", () => {
       });
       return plan;
     });
-    const result = await session.generate({
+    const result = await generateWithDisclosure(session, {
       model,
       runId: "run",
       signal: controller.signal,
-      disclosureIdentity: session.grantModelDisclosure(model),
     });
     expect(result.ok).toBe(false);
     expect(session.review()).toBeNull();

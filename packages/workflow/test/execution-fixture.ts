@@ -13,7 +13,7 @@ import {
   type WorkspaceCandidateReview,
 } from "../src/index.js";
 
-export async function confirmedPlan() {
+export async function confirmedPlan(checkIds = ["check"]) {
   const task = {
     schema: "lorelum.judge.task-contract/v1" as const,
     id: "task",
@@ -46,7 +46,7 @@ export async function confirmedPlan() {
           goal: "Edit",
           scope: ["file"],
           steps: [{ id: "step", description: "Edit", acceptanceIds: ["a"] }],
-          checks: [{ id: "check", description: "Inspect", acceptanceIds: ["a"] }],
+          checks: checkIds.map((id) => ({ id, description: "Inspect", acceptanceIds: ["a"] })),
           nonGoals: ["delivery"],
           missing: [],
           conflicts: [],
@@ -54,13 +54,17 @@ export async function confirmedPlan() {
       };
     },
   };
-  const generate = () =>
-    plan.generate({
+  const generate = () => {
+    const preview = plan.previewModelDisclosure(model);
+    const grant = plan.authorizeModelDisclosure(model, preview.identity);
+    if (!grant.ok) throw new Error("planning disclosure authorization failed");
+    return plan.generate({
       model,
       runId: "plan",
       signal: new AbortController().signal,
-      disclosureIdentity: plan.grantModelDisclosure(model),
+      disclosureIdentity: grant.value,
     });
+  };
   const proposal = await generate();
   if (!proposal.ok) throw new Error("planning failed");
   const confirmed = plan.confirm(
@@ -69,7 +73,7 @@ export async function confirmedPlan() {
     "test:confirm-file-edit-plan",
   );
   expect(confirmed.ok && confirmed.value.operationAuthorized === false).toBe(true);
-  return { plan, proposal: proposal.value, generate };
+  return { plan, proposal: proposal.value, generate, planningModel: model };
 }
 
 export function actionModel(...actions: JsonValue[]): ModelPort {
@@ -84,6 +88,7 @@ export function actionModel(...actions: JsonValue[]): ModelPort {
 
 export interface ExecutionFixture {
   plan: PlanningSession;
+  planningModel: ModelPort;
   proposal: PlanReview;
   generate: () => Promise<PlanningResult<PlanReview>>;
   workspace: WorkspaceCandidateReview;

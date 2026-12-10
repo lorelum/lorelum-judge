@@ -1,6 +1,13 @@
+import { expect } from "bun:test";
 import type { TaskContract, WorkflowPlan, WorkflowSource } from "@lorelum/judge-protocol";
 import type { JsonValue, ModelPort, ModelRequest } from "@lorelum/judge-runtime";
-import type { GeneratePlanOptions, PlanningInputs, PlanningSession } from "@lorelum/judge-workflow";
+import {
+  type GeneratePlanOptions,
+  type PlanningDisclosurePreview,
+  type PlanningInputs,
+  type PlanningSession,
+  planningModelMessages,
+} from "@lorelum/judge-workflow";
 
 export const task: TaskContract = {
   schema: "lorelum.judge.task-contract/v1",
@@ -25,6 +32,13 @@ export const signal = new AbortController().signal;
 export function required<T>(value: T | undefined): T {
   if (value === undefined) throw new Error("Missing test fixture value");
   return value;
+}
+
+export function expectReviewedRequest(sent: ModelRequest, preview: PlanningDisclosurePreview) {
+  const { config, ...payload } = preview.request;
+  expect(sent.config ?? null).toEqual(config);
+  expect(sent.messages).toEqual(planningModelMessages(preview.request));
+  expect(JSON.parse(required(sent.messages[1]).content)).toEqual(payload);
 }
 
 export type Prompt = {
@@ -66,13 +80,28 @@ export function modelFor(
     },
   };
 }
+export function authorize(
+  session: PlanningSession,
+  {
+    model,
+    instructions,
+    config,
+    resolution,
+  }: Pick<GeneratePlanOptions, "model" | "instructions" | "config" | "resolution">,
+) {
+  const preview = session.previewModelDisclosure(model, instructions, config, resolution);
+  const result = session.authorizeModelDisclosure(model, preview.identity);
+  if (!result.ok) throw new Error("expected disclosure authorization", { cause: result.error });
+  return result.value;
+}
+
 export function generateWithDisclosure(
   session: PlanningSession,
   options: Omit<GeneratePlanOptions, "disclosureIdentity">,
 ) {
   return session.generate({
     ...options,
-    disclosureIdentity: session.grantModelDisclosure(options.model, options.config?.model),
+    disclosureIdentity: authorize(session, options),
   });
 }
 export function generate(session: PlanningSession, model = modelFor(), instructions?: string) {

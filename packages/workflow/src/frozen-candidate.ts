@@ -3,6 +3,7 @@ import { lstat, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { identityOf } from "@lorelum/judge-protocol";
 import type { WorkflowCandidateFile } from "./evidence-view.js";
+import { ExecutionFailure } from "./execution-failure.js";
 import { safePath } from "./execution-paths.js";
 import { fileEntry, type TreeEntry, writePrivateTree } from "./private-tree.js";
 import {
@@ -118,18 +119,31 @@ async function walkStoppedTree(
         if (entry.isDirectory()) {
           const mode = entry.mode & 0o7777;
           if ((await readSafeDirectoryMode(root, path, pinned, diagnostic?.signal)) !== mode)
-            throw new Error(`Candidate directory changed: ${path}`);
+            throw new ExecutionFailure(
+              "precondition_changed",
+              `Candidate directory changed: ${path}`,
+            );
           await visitEntry({ kind: "directory", path, mode });
           await visit(source, path);
           const after = await lstat(source);
-          if (entryChanged(entry, after)) throw new Error(`Candidate directory changed: ${path}`);
+          if (entryChanged(entry, after))
+            throw new ExecutionFailure(
+              "precondition_changed",
+              `Candidate directory changed: ${path}`,
+            );
         } else if (entry.isFile() && entry.nlink === 1) {
           const content = await boundedSourceRead(root, path, pinned, diagnostic);
           if (!content || content.mode !== (entry.mode & 0o777))
-            throw new Error(`Candidate changed while reporting: ${path}`);
+            throw new ExecutionFailure(
+              "precondition_changed",
+              `Candidate changed while reporting: ${path}`,
+            );
           const after = await lstat(source);
           if (entryChanged(entry, after))
-            throw new Error(`Candidate changed while reporting: ${path}`);
+            throw new ExecutionFailure(
+              "precondition_changed",
+              `Candidate changed while reporting: ${path}`,
+            );
           guard();
           await visitEntry(fileEntry(path, content));
         } else throw new Error(`Unsupported candidate entry: ${path}`);
@@ -137,7 +151,8 @@ async function walkStoppedTree(
     };
     await visit(root, "");
     guard();
-    if (entryChanged(rootStat, await lstat(root))) throw new Error("Candidate root changed");
+    if (entryChanged(rootStat, await lstat(root)))
+      throw new ExecutionFailure("precondition_changed", "Candidate root changed");
     await verifySafeSourceRoot(root, pinned, diagnostic?.signal);
   } finally {
     await pinned.close();
@@ -196,11 +211,11 @@ async function diffStoppedTree(
         if (entry.kind === "file") {
           const file = files.get(path);
           if (file?.identity !== entry.identity || file.mode !== entry.mode)
-            throw new Error(`Frozen candidate changed: ${path}`);
+            throw new ExecutionFailure("precondition_changed", `Frozen candidate changed: ${path}`);
           files.delete(path);
         } else {
           if (directories.get(path) !== entry.mode)
-            throw new Error(`Frozen candidate changed: ${path}`);
+            throw new ExecutionFailure("precondition_changed", `Frozen candidate changed: ${path}`);
           directories.delete(path);
         }
       }
@@ -213,7 +228,8 @@ async function diffStoppedTree(
     },
     budget,
   );
-  if (files.size || directories.size) throw new Error("Frozen candidate changed");
+  if (files.size || directories.size)
+    throw new ExecutionFailure("precondition_changed", "Frozen candidate changed");
   for (const path of unseen) {
     guard();
     if (budget && --budget.remainingEntries < 0) throw new Error("Diagnostic entry limit exceeded");

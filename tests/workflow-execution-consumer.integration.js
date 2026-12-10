@@ -21,9 +21,16 @@ async function withSession(run, model = planner) {
   const { signal } = controller;
   return withExampleWorkspace(signal, async (workspace) => {
     const plan = new PlanningSession("consumer-plan", premises);
-    const disclosureIdentity = plan.grantModelDisclosure(model);
     const generate = async (runId) => {
-      const outcome = await plan.generate({ model, disclosureIdentity, runId, signal });
+      const preview = plan.previewModelDisclosure(model);
+      const grant = plan.authorizeModelDisclosure(model, preview.identity);
+      assert.equal(grant.ok, true);
+      const outcome = await plan.generate({
+        model,
+        disclosureIdentity: grant.value,
+        runId,
+        signal,
+      });
       assert.equal(outcome.ok, true);
       return outcome.value;
     };
@@ -137,7 +144,7 @@ describe("controlled execution consumer", { skip: process.platform !== "linux" }
       authorize(propose(draft, contentCommand, { readPaths: [] }));
       const result = await implement(sandbox);
       assert.equal(result.status, "failed");
-      assert.match(result.reason, /Read or disclosure not authorized/);
+      assert.equal(result.reasonCode, "authorization_denied");
     }));
 
   async function runCheck(command, inspectResult, afterCheck) {

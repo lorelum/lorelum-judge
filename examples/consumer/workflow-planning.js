@@ -1,4 +1,4 @@
-import { PlanningSession } from "@lorelum/judge-workflow";
+import { PlanningSession, planningModelMessages } from "@lorelum/judge-workflow";
 import { assert } from "./shared.js";
 
 /** Offline consumer: revise a draft, resolve a displayed conflict, then confirm. */
@@ -66,16 +66,29 @@ export async function runWorkflowPlanning() {
   };
   const signal = new AbortController().signal;
   const config = { model: "offline-planner" };
-  const disclosureIdentity = session.grantModelDisclosure(model, config.model);
-  const recipient = { model, config, disclosureIdentity };
-  const first = await session.generate({ ...recipient, runId: "initial", signal });
+  const disclosures = [];
+  function generate(runId, instructions = "", resolution) {
+    const preview = session.previewModelDisclosure(model, instructions, config, resolution);
+    // This deterministic example records what the offline host approves at each turn.
+    disclosures.push({
+      config: preview.request.config,
+      messages: planningModelMessages(preview.request),
+    });
+    const grant = session.authorizeModelDisclosure(model, preview.identity);
+    assert(grant.ok, "the reviewed disclosure must be authorized");
+    return session.generate({
+      model,
+      runId,
+      signal,
+      config,
+      instructions,
+      resolution,
+      disclosureIdentity: grant.value,
+    });
+  }
+  const first = await generate("initial");
   assert(first.ok && !first.value.eligible, "initial plan must await confirmation");
-  const revision = await session.generate({
-    ...recipient,
-    runId: "revision",
-    signal,
-    instructions: "补充输出验证步骤",
-  });
+  const revision = await generate("revision", "补充输出验证步骤");
   assert(revision.ok, "revised plan must be generated");
   assert(
     !session.isEligible(first.value.identity, first.value.revision),
@@ -97,21 +110,19 @@ export async function runWorkflowPlanning() {
   const choiceRef = recordHostDecision("example:choose-json", "resolve", revision.value, [
     conflict.id,
   ]);
-  const resolved = await session.generate({
-    ...recipient,
-    runId: "resolve-format",
-    signal,
-    instructions: "采用用户要求的 JSON 格式",
-    resolution: {
-      schema: "workflow-decision/v1",
-      action: "resolve",
-      planId: revision.value.plan.id,
-      revision: revision.value.revision,
-      planIdentity: revision.value.identity,
-      conflictIds: [conflict.id],
-      hostDecisionRef: choiceRef,
-    },
+  const resolved = await generate("resolve-format", "采用用户要求的 JSON 格式", {
+    schema: "workflow-decision/v1",
+    action: "resolve",
+    planId: revision.value.plan.id,
+    revision: revision.value.revision,
+    planIdentity: revision.value.identity,
+    conflictIds: [conflict.id],
+    hostDecisionRef: choiceRef,
   });
+  assert(
+    disclosures.length === 3 && !JSON.stringify(disclosures).includes(choiceRef),
+    "all three turns must be reviewed without disclosing the private host decision reference",
+  );
   assert(resolved.ok && !resolved.value.eligible, "resolution must produce a new draft");
   const resolution = resolved.value.resolvedBy;
   assert(

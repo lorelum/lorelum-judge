@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, renameSync } from "node:fs";
 import { chmod, lstat, open, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { ExecutionFailure } from "./execution-failure.js";
 
 function contentIdentity(data: Uint8Array): string {
   return `sha256:${createHash("sha256").update(data).digest("hex")}`;
@@ -30,7 +31,7 @@ export async function writeAuthorizedFile(options: {
   const previous = await readOptional(target);
   guard();
   if ((previous === null ? null : contentIdentity(previous)) !== expectedIdentity) {
-    throw new Error("Write precondition changed");
+    throw new ExecutionFailure("precondition_changed", "Write precondition changed");
   }
   const mode = previous === null ? 0o600 : (await lstat(target)).mode & 0o777;
   guard();
@@ -57,7 +58,7 @@ export async function writeAuthorizedFile(options: {
     const current = await readOptional(currentTarget);
     guard();
     if ((current === null ? null : contentIdentity(current)) !== expectedIdentity) {
-      throw new Error("Write precondition changed");
+      throw new ExecutionFailure("precondition_changed", "Write precondition changed");
     }
     // Authorization cannot change on this event loop between this guard and the syscall.
     guard();

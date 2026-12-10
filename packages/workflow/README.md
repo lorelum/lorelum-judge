@@ -12,6 +12,8 @@ session with independent evidence and public judge integration.
 including ignored files. Supply explicit per-file exclusions with reasons; the
 host must review all included material for sensitive content. Discovery and
 the resulting hashes are not permission to disclose those files to a model.
+Path matching preserves whitespace. Project roots and candidate paths containing
+CR or LF are unsupported; discovery rejects them before reading candidate files.
 Discovery and snapshotting require the Linux `openat2` source helper; if the
 helper or kernel support is unavailable they fail closed. The review identity
 binds the source root, file contents and modes, and the paths and permission bits
@@ -47,6 +49,18 @@ inspecting `result.workspaceRoot`, call `await result.removeWorkspace?.()`
 in a `finally` block. This bound cleanup restores directory access as needed
 and unlinks symlinks inside the stopped workspace. Repeated calls are safe.
 
+`implement` accepts an optional `onEvent` observer for actual model, action,
+check, review and termination checkpoints. Events contain metadata, not file
+contents or command output; path and command references may still require
+filtering. The trusted host assigns session identity and sequence and projects
+only data permitted for display. Listening does not authorize a call or change
+how it is metered. `authorizeModelCall`, when supplied, approves each exact
+request before dispatch, including independent review attempts. A host can
+revoke during a callback; authority is rechecked before dispatch. Observer
+exceptions do not change the outcome. Judge owns independent attempt timeouts;
+a timed-out attempt is not a revocation of the execution permission.
+Events are in-memory observations, not a persistent history or proof of model reasoning.
+
 For a program-based judge review, the trusted host must also pass the exact
 `verification.review.ports.checker` function as the fourth `authorize` argument.
 Its declared checker identity is part of the approved verification configuration;
@@ -62,8 +76,11 @@ candidate into an independent runner, runs authorized checks and invokes the
 public judge review. Success and early failures attempt to construct a validated
 protocol record chain, with missing evidence marked unknown or not started.
 `implement()` returns the execution status, usage and diff availability for every
-terminal outcome. Read the protocol report from `result.records?.report` and the
-review details from `result.detailReport`. A checker can use
+terminal outcome. `result.reasonCode` gives the workflow stop cause and is `null`
+on completion. Use `evidence.stopReasonCode` and each check's optional `errorCode`
+for the corresponding observations. Free-text reasons are local diagnostics and
+may contain untrusted data. Read the protocol report from `result.records?.report`
+and the review details from `result.detailReport`. A checker can use
 `workflowEvidenceView(evidence)` to look up a file by path or a check by ID.
 The frozen candidate identity and diff cover every child directory in the private
 tree, including empty directories. The independent copy preserves their modes,
@@ -97,15 +114,28 @@ contract, use its reference as that entry's `id` and put its address in `locator
 The constructor and `updateInputs` check these links and the source manifest before generation.
 `validatePlanningInputs` is available from this workflow package for hosts that
 want the same validation issues before creating a session. On revision, the model
-receives the full previous plan only when the task and source manifest still match.
+receives the full previous plan only when the task and source manifest still match
+and all carried conflict descriptions are still eligible for disclosure.
 
-Before planning, the trusted host obtains a user disclosure decision for the
-current task and sources to the intended model, calls `grantModelDisclosure(port, modelName)`,
-and passes the returned identity as `disclosureIdentity` to `generate`. The request's
-`config.model` must match that name. To use the port's default, omit the model
-name in both places. Changing recipients requires a new grant. Changed inputs
-or `revokeModelDisclosure()` invalidate the grant.
-`generate({ model, runId, signal, disclosureIdentity, instructions?, config? })`
+**Migration from `grantModelDisclosure`:** that method was removed. Callers must preview each request, obtain approval for that preview, and pass the resulting single-use identity to `generate`. Existing callers that use the old method are not source-compatible.
+
+Before each model call, use `previewModelDisclosure(model, instructions?, config?, resolution?)`.
+Present the recipient, `preview.request.config` and `planningModelMessages(preview.request)`
+to the user. These are the exact system and user messages the port will receive. The
+preview contains only eligible revision context. A resolution includes its parent plan
+identity and selected conflict IDs while the host retains its decision reference.
+Omit `config` to use the port's default model.
+
+After the user approves, call `authorizeModelDisclosure(model, preview.identity)`.
+Pass the returned identity to `generate` with the same model object, instructions,
+configuration and resolution. A grant permits one model call. Changed inputs or
+`revokeModelDisclosure()` invalidate pending previews and grants. Authorizing a different
+recipient or generation configuration immediately invalidates the confirmed plan and any
+execution permission based on it. Omitting the configuration selects the port default;
+omitting an individual setting is distinct from explicitly setting a value. Previewing
+a change or authorizing the same recipient and settings does not invalidate confirmation.
+
+`generate({ model, runId, signal, disclosureIdentity, instructions?, config?, resolution? })`
 requests a tool-free proposal, accepts a JSON message or structured response, validates
 the complete protocol plan and provenance, and rejects changes to the supplied task
 metadata, fixed acceptance criteria, sources, ID or revision. `review()` returns a
@@ -125,7 +155,7 @@ Removing a cited source via `updateInputs` drops the affected conflict from
 the next draft. Changing a source under the same ID carries the conflict forward.
 
 To resolve conflicts, pass a complete `WorkflowDecision` with `action: "resolve"`
-in `generate`'s `resolution` option. Set `planId`, `revision` and `planIdentity`
+to both `previewModelDisclosure` and `generate`. Set `planId`, `revision` and `planIdentity`
 from the displayed parent, select its `conflictIds`, supply the host event in
 `hostDecisionRef`, and pass the user's `instructions` separately. A change to
 the host task or a selected conflict's source requires a new review. Remaining
@@ -143,11 +173,16 @@ save this record with its review. For current eligibility, consult the session
 so a later revocation or invalidation takes effect.
 
 ```ts
-import { PlanningSession } from "@lorelum/judge-workflow";
+import { planningModelMessages, PlanningSession } from "@lorelum/judge-workflow";
 
 // task, sources and model are supplied by the host.
 const session = new PlanningSession("plan-1", { task, sources });
-const disclosureIdentity = session.grantModelDisclosure(model);
+const preview = session.previewModelDisclosure(model);
+const messages = planningModelMessages(preview.request);
+// Present messages, preview.request.config and the recipient. Proceed after explicit approval.
+const authorization = session.authorizeModelDisclosure(model, preview.identity);
+if (!authorization.ok) throw authorization.error;
+const disclosureIdentity = authorization.value;
 const proposal = await session.generate({ model, runId: "planning-1", signal, disclosureIdentity });
 if (!proposal.ok) throw proposal.error;
 

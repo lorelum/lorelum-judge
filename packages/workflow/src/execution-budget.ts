@@ -1,6 +1,14 @@
 import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 import type { ExecutionPermission, ExecutionUsage } from "./execution.js";
+import { ExecutionFailure } from "./execution-failure.js";
+import { type SandboxDispatch, sandboxDispatch } from "./sandbox-dispatch.js";
 import type { PlanningSession } from "./session.js";
+
+export class DisclosureDenied extends ExecutionFailure {
+  constructor() {
+    super("authorization_denied", "Model disclosure denied");
+  }
+}
 
 /** Per-run authority and metering shared by implementation actions and independent review. */
 export class ExecutionBudget {
@@ -14,7 +22,7 @@ export class ExecutionBudget {
   };
   readonly #startedAt = performance.now();
   readonly signal: AbortSignal;
-  readonly sandbox: SandboxPort;
+  readonly runCommand: SandboxDispatch;
   readonly #permission: ExecutionPermission;
   readonly #session: PlanningSession;
   readonly #controller: AbortController;
@@ -36,59 +44,69 @@ export class ExecutionBudget {
     this.#external = external;
     this.signal = controller.signal;
     external.addEventListener("abort", this.#abort, { once: true });
-    this.#unsubscribe = session.subscribeInvalidation(this.#abort);
+    this.#unsubscribe = session.subscribeInvalidation(this.#planChanged);
     const untilExpiry = Math.max(0, permission.expiresAt - Date.now());
     this.#timer = setTimeout(
       untilExpiry >= permission.limits.totalTimeMs
         ? () => this.#timeout("Execution time limit exceeded")
-        : this.#abort,
+        : this.#expire,
       Math.min(permission.limits.totalTimeMs, untilExpiry),
     );
-    this.sandbox = {
-      run: async (request) => {
-        this.guard();
-        request.signal.throwIfAborted();
-        const { maxOutputBytes } = request;
-        this.checkCommandBudget(maxOutputBytes);
-        this.usage.commands++;
-        const started = performance.now();
-        let result: SandboxRunResult;
-        try {
-          result = await sandbox.run(request);
-        } finally {
-          this.usage.commandTimeMs += Math.ceil(performance.now() - started);
-        }
-        if (result.status === "timed_out") this.#timeout("Command timed out");
-        else if (result.status === "cancelled") this.#abort();
-        // Account for output even when the command and cancellation settle together.
-        // The caller records that result before its next authorization check.
-        const outputBytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr);
-        this.charge("outputBytes", outputBytes);
-        if (outputBytes > maxOutputBytes) {
-          this.#budgetFailure = new Error("Sandbox exceeded the approved output limit");
-          throw this.#budgetFailure;
-        }
-        return result;
-      },
+    const dispatch = sandboxDispatch(sandbox);
+    this.runCommand = async (request, onDispatched) => {
+      this.guard();
+      request.signal.throwIfAborted();
+      const { maxOutputBytes } = request;
+      this.checkCommandBudget(maxOutputBytes);
+      const started = performance.now();
+      let result: SandboxRunResult;
+      try {
+        result = await dispatch(request, () => {
+          this.usage.commands++;
+          onDispatched?.();
+        });
+      } finally {
+        this.usage.commandTimeMs += Math.ceil(performance.now() - started);
+      }
+      if (result.status === "timed_out") this.#timeout("Command timed out");
+      else if (result.status === "cancelled") this.#abort();
+      // Account for output even when the command and cancellation settle together.
+      // The caller records that result before its next authorization check.
+      const outputBytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr);
+      this.charge("outputBytes", outputBytes);
+      if (outputBytes > maxOutputBytes) {
+        this.#budgetFailure = new ExecutionFailure(
+          "budget_or_timeout",
+          "Sandbox exceeded the approved output limit",
+        );
+        throw this.#budgetFailure;
+      }
+      return result;
     };
   }
-  readonly #abort = () =>
-    this.#controller.abort(
-      new DOMException("Permission revoked, expired, cancelled or plan changed", "AbortError"),
-    );
+  readonly #abort = () => this.#controller.abort();
+  readonly #expire = () =>
+    this.#controller.abort(new ExecutionFailure("expired", "Permission expired"));
+  readonly #planChanged = () =>
+    this.#controller.abort(new ExecutionFailure("precondition_changed", "Authorized plan changed"));
   #timeout(message: string): void {
-    this.#controller.abort(new DOMException(message, "TimeoutError"));
+    const reason = new ExecutionFailure("budget_or_timeout", message);
+    reason.name = "TimeoutError";
+    this.#controller.abort(reason);
+  }
+  denyModelCall(): never {
+    const reason = new DisclosureDenied();
+    this.#controller.abort(reason);
+    throw reason;
   }
   readonly guard = (): void => this.#check(performance.now() - this.#startedAt);
   #check(elapsed: number): void {
     const permission = this.#permission;
     if (elapsed >= permission.limits.totalTimeMs) this.#timeout("Execution time limit exceeded");
-    if (
-      this.#external.aborted ||
-      Date.now() >= permission.expiresAt ||
-      !this.#session.isEligible(permission.planIdentity, permission.planRevision)
-    )
-      this.#abort();
+    if (this.#external.aborted) this.#abort();
+    if (Date.now() >= permission.expiresAt) this.#expire();
+    if (!this.#session.isEligible(permission.planIdentity, permission.planRevision))
+      this.#planChanged();
     this.signal.throwIfAborted();
     if (this.#budgetFailure) throw this.#budgetFailure;
   }
@@ -97,19 +115,22 @@ export class ExecutionBudget {
   }
   checkCommandBudget(maxOutputBytes: number): void {
     if (this.usage.commands >= this.#permission.limits.commands)
-      throw new Error("commands budget exceeded");
+      throw new ExecutionFailure("budget_or_timeout", "commands budget exceeded");
     if (maxOutputBytes <= 0 || maxOutputBytes > this.remainingOutput)
-      throw new Error("outputBytes budget exceeded");
+      throw new ExecutionFailure("budget_or_timeout", "outputBytes budget exceeded");
   }
-  charge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
+  checkCharge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
     if (
       !Number.isSafeInteger(amount) ||
       amount < 0 ||
       this.usage[key] + amount > this.#permission.limits[key]
     ) {
-      this.#budgetFailure = new Error(`${key} budget exceeded`);
+      this.#budgetFailure = new ExecutionFailure("budget_or_timeout", `${key} budget exceeded`);
       throw this.#budgetFailure;
     }
+  }
+  charge(key: "actions" | "modelCalls" | "outputBytes", amount: number): void {
+    this.checkCharge(key, amount);
     this.usage[key] += amount;
   }
   finish(): void {

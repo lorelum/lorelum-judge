@@ -2,6 +2,8 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parse as parseTypeScript } from "@babel/parser";
+import { traverseFast } from "@babel/types";
 import { init, parse } from "es-module-lexer";
 
 await init;
@@ -48,6 +50,24 @@ const corePolicies: Readonly<Record<string, PackageDependencyPolicy>> = {
     runtime: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
     test: ["@lorelum/judge-protocol", "@lorelum/judge-runtime", "@lorelum/judge"],
   },
+  "@lorelum/judge-local-workspace": {
+    runtime: [
+      "@lorelum/judge-protocol",
+      "@lorelum/judge-runtime",
+      "@lorelum/judge",
+      "@lorelum/judge-workflow",
+      "@lorelum/runtime-bubblewrap",
+      "@lorelum/provider-openai-compatible",
+    ],
+    test: [
+      "@lorelum/judge-protocol",
+      "@lorelum/judge-runtime",
+      "@lorelum/judge",
+      "@lorelum/judge-workflow",
+      "@lorelum/runtime-bubblewrap",
+      "@lorelum/provider-openai-compatible",
+    ],
+  },
 };
 
 function policyFor(packageName: string): PackageDependencyPolicy | undefined {
@@ -92,12 +112,47 @@ function listTypeScriptFiles(directory: string): string[] {
     if (statSync(path).isDirectory()) {
       return listTypeScriptFiles(path);
     }
-    return path.endsWith(".ts") && !path.endsWith(".d.ts") ? [path] : [];
+    return /\.tsx?$/.test(path) && !path.endsWith(".d.ts") ? [path] : [];
   });
 }
 
-function moduleSpecifiers(path: string): string[] {
+const tsxScanner = new Bun.Transpiler({ loader: "tsx" });
+
+function tsxModuleSpecifiers(source: string): Set<string> {
+  // Scan syntax, not emitted JS: type imports and re-exports are boundaries too.
+  const ast = parseTypeScript(source, { sourceType: "module", plugins: ["typescript", "jsx"] });
+  const specifiers = new Set<string>();
+  let scanRuntime = false;
+  traverseFast(ast, (node) => {
+    switch (node.type) {
+      case "ImportDeclaration":
+      case "ExportNamedDeclaration":
+      case "ExportAllDeclaration":
+      case "TSImportType":
+        if (node.source) specifiers.add(node.source.value);
+        break;
+      case "TSExternalModuleReference":
+        specifiers.add(node.expression.value);
+        break;
+      case "ImportExpression":
+        scanRuntime = true;
+        break;
+      case "Identifier":
+        if (node.name === "require") scanRuntime = true;
+        break;
+    }
+  });
+  // Leave dynamic imports and the distinction between CommonJS require and a
+  // locally bound identifier to Bun's existing runtime scanner.
+  if (scanRuntime) {
+    for (const entry of tsxScanner.scanImports(source)) specifiers.add(entry.path);
+  }
+  return specifiers;
+}
+
+function moduleSpecifiers(path: string): Iterable<string> {
   const source = readFileSync(path, "utf8");
+  if (path.endsWith(".tsx")) return tsxModuleSpecifiers(source);
   const [imports] = parse(source);
   return imports.flatMap((entry) => (entry.n === undefined ? [] : [entry.n]));
 }
@@ -218,6 +273,12 @@ function checkImports(
         continue;
       }
 
+      const isLocalWorkspace = source.name === "@lorelum/judge-local-workspace";
+      if (isLocalWorkspace && specifier !== target.name) {
+        recordFailure(failures, source, target, "application imports must use the package entry");
+        continue;
+      }
+
       if (!allowed.includes(target.name)) {
         recordFailure(
           failures,
@@ -228,13 +289,12 @@ function checkImports(
         continue;
       }
 
-      const declaredInEitherScope =
-        source.dependencies[target.name] === "workspace:*" ||
-        source.devDependencies[target.name] === "workspace:*";
+      const link = isLocalWorkspace
+        ? `file:${relative(source.directory, target.directory).replaceAll("\\", "/")}`
+        : "workspace:*";
       const declaredInAllowedScope =
-        scope === "runtime"
-          ? source.dependencies[target.name] === "workspace:*"
-          : declaredInEitherScope;
+        source.dependencies[target.name] === link ||
+        (scope === "test" && source.devDependencies[target.name] === link);
 
       if (!declaredInAllowedScope) {
         recordFailure(
@@ -242,8 +302,8 @@ function checkImports(
           source,
           target,
           scope === "runtime"
-            ? "runtime import is not declared in dependencies with workspace:*"
-            : "test import is not declared in devDependencies or dependencies with workspace:*",
+            ? `runtime import is not declared in dependencies with ${link}`
+            : `test import is not declared in devDependencies or dependencies with ${link}`,
         );
       }
     }

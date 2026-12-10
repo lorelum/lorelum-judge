@@ -10,12 +10,19 @@ import {
   type WorkflowPlan,
   type WorkflowRecordChain,
 } from "@lorelum/judge-protocol";
-import type { ModelPort, SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
+import type {
+  ModelPort,
+  ModelRequest,
+  SandboxPort,
+  SandboxRunResult,
+} from "@lorelum/judge-runtime";
 import type {
   EvidenceDetailReport,
+  EvidenceLifecycleEvent,
   EvidenceReviewInput,
   EvidenceReviewResult,
 } from "./evidence-review.js";
+import type { ImplementationReasonCode } from "./execution-failure.js";
 import { safePath } from "./execution-paths.js";
 import {
   type CapturedWorkspace,
@@ -29,6 +36,30 @@ import {
   transferWorkspaceReview,
   type WorkspaceCandidateReview,
 } from "./workspace.js";
+
+/** Host observations contain no model response, candidate bytes or sandbox output. */
+export interface ExecutionLifecycleEvent {
+  readonly kind:
+    | EvidenceLifecycleEvent["kind"]
+    | "model"
+    | "read"
+    | "write"
+    | "command"
+    | "unknown"
+    | "terminal";
+  readonly id: string;
+  readonly stage: EvidenceLifecycleEvent["stage"];
+  readonly status: EvidenceLifecycleEvent["status"];
+  readonly reason?:
+    | "revoked"
+    | "expired"
+    | "permission_denied"
+    | "precondition_changed"
+    | "budget_exceeded"
+    | "error";
+  readonly path?: string;
+  readonly commandIndex?: number;
+}
 
 export interface ExecutionCommand {
   readonly executable: string;
@@ -89,8 +120,17 @@ export type ExecutionDiff =
   | { readonly status: "available"; readonly text: string }
   | { readonly status: "unavailable"; readonly reason: string };
 
-export interface ImplementationResult {
-  readonly status: "completed" | "failed" | "cancelled" | "timed_out";
+export type { ImplementationReasonCode } from "./execution-failure.js";
+
+type ImplementationOutcome =
+  | { readonly status: "completed"; readonly reasonCode: null }
+  | {
+      readonly status: "failed" | "cancelled" | "timed_out";
+      readonly reasonCode: ImplementationReasonCode;
+    };
+
+export type ImplementationResult = ImplementationOutcome & {
+  /** Local diagnostic detail; use reasonCode for reporting the stop cause. */
   readonly reason: string;
   readonly workspaceRoot: string | null;
   /** Bound cleanup for the stopped private workspace, when one was created. */
@@ -101,12 +141,15 @@ export interface ImplementationResult {
   readonly evidence?: EvidenceReviewResult;
   readonly records?: WorkflowRecordChain;
   readonly detailReport?: EvidenceDetailReport;
-}
+};
 export interface ImplementationOptions {
   readonly model: ModelPort;
   readonly sandbox: SandboxPort;
   readonly runId: string;
   readonly signal: AbortSignal;
+  readonly onEvent?: (event: ExecutionLifecycleEvent) => void;
+  /** Open the exact call's disclosure preview before its proposed event. False stops the run. */
+  readonly authorizeModelCall?: (id: string, request: ModelRequest) => Promise<boolean>;
 }
 export interface VerificationConfiguration {
   readonly checks: EvidenceReviewInput["checks"];
@@ -244,6 +287,7 @@ function validate(permission: ExecutionPermission): void {
       Object.keys(command).some((key) => !["executable", "args", "cwd"].includes(key)) ||
       typeof command.executable !== "string" ||
       command.executable.includes("\0") ||
+      /[\r\n]/.test(command.executable) ||
       typeof command.cwd !== "string" ||
       !isAbsolute(command.executable) ||
       !safePath(command.cwd, true) ||
@@ -303,7 +347,7 @@ function bindReview(
   }
   if (checker !== undefined || ports.checker !== undefined || ports.model !== model)
     throw new Error("Review configuration or disclosure not authorized");
-  return { kind: "llm", ...data, model };
+  return { kind: "llm", ...data };
 }
 
 /** Host-owned, single-use permission. Serialized proposals are never capabilities. */
@@ -322,7 +366,6 @@ export class ControlledExecutionSession {
     permission: ExecutionPermission,
     verification?: VerificationConfiguration,
   ): ExecutionProposal {
-    this.revoke();
     if (this.#state.phase === "used" || this.#state.phase === "closed")
       throw new Error("Execution session is single-use");
     validateCommandShape(permission);
@@ -344,23 +387,26 @@ export class ControlledExecutionSession {
       plan.revision !== copy.planRevision
     )
       throw new Error("Plan or workspace is not current");
-    if (
-      copiedVerification?.checks.some(
-        (check) => !plan.plan.checks.some(({ id }) => id === check.id),
-      )
-    )
-      throw new TypeError("Verification configuration references an unknown plan check");
     const record = capturePermissionRecord(
       copy,
       this.#workspaceRecord.identity,
       copiedVerification ? captureVerificationRecord(copiedVerification) : null,
     );
+    if (record.verification) {
+      const planIds = new Set(plan.plan.checks.map(({ id }) => id));
+      const { checks } = record.verification; // The permission record guarantees unique IDs.
+      if (checks.some(({ id }) => !planIds.has(id)))
+        throw new TypeError("Verification configuration references an unknown plan check");
+      if (checks.length !== planIds.size)
+        throw new TypeError("Verification checks do not match the confirmed plan");
+    }
     const proposal = { permission: copy, identity: id(copy) };
+    const receipt = structuredClone(proposal);
     this.#state = {
       phase: "proposed",
       proposal: { ...proposal, plan: plan.plan, record, verification: copiedVerification },
     };
-    return structuredClone(proposal);
+    return receipt;
   }
   /** Only a trusted host may call this after an independent explicit user decision. */
   authorize(
@@ -405,7 +451,7 @@ export class ControlledExecutionSession {
     await closeWorkspaceReview(this.#review);
   }
   async implement(options: ImplementationOptions): Promise<ImplementationResult> {
-    const { model, sandbox, runId, signal } = options;
+    const { model, sandbox, runId, signal, onEvent, authorizeModelCall } = options;
     const state = this.#state;
     if (state.phase !== "approved" || model !== state.recipient)
       throw new Error("Independent permission and matching disclosure recipient required");
@@ -420,7 +466,14 @@ export class ControlledExecutionSession {
       workspace: this.#review,
       workspaceRecord: this.#workspaceRecord,
       controller,
-      options: { model, sandbox, runId, signal },
+      options: {
+        model,
+        sandbox,
+        runId,
+        signal,
+        ...(onEvent === undefined ? {} : { onEvent }),
+        ...(authorizeModelCall === undefined ? {} : { authorizeModelCall }),
+      },
     });
   }
 }

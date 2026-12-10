@@ -30,6 +30,12 @@ protocol and runtime. Neither package type may leak SDK types into public
 contracts. The first provider is `@lorelum/provider-openai-compatible`, a
 non-streaming Chat Completions text transport with no judge dependency.
 
+The draft `apps/local-workspace` is a composition root that may consume the
+public protocol, runtime, judge, workflow, sandbox and provider packages. Core
+packages do not depend on the app. The app links the public packages via local
+`file:` dependencies. Its LumenUI build and application CI are separate from
+the public core installation and CI. See `apps/local-workspace/README.md`.
+
 ## Package Responsibilities
 
 ### Protocol

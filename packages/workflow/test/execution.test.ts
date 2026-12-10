@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { validateWorkflowRecordChain } from "@lorelum/judge-protocol";
-import type { ModelPort, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
+import type { ModelPort, ModelRequest, ModelResponse, SandboxPort } from "@lorelum/judge-runtime";
 import { runEvidenceReview } from "../src/evidence-review.js";
 import { finalizeExecution } from "../src/execution-finalizer.js";
 import { capturePermissionRecord, captureWorkspaceRecord } from "../src/execution-records.js";
@@ -24,6 +24,7 @@ import * as candidate from "../src/frozen-candidate.js";
 import {
   ControlledExecutionSession,
   discoverWorkspace,
+  type ExecutionLifecycleEvent,
   type ExecutionPermission,
   type VerificationConfiguration,
   verificationIdentity,
@@ -37,6 +38,7 @@ import {
   type ExecutionFixture,
   executionFixture,
 } from "./execution-fixture.js";
+import { authorize, generateWithDisclosure } from "./planning-fixture.js";
 
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("controlled execution", () => {
@@ -81,8 +83,15 @@ linux("controlled execution", () => {
     model: ModelPort,
     sandbox: SandboxPort = { run: unexpectedRun },
     signal = new AbortController().signal,
+    onEvent?: (event: ExecutionLifecycleEvent) => void,
   ) {
-    const result = await fixture.session.implement({ model, sandbox, runId: "run", signal });
+    const result = await fixture.session.implement({
+      model,
+      sandbox,
+      runId: "run",
+      signal,
+      ...(onEvent ? { onEvent } : {}),
+    });
     copy = result.workspaceRoot;
     return result;
   }
@@ -181,12 +190,17 @@ linux("controlled execution", () => {
   });
 
   test("requires explicit authorization of the exact program checker", () => {
-    const configuration: VerificationConfiguration = { checks: [], review: programReview };
+    const configuration: VerificationConfiguration = {
+      checks: [approvedCheck],
+      review: programReview,
+    };
     const { session, permission } = fixture;
     const proposal = session.propose(
       {
         ...permission,
-        disclosures: ["plan", "file-content", "review"],
+        commands: [command],
+        commandReadPaths: ["."],
+        disclosures: ["plan", "file-content", "command-output", "review"],
         verificationIdentity: verificationIdentity(configuration),
       },
       configuration,
@@ -212,9 +226,20 @@ linux("controlled execution", () => {
     );
     const { session, permission } = fixture;
     session.authorize(session.propose(permission).identity, model, "user-decision-1");
-    const result = await implement(model);
+    const events: ExecutionLifecycleEvent[] = [];
+    const result = await implement(model, undefined, undefined, (event) => events.push(event));
+    expect(events.filter((event) => event.kind === "write").map((event) => event.stage)).toEqual([
+      "proposed",
+      "authorization",
+      "started",
+      "result",
+    ]);
+    expect(events.find((event) => event.kind === "write" && event.stage === "result")?.status).toBe(
+      "completed",
+    );
+    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "failed" });
     expect(result.status).toBe("failed");
-    expect(result.reason).toContain("verification");
+    expect(result.reasonCode).toBe("verification_unavailable");
     expect(result.usage.modelCalls).toBe(2);
     expect(unexpectedRun).not.toHaveBeenCalled();
     expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
@@ -228,8 +253,108 @@ linux("controlled execution", () => {
     expect(result.diff).toEqual({ status: "available", text: report.diff });
   });
 
-  test("retains an exited check's output when the sandbox cancels synchronously", async () => {
-    const controller = new AbortController();
+  test("a sandbox error mentioning a changed workspace is not a precondition failure", async () => {
+    const result = await implement(authorizeCommand(), {
+      async run() {
+        throw new Error("changed workspace");
+      },
+    });
+    expect(result.reason).toBe("changed workspace");
+    expect(result.reasonCode).toBe("error_or_unavailable");
+    expect(result.records?.execution.stopReason).toBe("error_or_unavailable");
+    expect(result.records?.report.unknowns).toContain("error_or_unavailable");
+    expect(JSON.stringify(result.records)).not.toContain("changed workspace");
+  });
+
+  test.each([
+    ["read denied", { type: "read", path: "secret.txt" }, "authorization_denied"],
+    [
+      "stale contents",
+      { type: "write", path: "file.txt", expectedIdentity: null, content: "new" },
+      "precondition_changed",
+    ],
+    ["next model call exceeds limit", { type: "read", path: "file.txt" }, "budget_or_timeout"],
+    ["done at limit", { type: "done" }, "verification_unavailable"],
+  ] as const)("classifies %s at its guard", async (_, action, expected) => {
+    const { session, permission } = fixture;
+    const model = actionModel(action);
+    const proposal = session.propose({
+      ...permission,
+      limits: { ...permission.limits, modelCalls: 1 },
+    });
+    session.authorize(proposal.identity, model, "decision:guard");
+    const result = await implement(model);
+    expect(result.usage.modelCalls).toBe(1);
+    expect(result.reasonCode).toBe(expected);
+    expect(result.records?.execution.stopReason).toBe(expected);
+    expect(await readFile(join(root, "file.txt"), "utf8")).toBe("dirty");
+  });
+
+  for (const kind of ["model", "command"] as const) {
+    test.each(["allowed", "started", "expiry"] as const)(
+      `${kind} metering and starts match dispatch on %s`,
+      async (stop) => {
+        const { session, permission } = fixture;
+        const order: string[] = [];
+        const model: ModelPort =
+          kind === "command"
+            ? authorizeCommand()
+            : {
+                async generate() {
+                  order.push("port");
+                  return { kind: "structured", value: { type: "done" } };
+                },
+              };
+        if (kind === "model")
+          session.authorize(session.propose(permission).identity, model, "decision:dispatch");
+        const controller = new AbortController();
+        let terminalReason: ExecutionLifecycleEvent["reason"];
+        const now = spyOn(Date, "now");
+        try {
+          const result = await session.implement({
+            model,
+            sandbox: {
+              async run({ signal }) {
+                order.push("port");
+                await Promise.resolve();
+                return signal.aborted
+                  ? { status: "cancelled", exitCode: null, stdout: "", stderr: "" }
+                  : { status: "exited", exitCode: 0, stdout: "", stderr: "" };
+              },
+            },
+            signal: controller.signal,
+            runId: "dispatch",
+            authorizeModelCall: async () => true,
+            onEvent(event) {
+              if (event.kind === "terminal") terminalReason = event.reason;
+              if (event.kind !== kind) return;
+              order.push(event.status);
+              if (event.status === stop) controller.abort();
+              if (event.status === "allowed" && stop === "expiry")
+                now.mockReturnValue(permission.expiresAt);
+            },
+          });
+          copy = result.workspaceRoot;
+          expect(result.status).toBe("cancelled");
+          expect(terminalReason).toBe(stop === "expiry" ? "expired" : "revoked");
+          expect(result.reasonCode).toBe(stop === "expiry" ? "expired" : "cancelled_or_revoked");
+          expect(result.usage[kind === "model" ? "modelCalls" : "commands"]).toBe(
+            stop === "started" ? 1 : 0,
+          );
+          expect(order).toEqual([
+            "proposed",
+            "allowed",
+            ...(stop === "started" ? ["port", "started"] : []),
+            "cancelled",
+          ]);
+        } finally {
+          now.mockRestore();
+        }
+      },
+    );
+  }
+
+  function authorizeCheck() {
     const model = actionModel({ type: "done" });
     const configuration: VerificationConfiguration = {
       checks: [approvedCheck],
@@ -246,7 +371,70 @@ linux("controlled execution", () => {
       },
       configuration,
     );
-    session.authorize(proposal.identity, model, "decision-cancelled", checker);
+    session.authorize(proposal.identity, model, "decision:check", checker);
+    return model;
+  }
+
+  test.each([
+    ["allowed", "not_started"],
+    ["inner expiry", "not_started"],
+    ["started", "cancelled"],
+    ["sync throw", "unavailable"],
+    ["success", "passed"],
+  ] as const)(
+    "counts and announces the underlying check dispatch on %s",
+    async (scenario, checkStatus) => {
+      const model = authorizeCheck();
+      const order: string[] = [];
+      const controller = new AbortController();
+      const now = spyOn(Date, "now");
+      try {
+        const result = await implement(
+          model,
+          {
+            run({ signal }) {
+              order.push("port");
+              if (scenario === "sync throw") throw new Error("sandbox failed to launch");
+              return Promise.resolve().then(() =>
+                signal.aborted
+                  ? { status: "cancelled", exitCode: null, stdout: "", stderr: "" }
+                  : { status: "exited", exitCode: 0, stdout: "", stderr: "" },
+              );
+            },
+          },
+          controller.signal,
+          (event) => {
+            if (event.kind !== "check") return;
+            order.push(event.status);
+            if (event.status === scenario) controller.abort();
+            if (event.status === "allowed" && scenario === "inner expiry") {
+              // Pass the evidence guard after "allowed", then expire inside the budgeted runner.
+              const { expiresAt } = fixture.permission;
+              now.mockReturnValue(expiresAt).mockReturnValueOnce(expiresAt - 1);
+            }
+          },
+        );
+        const dispatched = checkStatus !== "not_started";
+        expect(order).toEqual([
+          "proposed",
+          "allowed",
+          ...(dispatched
+            ? ["port", "started", checkStatus === "passed" ? "completed" : checkStatus]
+            : []),
+        ]);
+        expect(result.usage.commands).toBe(Number(dispatched));
+        expect(result.evidence?.usage.commands).toBe(Number(dispatched));
+        expect(result.evidence?.checks[0]?.result.status).toBe(checkStatus);
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  test("retains an exited check's output when the sandbox cancels synchronously", async () => {
+    const controller = new AbortController();
+    const model = authorizeCheck();
+    const events: ExecutionLifecycleEvent[] = [];
     const result = await implement(
       model,
       {
@@ -261,10 +449,18 @@ linux("controlled execution", () => {
         },
       },
       controller.signal,
+      (event) => events.push(event),
     );
+    expect(events).toContainEqual({
+      kind: "check",
+      id: "check",
+      stage: "result",
+      status: "failed",
+    });
+    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "cancelled" });
     expect(result.status).toBe("cancelled");
     const check = {
-      spec: configuration.checks[0],
+      spec: approvedCheck,
       result: { status: "failed", exitCode: 1, stdout: "known failure", stderr: "failure output" },
     };
     expect(result.evidence?.checks[0]).toMatchObject(check);
@@ -299,11 +495,7 @@ linux("controlled execution", () => {
       reason: expect.stringContaining("limit"),
     });
     expect(result.records?.report.diff).toBe("");
-    expect(
-      result.records?.report.unknowns.some(
-        (message) => message.includes("diff unavailable") && message.includes("limit"),
-      ),
-    ).toBe(true);
+    expect(result.records?.report.unknowns).toContain("diff unavailable");
   });
 
   test("excludes failure diff inspection from recorded execution time", async () => {
@@ -350,13 +542,46 @@ linux("controlled execution", () => {
       },
       cleanupErrors: [],
       observations: [],
-      terminal: { status: "failed", reason: "independent verification unavailable" },
+      terminal: {
+        status: "failed",
+        reasonCode: "verification_unavailable",
+        reason: "independent verification unavailable",
+      },
       diff,
     });
     expect(result.status).toBe("failed");
     expect(result.records).toBeUndefined();
     expect(result.reason).toContain("record");
     expect(result.diff).toEqual(diff);
+  });
+
+  test("changing the authorized planning temperature blocks an existing execution grant", async () => {
+    const { session, plan, permission, planningModel } = fixture;
+    const config = { model: "planner", temperature: 0 };
+    const draft = await generateWithDisclosure(plan, {
+      model: planningModel,
+      config,
+      runId: "configured-plan",
+      signal: new AbortController().signal,
+    });
+    if (!draft.ok) throw new Error("expected configured plan");
+    const { identity, revision } = draft.value;
+    expect(plan.confirm(identity, revision, "test:confirm-configured-plan").ok).toBe(true);
+    const model = actionModel({ type: "done" });
+    const proposal = session.propose({
+      ...permission,
+      planIdentity: identity,
+      planRevision: revision,
+    });
+    session.authorize(proposal.identity, model, "test:approve-before-config-change");
+
+    config.temperature = 1;
+    authorize(plan, { model: planningModel, config });
+    const result = await implement(model);
+    expect(result.status).toBe("cancelled");
+    expect(result.reasonCode).toBe("precondition_changed");
+    expect(result.usage.modelCalls).toBe(0);
+    expect(result.workspaceRoot).toBeNull();
   });
 
   test("cancels an authorization bound to a revoked and replaced plan", async () => {
@@ -430,8 +655,8 @@ linux("execution deadlines", () => {
       maxOutputBytes: 100,
     },
   ];
-  async function fixture() {
-    const { plan, proposal } = await confirmedPlan();
+  async function fixture(confirmed?: Pick<ExecutionFixture, "plan" | "proposal">) {
+    const { plan, proposal } = confirmed ?? (await confirmedPlan());
     const workspace = await discoverWorkspace(root, []);
     const permission: ExecutionPermission = {
       planIdentity: proposal.identity,
@@ -496,19 +721,228 @@ linux("execution deadlines", () => {
     };
   }
 
+  const passingVerdict = {
+    schema: "lorelum.judge.verdict/v1",
+    criterionId: "c",
+    verdict: "met",
+    evidenceIds: [workflowCheckEvidenceId("check")],
+  };
+  const passingResponse = {
+    kind: "message" as const,
+    content: JSON.stringify({ verdicts: [passingVerdict] }),
+  };
+
+  test("rejecting an incomplete replacement leaves the approved checks runnable", async () => {
+    const { session, permission } = await fixture(await confirmedPlan(["check", "unit"]));
+    const model: ModelPort = {
+      async generate({ runId }) {
+        return runId === "implement"
+          ? { kind: "structured", value: { type: "done" } }
+          : passingResponse;
+      },
+    };
+    const { review } = llmReview(model);
+    const propose = (...ids: string[]) => {
+      const verification = { checks: ids.map((id) => ({ ...checks[0]!, id })), review };
+      return session.propose(
+        {
+          ...permission,
+          limits: { ...permission.limits, commands: 3 },
+          verificationIdentity: verificationIdentity(verification),
+        },
+        verification,
+      );
+    };
+    try {
+      session.authorize(propose("unit", "check").identity, model, "approve both checks");
+      expect(() => propose("check")).toThrow("do not match the confirmed plan");
+      expect(() => propose()).toThrow("do not match the confirmed plan");
+      expect(() => propose("check", "unit", "extra")).toThrow("unknown plan check");
+      expect(() => propose("check", "check")).toThrow("duplicate check id");
+      const result = await session.implement({
+        model,
+        sandbox: {
+          async run() {
+            return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+          },
+        },
+        runId: "implement",
+        signal: new AbortController().signal,
+      });
+      copy = result.workspaceRoot;
+      expect(result.status).toBe("completed");
+      expect(result.usage.commands).toBe(2);
+      expect(result.evidence?.checks.map(({ spec, result }) => [spec.id, result.status])).toEqual([
+        ["unit", "passed"],
+        ["check", "passed"],
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
+  test.each(["disclosure", "provider"] as const)(
+    "passive observation preserves dispatch, usage and results across a Judge timeout during %s",
+    async (pending) => {
+      const confirmed = await confirmedPlan();
+      const expiresAt = Date.now() + 60000;
+      const elapsed = spyOn(performance, "now").mockReturnValue(0);
+      async function run(onEvent?: (event: ExecutionLifecycleEvent) => void) {
+        const { session, permission } = await fixture(confirmed);
+        const calls: Record<string, unknown>[] = [];
+        const late = Promise.withResolvers<void>();
+        let attemptSignal: AbortSignal | undefined;
+        let sequence = 0;
+        const model: ModelPort = {
+          async generate({ signal, ...request }) {
+            calls.push({ model: request, aborted: signal.aborted });
+            if (request.runId === "implementation")
+              return { kind: "structured", value: { type: "done" } };
+            if (request.stepIndex === 0) {
+              attemptSignal = signal;
+              await late.promise;
+            }
+            return passingResponse;
+          },
+        };
+        const { review } = llmReview(model);
+        const verification = {
+          checks,
+          review: {
+            input: { ...review.input, id: "independent", repetitions: 2, timeoutMs: 50 },
+            ports: {
+              model,
+              clock: { now: () => new Date(0) },
+              nextId: (prefix: string) => `${prefix}-${++sequence}`,
+            },
+          },
+        };
+        const approval = session.propose(
+          {
+            ...permission,
+            expiresAt,
+            limits: { ...permission.limits, modelCalls: 3 },
+            verificationIdentity: verificationIdentity(verification),
+          },
+          verification,
+        );
+        session.authorize(approval.identity, model, "decision:compare");
+        const { removeWorkspace, workspaceRoot, ...result } = await session.implement({
+          model,
+          signal: new AbortController().signal,
+          runId: "implementation",
+          ...(onEvent ? { onEvent } : {}),
+          ...(pending === "disclosure"
+            ? {
+                async authorizeModelCall(id: string, { signal, ...request }: ModelRequest) {
+                  calls.push({ approval: id, request });
+                  if (request.runId === "independent" && request.stepIndex === 0) {
+                    attemptSignal = signal;
+                    await late.promise;
+                  }
+                  return true;
+                },
+              }
+            : {}),
+          sandbox: {
+            async run({ root: _root, signal, ...request }) {
+              calls.push({ sandbox: request, aborted: signal.aborted });
+              return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+            },
+          },
+        });
+        try {
+          expect(workspaceRoot).not.toBeNull();
+          expect(attemptSignal?.aborted).toBe(true);
+          const usage = { ...result.usage };
+          late.resolve();
+          await setImmediate();
+          expect(result.usage).toEqual(usage);
+          expect(result.usage.modelCalls).toBe(pending === "disclosure" ? 2 : 3);
+          expect(calls.filter((call) => "model" in call)).toHaveLength(usage.modelCalls);
+          expect(calls.filter((call) => "sandbox" in call)).toHaveLength(1);
+          expect(result.evidence?.review).toMatchObject({
+            ok: true,
+            value: {
+              completeness: "partial",
+              execution: {
+                attempts: [
+                  { status: "failed", failure: { code: "timeout" } },
+                  { status: "completed" },
+                ],
+              },
+            },
+          });
+          expect(result.status).toBe("failed");
+          return { calls, result };
+        } finally {
+          await removeWorkspace?.();
+        }
+      }
+      try {
+        const unobserved = await run();
+        const events: ExecutionLifecycleEvent[] = [];
+        const observed = await run((event) => events.push(event));
+        const starts = events.filter(
+          (event) => event.kind === "model" && event.stage === "started",
+        );
+        expect(starts).toHaveLength(unobserved.result.usage.modelCalls);
+        expect(observed).toEqual(unobserved);
+      } finally {
+        elapsed.mockRestore();
+      }
+    },
+  );
+
+  test("preserves a partial independent review and fails the execution", async () => {
+    const { session, permission } = await fixture();
+    let calls = 0;
+    const model: ModelPort = {
+      async generate() {
+        if (++calls === 1) return { kind: "structured", value: { type: "done" } };
+        if (calls === 2) return passingResponse;
+        throw new Error("provider unavailable");
+      },
+    };
+    const verification = llmReview(model);
+    const repeated = {
+      ...verification,
+      review: {
+        ...verification.review,
+        input: { ...verification.review.input, repetitions: 2 },
+      },
+    };
+    const proposal = session.propose(
+      {
+        ...permission,
+        limits: { ...permission.limits, modelCalls: 3 },
+        verificationIdentity: verificationIdentity(repeated),
+      },
+      repeated,
+    );
+    session.authorize(proposal.identity, model, "decision:partial");
+    const result = await session.implement({
+      model,
+      signal: new AbortController().signal,
+      runId: "partial",
+      sandbox: {
+        async run() {
+          return { status: "exited", exitCode: 0, stdout: "checked", stderr: "" };
+        },
+      },
+    });
+    copy = result.workspaceRoot;
+    expect(result.evidence?.review).toMatchObject({ ok: true, value: { completeness: "partial" } });
+    expect(result.status).toBe("failed");
+    expect(result.reasonCode).toBe("verification_unavailable");
+    expect(result.records?.execution.status).toBe("failed");
+    expect(result.evidence?.enforcement).toBe("ineligible");
+  });
+
   test.each([false, true])("settles review before cleanup (rejects: %s)", async (rejectCleanup) => {
     const { session, permission } = await fixture();
     const model = actionModel({ type: "done" });
-    const checker = () => ({
-      verdicts: [
-        {
-          schema: "lorelum.judge.verdict/v1",
-          criterionId: "c",
-          verdict: "met",
-          evidenceIds: [workflowCheckEvidenceId("check")],
-        },
-      ],
-    });
+    const checker = () => ({ verdicts: [passingVerdict] });
     const verification: VerificationConfiguration = {
       checks: checks.map((check) => ({
         ...check,
@@ -557,10 +991,18 @@ linux("execution deadlines", () => {
       },
     );
     try {
+      let terminal: ExecutionLifecycleEvent | undefined;
+      let cleanupCallsAtTerminal = 0;
       const result = await session.implement({
         model,
         signal: new AbortController().signal,
         runId: "cleanup",
+        onEvent(event) {
+          if (event.kind === "terminal") {
+            terminal = event;
+            cleanupCallsAtTerminal = cleanup.mock.calls.length;
+          }
+        },
         sandbox: {
           async run() {
             clock.mockReturnValue(7);
@@ -570,7 +1012,10 @@ linux("execution deadlines", () => {
       });
       copy = result.workspaceRoot;
       expect(result.status).toBe("completed");
+      expect(result.reasonCode).toBeNull();
       expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(cleanupCallsAtTerminal).toBe(1);
+      expect(terminal).toMatchObject({ kind: "terminal", stage: "result", status: result.status });
       expect(result.evidence?.review?.ok).toBe(true);
       expect(result.evidence?.stopReason).toBeNull();
       expect(result.usage.totalTimeMs).toBe(7);
@@ -584,7 +1029,7 @@ linux("execution deadlines", () => {
       if (rejectCleanup) {
         const diagnostic = "Workspace cleanup failed: close rejected";
         expect(result.reason).toContain(diagnostic);
-        expect(records.execution.stopReason).toContain(diagnostic);
+        expect(records.execution.stopReason).toBe("completed; cleanup unavailable");
       }
     } finally {
       cleanup.mockRestore();
@@ -635,6 +1080,9 @@ linux("execution deadlines", () => {
         copy = result.workspaceRoot;
         expect(hungSignal?.aborted).toBe(true);
         expect(result.status).toBe(stop);
+        expect(result.reasonCode).toBe(
+          stop === "timed_out" ? "budget_or_timeout" : "cancelled_or_revoked",
+        );
         expect(result.usage.modelCalls).toBe(stage === "implementation" ? 1 : 2);
         expect(result.records).toMatchObject({ execution: { status: stop } });
         if (stage === "review") {
