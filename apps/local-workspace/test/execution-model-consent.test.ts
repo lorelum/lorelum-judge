@@ -27,6 +27,9 @@ type State = {
 };
 
 const linux = process.platform === "linux" ? describe : describe.skip;
+// Real bubblewrap startup validates the runner's toolchain before the command executes.
+const sandboxTimeoutMs = 90_000;
+const executionTimeoutMs = 180_000;
 linux("configured execution model consent", () => {
   test.each([
     "deny",
@@ -136,14 +139,14 @@ linux("configured execution model consent", () => {
             disclosures: ["plan", "command-output", "review"],
             modelRecipient: model.recipient,
             limits: {
-              totalTimeMs: 30000,
-              commandTimeMs: 5000,
+              totalTimeMs: executionTimeoutMs,
+              commandTimeMs: sandboxTimeoutMs,
               modelCalls: 3,
               actions: 2,
               commands: 1,
               outputBytes: 10000,
             },
-            expiresAt: Date.now() + 30000,
+            expiresAt: Date.now() + executionTimeoutMs,
             isolation: "bubblewrap-no-network",
           },
           verification: {
@@ -154,7 +157,7 @@ linux("configured execution model consent", () => {
                 version: "1",
                 environmentIdentity: null,
                 readPaths: ["."],
-                timeoutMs: 5000,
+                timeoutMs: sandboxTimeoutMs,
                 maxOutputBytes: 1000,
               },
             ],
@@ -245,6 +248,6 @@ linux("configured execution model consent", () => {
         await rm(root, { recursive: true, force: true });
       }
     },
-    35000,
+    240_000,
   );
 });
