@@ -117,16 +117,17 @@ export async function runActions(
         budget.checkCommandBudget(budget.remainingOutput);
         trace.allowAction();
       }
-      const pending = budget.sandbox.run({
-        ...command,
-        root,
-        writablePaths: permission.writablePaths,
-        timeoutMs: permission.limits.commandTimeMs,
-        maxOutputBytes: budget.remainingOutput,
-        signal,
-      });
-      trace?.startAction();
-      const result = await pending;
+      const result = await budget.runCommand(
+        {
+          ...command,
+          root,
+          writablePaths: permission.writablePaths,
+          timeoutMs: permission.limits.commandTimeMs,
+          maxOutputBytes: budget.remainingOutput,
+          signal,
+        },
+        trace ? () => trace.startAction() : undefined,
+      );
       observations.push({ type: "command", index: item.index, ...result });
       trace?.finishAction(
         result.status === "exited"

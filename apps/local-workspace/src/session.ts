@@ -67,7 +67,7 @@ type PendingDisclosure = {
   readonly request: unknown;
   readonly recipient: string;
   readonly mode: string;
-  authorized: boolean;
+  requestId: string | null;
 };
 type ConfiguredSelection = {
   readonly mode: "configured";
@@ -157,7 +157,7 @@ type ChatDisclosure = {
     readonly messages: readonly ChatMessage[];
     readonly config: ModelGenerationConfig;
   };
-  authorized: boolean;
+  requestId: string | null;
 };
 type ExecutionDisclosure = {
   readonly identity: string;
@@ -262,6 +262,29 @@ function text(value: unknown, name: string): string {
     throw new Error(`${name} must be a nonempty string`);
   return value;
 }
+function pathText(value: unknown): string {
+  if (typeof value !== "string" || !value.length) throw new Error("A nonempty path is required");
+  if (!value.isWellFormed() || value.includes("\0")) throw new Error("Invalid path encoding");
+  if (/[\r\n]/.test(value)) throw new Error("Project paths must not contain CR or LF");
+  return value;
+}
+function approvalRequestId(data: Record<string, unknown>): string {
+  const { requestId } = data;
+  if (
+    typeof requestId !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId) ||
+    requestId === data.identity
+  )
+    throw new Error("Invalid approval request ID");
+  return requestId;
+}
+
+function disclosureSnapshot(pending: PendingDisclosure | ChatDisclosure | undefined) {
+  if (!pending) return null;
+  const { requestId, ...preview } = pending;
+  return { ...preview, authorized: requestId !== null };
+}
+
 const PROTOCOL_FIELDS = [
   "model",
   "sessionId",
@@ -492,7 +515,7 @@ export class SessionRouter {
   #review: ActiveReview | undefined;
   #chatModel: ConfiguredSelection | undefined;
   #chatStatus: "idle" | "running" | "completed" | "failed" = "idle";
-  #activeChat: { run: TaskRun; controller: AbortController } | undefined;
+  #activeChat: { run: TaskRun; actionId: string; controller: AbortController } | undefined;
   #execution: ControlledExecutionSession | undefined;
   #proposal: (ExecutionProposal & { transactionId: string }) | undefined;
   #executionStatus:
@@ -702,6 +725,7 @@ export class SessionRouter {
             config: this.#model.config ?? null,
           }
         : null,
+      planningSessionIdentity: this.#plan?.session.sessionIdentity ?? null,
       plan: this.#plan?.session.review() ?? null,
       planningRunning: !!this.#planningRun,
       activeRuns: {
@@ -709,8 +733,8 @@ export class SessionRouter {
         review: this.#review?.run ?? null,
         planning: this.#planningRun ?? null,
       },
-      disclosure: this.#disclosure ?? null,
-      chatDisclosure: this.#chatDisclosure ?? null,
+      disclosure: disclosureSnapshot(this.#disclosure),
+      chatDisclosure: disclosureSnapshot(this.#chatDisclosure),
       executionDisclosure: this.#executionDisclosure
         ? {
             identity: this.#executionDisclosure.identity,
@@ -810,7 +834,7 @@ export class SessionRouter {
     this.#chatDisclosure = undefined;
     this.#chatModel = undefined;
     if (this.#chatStatus === "running") this.#chatStatus = "idle";
-    if (active) this.#emit("model", "result", "cancelled", active.run.requestId);
+    if (active) this.#emit("model", "result", "cancelled", active.actionId);
   }
   #invalidate(preserveReviewedPlan = false): void {
     this.#generation++;
@@ -1502,16 +1526,17 @@ export class SessionRouter {
       }
       switch (action) {
         case "workspace.discover": {
-          let root = text(data.root, "root");
+          let root = pathText(data.root);
           if (/^[A-Za-z]:[\\/]/.test(root)) {
             if (process.platform !== "linux" || !/microsoft/i.test(release()))
               throw new Error("Windows paths require WSL and wslpath");
             try {
-              root = execFileSync("wslpath", ["-u", root], {
-                encoding: "utf8",
+              const output = execFileSync("wslpath", ["-u", root], {
                 timeout: 5000,
                 maxBuffer: 65536,
-              }).replace(/\r?\n$/, "");
+              });
+              // wslpath runs on Linux: strip its LF terminator, not path whitespace.
+              root = new TextDecoder("utf-8", { fatal: true }).decode(output).replace(/\n$/, "");
               if (!root.startsWith("/")) throw new Error("invalid path");
             } catch {
               throw new Error("Windows path could not be converted by wslpath");
@@ -1549,7 +1574,7 @@ export class SessionRouter {
           break;
         }
         case "model.offline": {
-          const targetPath = text(data.targetPath, "targetPath");
+          const targetPath = pathText(data.targetPath);
           if (typeof data.replacement !== "string") throw new Error("replacement must be a string");
           const checkDescription = text(data.checkDescription, "checkDescription");
           const model = createOfflineModel({
@@ -1599,7 +1624,7 @@ export class SessionRouter {
             recipient: model.recipient,
             mode: "configured",
             request: { messages, config: structuredClone(model.config) },
-            authorized: false,
+            requestId: null,
           };
           this.#chatModel = model;
           this.#emit("model", "proposed", "proposed", this.#chatDisclosure.identity);
@@ -1607,9 +1632,14 @@ export class SessionRouter {
         }
         case "chat.authorize": {
           const pending = this.#chatDisclosure;
-          if (!pending || pending.identity !== data.identity || this.#chatModel !== this.#model)
+          if (
+            !pending ||
+            pending.identity !== data.identity ||
+            pending.requestId !== null ||
+            this.#chatModel !== this.#model
+          )
             throw new Error("Disclosure preview does not match");
-          pending.authorized = true;
+          pending.requestId = approvalRequestId(data);
           this.#emit("model", "authorization", "allowed", pending.identity);
           break;
         }
@@ -1620,11 +1650,13 @@ export class SessionRouter {
           let messages: readonly ChatMessage[];
           let config: ModelGenerationConfig;
           let actionId: string;
+          let requestId: string;
           if (connectionTest) {
             const pending = this.#chatDisclosure;
             const previewModel = this.#chatModel;
             if (
-              !pending?.authorized ||
+              !pending?.requestId ||
+              pending.requestId !== data.requestId ||
               pending.identity !== data.identity ||
               !previewModel ||
               previewModel !== this.#model
@@ -1633,6 +1665,7 @@ export class SessionRouter {
             model = previewModel;
             ({ messages, config } = pending.request);
             actionId = pending.identity;
+            requestId = pending.requestId;
           } else {
             const selected = this.#requireConfiguredSelection(data.selectionId);
             messages = chatMessages(data.messages);
@@ -1643,11 +1676,12 @@ export class SessionRouter {
             model = selected;
             config = selected.config;
             actionId = this.#turnId(data.turnId);
+            requestId = actionId;
           }
           this.#invalidateChat();
-          const run = { identity: randomUUID(), requestId: actionId };
+          const run = { identity: randomUUID(), requestId };
           const controller = new AbortController();
-          this.#activeChat = { run, controller };
+          this.#activeChat = { run, actionId, controller };
           this.#chatStatus = "running";
           const turn: ChatTurn | undefined = connectionTest
             ? undefined
@@ -1724,7 +1758,11 @@ export class SessionRouter {
         }
         case "chat.dismissPreview": {
           const pending = this.#chatDisclosure;
-          if (!pending || pending.identity !== data.identity)
+          if (
+            !pending ||
+            pending.identity !== data.identity ||
+            (data.requestId !== undefined && pending.requestId !== data.requestId)
+          )
             throw new Error("Disclosure preview does not match");
           this.#invalidateChat();
           this.#emit("model", "authorization", "denied", pending.identity);
@@ -1982,7 +2020,10 @@ export class SessionRouter {
         case "planning.preview": {
           const plan = this.#requirePlan();
           const current = plan.review();
-          if (current?.identity !== data.identity || current?.revision !== data.revision)
+          if (
+            (current?.identity ?? plan.sessionIdentity) !== data.identity ||
+            current?.revision !== data.revision
+          )
             throw new Error("Plan identity or revision does not match");
           const model = this.#requireModel();
           if (data.instructions !== undefined && typeof data.instructions !== "string")
@@ -2026,14 +2067,18 @@ export class SessionRouter {
             ...(resolution ? { resolution } : {}),
             recipient: model.recipient,
             mode: model.mode,
-            authorized: false,
+            requestId: null,
           };
           this.#emit("disclosure", "proposed", "proposed");
           break;
         }
         case "planning.dismissPreview": {
           const pending = this.#disclosure;
-          if (!pending || pending.identity !== data.identity)
+          if (
+            !pending ||
+            pending.identity !== data.identity ||
+            (data.requestId !== undefined && pending.requestId !== data.requestId)
+          )
             throw new Error("Disclosure preview does not match");
           this.#disclosure = undefined;
           this.#emit("disclosure", "authorization", "denied");
@@ -2042,17 +2087,22 @@ export class SessionRouter {
         case "planning.authorize": {
           const pending = this.#disclosure;
           const model = this.#requireModel();
-          if (!pending || pending.identity !== data.identity)
+          if (!pending || pending.identity !== data.identity || pending.requestId !== null)
             throw new Error("Disclosure preview does not match");
+          const requestId = approvalRequestId(data);
           this.#unwrap(this.#requirePlan().authorizeModelDisclosure(model.model, pending.identity));
-          pending.authorized = true;
+          pending.requestId = requestId;
           this.#emit("disclosure", "authorization", "allowed");
           break;
         }
         case "planning.generate": {
           const pending = this.#disclosure;
           const model = this.#requireModel();
-          if (!pending?.authorized || pending.identity !== data.identity)
+          if (
+            !pending?.requestId ||
+            pending.requestId !== data.requestId ||
+            pending.identity !== data.identity
+          )
             throw new Error("Explicit authorization of this disclosure is required");
           this.#invalidateChat();
           // An unused execution session owns the pinned source for this same planning session.
@@ -2061,7 +2111,7 @@ export class SessionRouter {
           const generation = ++this.#generation;
           const controller = new AbortController();
           this.#controller = controller;
-          const run = { identity: randomUUID(), requestId: pending.identity };
+          const run = { identity: randomUUID(), requestId: pending.requestId };
           this.#planningRun = run;
           this.#disclosure = undefined;
           this.#emit("planning", "started", "started", run.identity);
@@ -2128,7 +2178,7 @@ export class SessionRouter {
           const review = plan.review();
           if (!review || review.identity !== data.identity || review.revision !== data.revision)
             throw new Error("Plan identity or revision does not match");
-          this.#clearExecution();
+          this.#clearExecution(true);
           const decisionRef = `local:reject:${randomUUID()}`;
           this.#unwrap(
             review.status === "confirmed" ? plan.revoke(decisionRef) : plan.invalidate(decisionRef),
@@ -2597,6 +2647,11 @@ export class SessionRouter {
         "API key conflicts with the session protocol",
         "Secure source reading requires Linux openat2",
         "Project root must be absolute",
+        "A nonempty path is required",
+        "Invalid path encoding",
+        "Excluded path does not exactly match a Git candidate",
+        "Project paths must not contain CR or LF",
+        "Unsupported Git path (including CR or LF)",
         "Project root must not traverse symbolic links",
         "Expected Git project root",
         "Invalid exclusion",
@@ -2610,6 +2665,7 @@ export class SessionRouter {
         "Select a model first",
         "Discover a workspace first",
         "Disclosure preview does not match",
+        "Invalid approval request ID",
         "Explicit authorization of this disclosure is required",
         "No execution proposal",
         "Execution has not been authorized",

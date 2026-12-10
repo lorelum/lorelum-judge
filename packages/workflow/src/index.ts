@@ -1,4 +1,12 @@
-export * from "./evidence-review.js";
+export {
+  composeEvidenceReport,
+  type EvidenceAuthorizationStage,
+  type EvidenceDetailReport,
+  type EvidenceLifecycleEvent,
+  type EvidenceReviewInput,
+  type EvidenceReviewResult,
+  runEvidenceReview,
+} from "./evidence-review.js";
 export {
   type WorkflowCandidateFile,
   type WorkflowEvidenceView,

@@ -11,6 +11,7 @@ import { SessionRouter } from "../src/session.js";
 type State = {
   workspace: { identity: string };
   model: { recipient: string };
+  planningSessionIdentity: string | null;
   plan: { identity: string; revision: number };
   disclosure: { identity: string };
   executionDisclosure: {
@@ -110,10 +111,16 @@ linux("configured execution model consent", () => {
           content: task.text,
           status: "available",
         };
-        await call("planning.create", { id: "plan", inputs: { task, sources: [source] } });
-        const { disclosure } = await call("planning.preview");
-        await call("planning.authorize", { identity: disclosure.identity });
-        const { plan } = await call("planning.generate", { identity: disclosure.identity });
+        const { planningSessionIdentity } = await call("planning.create", {
+          id: "plan",
+          inputs: { task, sources: [source] },
+        });
+        const { disclosure } = await call("planning.preview", {
+          identity: planningSessionIdentity,
+        });
+        const approval = { identity: disclosure.identity, requestId: crypto.randomUUID() };
+        await call("planning.authorize", approval);
+        const { plan } = await call("planning.generate", approval);
         await call("planning.confirm", { identity: plan.identity, revision: plan.revision });
         const command = { executable: "/usr/bin/true", cwd: ".", args: [] };
         const proposed = await call("execution.propose", {

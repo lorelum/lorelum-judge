@@ -1,7 +1,7 @@
 import type { ProgramChecker, ReviewPorts } from "@lorelum/judge";
 import type { WorkflowAuthorization, WorkflowPlan } from "@lorelum/judge-protocol";
 import type { ModelPort, ModelResponse } from "@lorelum/judge-runtime";
-import { type EvidenceReviewResult, runEvidenceReview } from "./evidence-review.js";
+import { type EvidenceReviewResult, runEvidenceReviewWithDispatch } from "./evidence-review.js";
 import type {
   ExecutionDiff,
   ExecutionLifecycleEvent,
@@ -90,29 +90,30 @@ async function verify(
   trace?: ExecutionTrace,
 ): Promise<EvidenceReviewResult> {
   if (frozen.disclosureError !== null) throw new Error(frozen.disclosureError);
-  return runEvidenceReview({
-    root: frozen.root,
-    candidateIdentity: frozen.identity,
-    candidateEvidence: frozen.disclosureFiles,
-    checks: review.checks,
-    signal: budget.signal,
-    sandbox: budget.sandbox,
-    ...(trace ? { onEvent: trace.emit, guard: budget.guard } : {}),
-    authorize(stage, check) {
-      budget.guard();
-      // Static command identity, scope and timeout were validated together in the
-      // approved permission record. Only the remaining shared budget can change.
-      if (stage === "before_check") {
-        if (!check) throw new Error("Approved check required");
-        budget.checkCommandBudget(check.maxOutputBytes);
-      }
+  return runEvidenceReviewWithDispatch(
+    {
+      root: frozen.root,
+      candidateIdentity: frozen.identity,
+      candidateEvidence: frozen.disclosureFiles,
+      checks: review.checks,
+      signal: budget.signal,
+      ...(trace ? { onEvent: trace.emit, guard: budget.guard } : {}),
+      authorize(stage, check) {
+        budget.guard();
+        // The approved record already validated command identity, scope and timeout.
+        if (stage === "before_check") {
+          if (!check) throw new Error("Approved check required");
+          budget.checkCommandBudget(check.maxOutputBytes);
+        }
+      },
+      review: {
+        input: review.input,
+        ports: guardedPorts(review, budget, trace),
+        ...(review.gate === undefined ? {} : { gate: review.gate }),
+      },
     },
-    review: {
-      input: review.input,
-      ports: guardedPorts(review, budget, trace),
-      ...(review.gate === undefined ? {} : { gate: review.gate }),
-    },
-  });
+    budget.runCommand,
+  );
 }
 
 export async function runImplementation(input: {

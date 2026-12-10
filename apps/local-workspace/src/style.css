@@ -331,6 +331,9 @@ body {
 .permission-path > span {
   flex: 1 1 160px;
 }
+.path-literal {
+  white-space: pre-wrap;
+}
 .data-view {
   margin: 8px 0;
   overflow-wrap: anywhere;
@@ -365,7 +368,7 @@ body {
   font-size: 13px;
   font-weight: 600;
 }
-.field textarea {
+.field textarea:not([rows="1"]) {
   min-height: 80px;
 }
 .row {

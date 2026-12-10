@@ -1,5 +1,6 @@
 import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 import type { ExecutionPermission, ExecutionUsage } from "./execution.js";
+import { type SandboxDispatch, sandboxDispatch } from "./sandbox-dispatch.js";
 import type { PlanningSession } from "./session.js";
 
 export class DisclosureDenied extends Error {
@@ -20,7 +21,7 @@ export class ExecutionBudget {
   };
   readonly #startedAt = performance.now();
   readonly signal: AbortSignal;
-  readonly sandbox: SandboxPort;
+  readonly runCommand: SandboxDispatch;
   readonly #permission: ExecutionPermission;
   readonly #session: PlanningSession;
   readonly #controller: AbortController;
@@ -50,32 +51,33 @@ export class ExecutionBudget {
         : this.#abort,
       Math.min(permission.limits.totalTimeMs, untilExpiry),
     );
-    this.sandbox = {
-      run: async (request) => {
-        this.guard();
-        request.signal.throwIfAborted();
-        const { maxOutputBytes } = request;
-        this.checkCommandBudget(maxOutputBytes);
-        this.usage.commands++;
-        const started = performance.now();
-        let result: SandboxRunResult;
-        try {
-          result = await sandbox.run(request);
-        } finally {
-          this.usage.commandTimeMs += Math.ceil(performance.now() - started);
-        }
-        if (result.status === "timed_out") this.#timeout("Command timed out");
-        else if (result.status === "cancelled") this.#abort();
-        // Account for output even when the command and cancellation settle together.
-        // The caller records that result before its next authorization check.
-        const outputBytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr);
-        this.charge("outputBytes", outputBytes);
-        if (outputBytes > maxOutputBytes) {
-          this.#budgetFailure = new Error("Sandbox exceeded the approved output limit");
-          throw this.#budgetFailure;
-        }
-        return result;
-      },
+    const dispatch = sandboxDispatch(sandbox);
+    this.runCommand = async (request, onDispatched) => {
+      this.guard();
+      request.signal.throwIfAborted();
+      const { maxOutputBytes } = request;
+      this.checkCommandBudget(maxOutputBytes);
+      const started = performance.now();
+      let result: SandboxRunResult;
+      try {
+        result = await dispatch(request, () => {
+          this.usage.commands++;
+          onDispatched?.();
+        });
+      } finally {
+        this.usage.commandTimeMs += Math.ceil(performance.now() - started);
+      }
+      if (result.status === "timed_out") this.#timeout("Command timed out");
+      else if (result.status === "cancelled") this.#abort();
+      // Account for output even when the command and cancellation settle together.
+      // The caller records that result before its next authorization check.
+      const outputBytes = Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr);
+      this.charge("outputBytes", outputBytes);
+      if (outputBytes > maxOutputBytes) {
+        this.#budgetFailure = new Error("Sandbox exceeded the approved output limit");
+        throw this.#budgetFailure;
+      }
+      return result;
     };
   }
   readonly #abort = () =>

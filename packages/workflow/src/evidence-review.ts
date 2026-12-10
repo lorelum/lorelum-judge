@@ -19,6 +19,7 @@ import {
 import type { SandboxPort, SandboxRunResult } from "@lorelum/judge-runtime";
 
 import { candidateMaterial, checkMaterial, type WorkflowCandidateFile } from "./evidence-view.js";
+import { type SandboxDispatch, sandboxDispatch } from "./sandbox-dispatch.js";
 
 type ObservedCheck = WorkflowEvidence["checks"][number] & {
   readonly error?: string;
@@ -139,7 +140,14 @@ function isCompleted({ result }: ObservedCheck): boolean {
 }
 
 /** Runs checks against a read-only sandbox mount. The caller owns and authenticates the snapshot. */
-export async function runEvidenceReview(input: EvidenceReviewInput): Promise<EvidenceReviewResult> {
+export function runEvidenceReview(input: EvidenceReviewInput): Promise<EvidenceReviewResult> {
+  return runEvidenceReviewWithDispatch(input, sandboxDispatch(input.sandbox));
+}
+
+export async function runEvidenceReviewWithDispatch(
+  input: Omit<EvidenceReviewInput, "sandbox">,
+  dispatch: SandboxDispatch,
+): Promise<EvidenceReviewResult> {
   const { onEvent, guard } = input;
   if (onEvent !== undefined && typeof guard !== "function") {
     throw new Error("Lifecycle observation requires a non-reserving authority guard");
@@ -212,21 +220,14 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
       continue;
     }
     emit("check", check.id, "proposed", "proposed");
+    let allowed = false;
+    let dispatched = false;
     try {
       await authorize("before_check", "check", check.id, check);
-      revalidate("check", check.id);
-    } catch (error) {
-      stopReason = input.signal.aborted
-        ? "cancelled"
-        : `authorization or budget: ${message(error)}`;
-      results.push({ spec: check, result: unobserved("not_started") });
-      continue;
-    }
-    commands++;
-    try {
-      let pending: Promise<SandboxRunResult>;
-      try {
-        pending = input.sandbox.run({
+      allowed = true;
+      guardCurrent();
+      const outcome = await dispatch(
+        {
           root,
           writablePaths: [],
           executable: check.executable,
@@ -235,16 +236,26 @@ export async function runEvidenceReview(input: EvidenceReviewInput): Promise<Evi
           timeoutMs: check.timeoutMs,
           maxOutputBytes: check.maxOutputBytes,
           signal: input.signal,
-        });
-      } finally {
-        emit("check", check.id, "started", "started");
-      }
-      const outcome = await pending;
+        },
+        () => {
+          dispatched = true;
+          commands++;
+          emit("check", check.id, "started", "started");
+        },
+      );
       const result = observed(outcome);
       outputBytes +=
         Buffer.byteLength(result.stdout, "utf8") + Buffer.byteLength(result.stderr, "utf8");
       results.push({ spec: check, result });
     } catch (error) {
+      if (!dispatched) {
+        if (allowed && !input.signal.aborted) emit("check", check.id, "authorization", "denied");
+        stopReason = input.signal.aborted
+          ? "cancelled"
+          : `authorization or budget: ${message(error)}`;
+        results.push({ spec: check, result: unobserved("not_started") });
+        continue;
+      }
       results.push({
         spec: check,
         result: unobserved(input.signal.aborted ? "cancelled" : "unavailable"),

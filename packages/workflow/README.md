@@ -12,6 +12,8 @@ session with independent evidence and public judge integration.
 including ignored files. Supply explicit per-file exclusions with reasons; the
 host must review all included material for sensitive content. Discovery and
 the resulting hashes are not permission to disclose those files to a model.
+Path matching preserves whitespace. Project roots and candidate paths containing
+CR or LF are unsupported; discovery rejects them before reading candidate files.
 Discovery and snapshotting require the Linux `openat2` source helper; if the
 helper or kernel support is unavailable they fail closed. The review identity
 binds the source root, file contents and modes, and the paths and permission bits

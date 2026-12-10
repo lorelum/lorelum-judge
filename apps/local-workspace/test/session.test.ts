@@ -21,6 +21,7 @@ type State = {
   planningRunning: boolean;
   activeRuns: ActiveRuns;
   workspace: { identity: string } | null;
+  planningSessionIdentity: string | null;
   plan: { identity: string; revision: number; status: string; eligible: boolean } | null;
   disclosure: {
     identity: string;
@@ -92,6 +93,7 @@ const offline = {
 const connectionTestMessages = [{ role: "user", content: "连接检查：请回复“连接成功”。" }];
 const call = async (session: SessionRouter, action: string, payload: unknown): Promise<Response> =>
   (await session.dispatch(action, payload)) as Response;
+const approvalFor = (identity: string) => ({ identity, requestId: crypto.randomUUID() });
 
 function planRef({ identity, revision }: NonNullable<State["plan"]>) {
   return { identity, revision };
@@ -99,22 +101,22 @@ function planRef({ identity, revision }: NonNullable<State["plan"]>) {
 
 async function createPlan(session: SessionRouter, workspaceIdentity?: string): Promise<State> {
   expect((await call(session, "model.offline", offline)).ok).toBe(true);
-  expect(
-    (
-      await call(session, "planning.create", {
-        id: "plan",
-        inputs: { task, sources },
-        ...(workspaceIdentity ? { workspaceIdentity, paths: [offline.targetPath] } : {}),
-      })
-    ).ok,
-  ).toBe(true);
-  const preview = await call(session, "planning.preview", { instructions: "Keep it focused" });
+  const created = await call(session, "planning.create", {
+    id: "plan",
+    inputs: { task, sources },
+    ...(workspaceIdentity ? { workspaceIdentity, paths: [offline.targetPath] } : {}),
+  });
+  expect(created.ok).toBe(true);
+  const preview = await call(session, "planning.preview", {
+    identity: created.state.planningSessionIdentity,
+    instructions: "Keep it focused",
+  });
   expect(preview.ok).toBe(true);
-  const identity = preview.state.disclosure!.identity;
+  const approval = approvalFor(preview.state.disclosure!.identity);
   expect(preview.state.disclosure!.request.instructions).toBe("Keep it focused");
-  expect((await call(session, "planning.generate", { identity })).ok).toBe(false);
-  expect((await call(session, "planning.authorize", { identity })).ok).toBe(true);
-  const generated = await call(session, "planning.generate", { identity });
+  expect((await call(session, "planning.generate", approval)).ok).toBe(false);
+  expect((await call(session, "planning.authorize", approval)).ok).toBe(true);
+  const generated = await call(session, "planning.generate", approval);
   expect(generated.ok).toBe(true);
   return generated.state;
 }
@@ -158,19 +160,20 @@ describe("local workspace session router", () => {
       instructions: "Second revision",
     });
     const identity = second.state.disclosure!.identity;
+    const approval = approvalFor(identity);
     const stale = await call(session, "planning.dismissPreview", {
       identity: first.state.disclosure!.identity,
     });
     expect(stale.ok).toBe(false);
     expect(stale.state.disclosure).toEqual(second.state.disclosure);
-    expect((await call(session, "planning.authorize", { identity })).ok).toBe(true);
+    expect((await call(session, "planning.authorize", approval)).ok).toBe(true);
 
     const dismissed = await call(session, "planning.dismissPreview", { identity });
     expect(dismissed.ok).toBe(true);
     expect(dismissed.state.disclosure).toBeNull();
     expect(dismissed.state.plan).toEqual(confirmed.state.plan);
-    expect((await call(session, "planning.authorize", { identity })).ok).toBe(false);
-    expect((await call(session, "planning.generate", { identity })).ok).toBe(false);
+    expect((await call(session, "planning.authorize", approval)).ok).toBe(false);
+    expect((await call(session, "planning.generate", approval)).ok).toBe(false);
   });
 
   test("a dismissed or invalid proposal can be retried; resolving one displayed conflict carries the other", async () => {
@@ -217,7 +220,7 @@ describe("local workspace session router", () => {
     const session = new SessionRouter();
     const generate = async (preview: Response) => {
       expect(preview.ok).toBe(true);
-      const payload = { identity: preview.state.disclosure!.identity };
+      const payload = approvalFor(preview.state.disclosure!.identity);
       expect((await call(session, "planning.authorize", payload)).ok).toBe(true);
       return call(session, "planning.generate", payload);
     };
@@ -227,8 +230,12 @@ describe("local workspace session router", () => {
         model: "planner",
         apiKey: "",
       });
-      await call(session, "planning.create", { id: "plan", inputs: { task, sources } });
-      const first = await call(session, "planning.preview", {});
+      const created = await call(session, "planning.create", {
+        id: "plan",
+        inputs: { task, sources },
+      });
+      const expected = { identity: created.state.planningSessionIdentity };
+      const first = await call(session, "planning.preview", expected);
       const stop = session.subscribe((event) => {
         const state = session.snapshot() as State;
         if (validateWorkflowSessionEvent(event).ok && state.planningRunning)
@@ -237,10 +244,10 @@ describe("local workspace session router", () => {
       expect((await generate(first)).ok).toBe(false);
       stop();
       expect(calls).toBe(0);
-      const invalid = await generate(await call(session, "planning.preview", {}));
+      const invalid = await generate(await call(session, "planning.preview", expected));
       expect(invalid.ok).toBe(false);
       expect(invalid.state).toMatchObject({ planningRunning: false, disclosure: null });
-      const draft = await generate(await call(session, "planning.preview", {}));
+      const draft = await generate(await call(session, "planning.preview", expected));
       expect(draft.ok).toBe(true);
       const plan = draft.state.plan!;
       expect(
@@ -305,7 +312,7 @@ describe("local workspace session router", () => {
     const changed = await call(session, "model.offline", { ...offline, replacement: "different" });
     expect(changed.state.plan?.eligible).toBe(false);
     expect(changed.state.disclosure).toBeNull();
-    expect((await call(session, "planning.authorize", { identity: old })).ok).toBe(false);
+    expect((await call(session, "planning.authorize", approvalFor(old))).ok).toBe(false);
   });
 
   test("emits only validated ordered metadata and isolates listeners", async () => {
@@ -386,11 +393,11 @@ describe("local workspace session router", () => {
       const messages = connectionTestMessages;
       const preview = await call(session, "chat.preview", { messages });
       expect(preview.state.chatDisclosure?.recipient).toContain("127.0.0.1");
-      const identity = preview.state.chatDisclosure!.identity;
-      expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
+      const approval = approvalFor(preview.state.chatDisclosure!.identity);
+      expect((await call(session, "chat.generate", approval)).ok).toBe(false);
       expect(requests).toHaveLength(0);
-      await call(session, "chat.authorize", { identity });
-      const reply = await call(session, "chat.generate", { identity });
+      await call(session, "chat.authorize", approval);
+      const reply = await call(session, "chat.generate", approval);
       expect(reply.state.chat).toEqual({ status: "completed", messages: [] });
       expect(requests).toEqual([
         {
@@ -404,10 +411,9 @@ describe("local workspace session router", () => {
         (await call(session, "model.configure", { endpoint, model: "second", apiKey: "" })).ok,
       ).toBe(true);
       const next = await call(session, "chat.preview", { messages });
-      await call(session, "chat.authorize", { identity: next.state.chatDisclosure!.identity });
-      const noKey = await call(session, "chat.generate", {
-        identity: next.state.chatDisclosure!.identity,
-      });
+      const nextApproval = approvalFor(next.state.chatDisclosure!.identity);
+      await call(session, "chat.authorize", nextApproval);
+      const noKey = await call(session, "chat.generate", nextApproval);
       expect(noKey.ok).toBe(true);
       expect(requests[1]?.authorization).toBeNull();
       expect(requests[1]?.body).toEqual({ model: "second", messages, stream: false });
@@ -428,7 +434,7 @@ describe("local workspace session router", () => {
       messages: connectionTestMessages,
     });
     const identity = preview.state.chatDisclosure!.identity;
-    await call(session, "chat.authorize", { identity });
+    await call(session, "chat.authorize", approvalFor(identity));
     for (const invalid of [
       { endpoint: "not a URL", model: "valid", apiKey: "new-invalid-secret" },
       { endpoint, model: "valid", apiKey: "bad\nheader" },
@@ -533,9 +539,8 @@ describe("local workspace session router", () => {
       expect(reply.ok).toBe(true);
       expect(reply.state.chat.messages.at(-1)?.content).toBe("response with [redacted]");
       const preview = await call(session, "chat.preview", { messages: connectionTestMessages });
-      await call(session, "chat.authorize", {
-        identity: preview.state.chatDisclosure!.identity,
-      });
+      const chatApproval = approvalFor(preview.state.chatDisclosure!.identity);
+      await call(session, "chat.authorize", chatApproval);
       expect(JSON.stringify(reply)).not.toContain(oldKey);
       const draft = await createPlan(session);
       const plan = (
@@ -544,7 +549,8 @@ describe("local workspace session router", () => {
           instructions: "approve me",
         })
       ).state;
-      await call(session, "planning.authorize", { identity: plan.disclosure!.identity });
+      const planApproval = approvalFor(plan.disclosure!.identity);
+      await call(session, "planning.authorize", planApproval);
       const changed = await call(session, "model.configure", {
         endpoint,
         model: "second",
@@ -566,13 +572,8 @@ describe("local workspace session router", () => {
       });
       expect(JSON.stringify(changed)).not.toContain(oldKey);
       expect(JSON.stringify(changed)).not.toContain(newKey);
-      expect(
-        (await call(session, "planning.generate", { identity: plan.disclosure!.identity })).ok,
-      ).toBe(false);
-      expect(
-        (await call(session, "chat.generate", { identity: preview.state.chatDisclosure!.identity }))
-          .ok,
-      ).toBe(false);
+      expect((await call(session, "planning.generate", planApproval)).ok).toBe(false);
+      expect((await call(session, "chat.generate", chatApproval)).ok).toBe(false);
       const messages = [{ role: "user", content: oldKey }];
       expect((await call(session, "chat.send", { selectionId, messages })).error?.message).toBe(
         "Model selection does not match",
@@ -635,14 +636,19 @@ describe("local workspace session router", () => {
         },
       });
       await call(session, "model.configured", {});
-      await call(session, "planning.create", { id: "plan", inputs: { task, sources } });
-      const preview = await call(session, "planning.preview", {});
+      const created = await call(session, "planning.create", {
+        id: "plan",
+        inputs: { task, sources },
+      });
+      const preview = await call(session, "planning.preview", {
+        identity: created.state.planningSessionIdentity,
+      });
       if (!preview.state.disclosure) throw new Error("missing disclosure preview");
-      const identity = preview.state.disclosure.identity;
-      expect((await call(session, "planning.generate", { identity })).ok).toBe(false);
+      const approval = approvalFor(preview.state.disclosure.identity);
+      expect((await call(session, "planning.generate", approval)).ok).toBe(false);
       expect(calls).toBe(0);
-      expect((await call(session, "planning.authorize", { identity })).ok).toBe(true);
-      const failed = await call(session, "planning.generate", { identity });
+      expect((await call(session, "planning.authorize", approval)).ok).toBe(true);
+      const failed = await call(session, "planning.generate", approval);
       expect(calls).toBe(1);
       expect(failed.ok).toBe(false);
       expect(failed.error?.message).toBe("Configured model request failed");
@@ -781,11 +787,11 @@ describe("local workspace session router", () => {
       const current = await call(session, "chat.preview", { messages: connectionTestMessages });
       expect(current.state.chatDisclosure?.request.messages).toEqual(connectionTestMessages);
       expect(current.state.chatDisclosure?.request.config.model).toBe("local-chat");
-      const identity = current.state.chatDisclosure!.identity;
-      expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
+      const approval = approvalFor(current.state.chatDisclosure!.identity);
+      expect((await call(session, "chat.generate", approval)).ok).toBe(false);
       expect(requests).toHaveLength(1);
-      await call(session, "chat.authorize", { identity });
-      const reply = await call(session, "chat.generate", { identity });
+      await call(session, "chat.authorize", approval);
+      const reply = await call(session, "chat.generate", approval);
       unsubscribe();
       expect(
         observed.map(({ state }) => ({
@@ -802,7 +808,7 @@ describe("local workspace session router", () => {
       expect(validateWorkflowSessionEvents(observed.map(({ event }) => event)).ok).toBe(true);
       expect(reply.ok).toBe(true);
       expect(reply.state.chat).toEqual(first.state.chat);
-      expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
+      expect((await call(session, "chat.generate", approval)).ok).toBe(false);
       const secondMessages = [...reply.state.chat.messages, { role: "user", content: "Continue" }];
       const continued = await call(session, "chat.send", {
         selectionId,
@@ -884,9 +890,9 @@ describe("local workspace session router", () => {
       stopOnStart();
       expect(cancelled.ok).toBe(false);
       const preview = await call(session, "chat.preview", { messages: connectionTestMessages });
-      const identity = preview.state.chatDisclosure!.identity;
-      await call(session, "chat.authorize", { identity });
-      expect((await call(session, "chat.generate", { identity })).ok).toBe(true);
+      const approval = approvalFor(preview.state.chatDisclosure!.identity);
+      await call(session, "chat.authorize", approval);
+      expect((await call(session, "chat.generate", approval)).ok).toBe(true);
       expect((await send("continue")).ok).toBe(true);
       expect(received).toEqual([
         { role: "user", content: "new selection" },
@@ -957,19 +963,19 @@ describe("local workspace session router", () => {
     await call(session, "model.configured", {});
     const messages = connectionTestMessages;
     const preview = await call(session, "chat.preview", { messages });
-    const identity = preview.state.chatDisclosure!.identity;
-    await call(session, "chat.authorize", { identity });
+    const approval = approvalFor(preview.state.chatDisclosure!.identity);
+    await call(session, "chat.authorize", approval);
     await call(session, "model.configured", {});
-    expect((await call(session, "chat.generate", { identity })).ok).toBe(false);
+    expect((await call(session, "chat.generate", approval)).ok).toBe(false);
     const next = await call(session, "chat.preview", { messages });
-    const nextIdentity = next.state.chatDisclosure!.identity;
-    await call(session, "chat.authorize", { identity: nextIdentity });
+    const nextApproval = approvalFor(next.state.chatDisclosure!.identity);
+    await call(session, "chat.authorize", nextApproval);
     const created = await call(session, "planning.create", {
       id: "plan",
       inputs: { task, sources },
     });
     expect(created.state.chatDisclosure).toBeNull();
-    expect((await call(session, "chat.generate", { identity: nextIdentity })).ok).toBe(false);
+    expect((await call(session, "chat.generate", nextApproval)).ok).toBe(false);
   });
 
   test("a superseded chat cannot overwrite the current conversation", async () => {
@@ -1233,7 +1239,9 @@ describe("local workspace session router", () => {
         expect(created.ok).toBe(true);
         expect(created.state.disclosure).toBeNull();
         expect(requests).toHaveLength(2);
-        const preview = await call(session, "planning.preview", {});
+        const preview = await call(session, "planning.preview", {
+          identity: created.state.planningSessionIdentity,
+        });
         expect(preview.ok).toBe(true);
         expect(preview.state.disclosure?.authorized).toBe(false);
         expect(preview.state.disclosure?.request.task.text).toBe("Fix the reported issues");
@@ -1276,9 +1284,11 @@ describe("local workspace session router", () => {
         expect(startedSuggestions.state.disclosure).toBeNull();
         expect(
           (
-            await call(session, "planning.authorize", {
-              identity: preview.state.disclosure!.identity,
-            })
+            await call(
+              session,
+              "planning.authorize",
+              approvalFor(preview.state.disclosure!.identity),
+            )
           ).ok,
         ).toBe(false);
         expect(startedSuggestions.state.executionDisclosure).toBeNull();
@@ -1286,17 +1296,16 @@ describe("local workspace session router", () => {
         expect(["completed", "partial"]).toContain(state.suggestions.status);
         expect(state.suggestions.report?.evaluationIdentity).toBe(evaluationIdentity ?? undefined);
         expect(JSON.stringify(requests.at(-1))).toContain("limit");
-        expect(
-          (
-            await call(session, "planning.fromEvaluation", {
-              id: "with-advice",
-              text: "按建议修复",
-              evaluationId: evaluationReport?.id,
-              sourceIdentity: evaluationReport?.sourceIdentity,
-            })
-          ).ok,
-        ).toBe(true);
-        const advicePreview = await call(session, "planning.preview", {});
+        const withAdvice = await call(session, "planning.fromEvaluation", {
+          id: "with-advice",
+          text: "按建议修复",
+          evaluationId: evaluationReport?.id,
+          sourceIdentity: evaluationReport?.sourceIdentity,
+        });
+        expect(withAdvice.ok).toBe(true);
+        const advicePreview = await call(session, "planning.preview", {
+          identity: withAdvice.state.planningSessionIdentity,
+        });
         const adviceSource = advicePreview.state.disclosure!.request.sources.find(
           (source) => source.id === "suggestions",
         );
@@ -1349,9 +1358,11 @@ describe("local workspace session router", () => {
         expect(restarted.state.disclosure).toBeNull();
         expect(
           (
-            await call(session, "planning.authorize", {
-              identity: advicePreview.state.disclosure!.identity,
-            })
+            await call(
+              session,
+              "planning.authorize",
+              approvalFor(advicePreview.state.disclosure!.identity),
+            )
           ).ok,
         ).toBe(false);
         expect(restarted.ok).toBe(true);
@@ -1498,19 +1509,21 @@ describe("local workspace session router", () => {
     if (process.platform !== "linux") return;
     const root = await mkdtemp(join(tmpdir(), "planning-paths-"));
     const session = new SessionRouter();
+    const included = "note ";
+    const excluded = "note";
     try {
       execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
-      await writeFile(join(root, "note.txt"), "public");
-      await writeFile(join(root, "secret.txt"), "excluded");
+      await writeFile(join(root, included), "public");
+      await writeFile(join(root, excluded), "excluded");
       execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: root });
       execFileSync("git", ["config", "user.name", "Test"], { cwd: root });
-      execFileSync("git", ["add", "note.txt"], { cwd: root });
+      execFileSync("git", ["add", included], { cwd: root });
       execFileSync("git", ["commit", "-m", "base"], { cwd: root, stdio: "ignore" });
       expect(
         (
           await call(session, "workspace.discover", {
             root,
-            exclusions: [{ path: "secret.txt", reason: "private" }],
+            exclusions: [{ path: excluded, reason: "private" }],
           })
         ).ok,
       ).toBe(true);
@@ -1521,64 +1534,80 @@ describe("local workspace session router", () => {
       const invalid = await call(session, "planning.create", {
         id: "invalid",
         inputs: { task, sources },
-        paths: ["secret.txt"],
+        paths: [excluded],
         workspaceIdentity: workspace.workspace.identity,
       });
       expect(invalid.ok).toBe(false);
       expect(invalid.error?.message).toBe("Invalid selected project paths");
-      expect(
-        (
-          await call(session, "planning.create", {
-            id: "valid",
-            inputs: { task, sources },
-            paths: ["note.txt"],
-            workspaceIdentity: workspace.workspace.identity,
-          })
-        ).ok,
-      ).toBe(true);
-      const preview = await call(session, "planning.preview", {});
+      const valid = await call(session, "planning.create", {
+        id: "valid",
+        inputs: { task, sources },
+        paths: [included],
+        workspaceIdentity: workspace.workspace.identity,
+      });
+      expect(valid.ok).toBe(true);
+      const preview = await call(session, "planning.preview", {
+        identity: valid.state.planningSessionIdentity,
+      });
       const selected = preview.state.disclosure!.request.sources.find(
         (source) => source.id === "project-paths",
       )!;
       expect(selected.version).toBe(workspace.workspace.identity);
       expect(JSON.parse(selected.content).paths).toEqual([
         {
-          path: "note.txt",
-          contentIdentity: workspace.workspace.candidates.find((item) => item.path === "note.txt")!
+          path: included,
+          contentIdentity: workspace.workspace.candidates.find((item) => item.path === included)!
             .contentIdentity,
         },
       ]);
       const wrongWorkspace = await call(session, "planning.create", {
         id: "wrong-workspace",
         inputs: { task, sources },
-        paths: ["note.txt"],
+        paths: [included],
         workspaceIdentity: "stale",
       });
       expect(wrongWorkspace.ok).toBe(false);
-      await writeFile(join(root, "note.txt"), "changed");
+      await writeFile(join(root, included), "changed");
       const rediscovered = await call(session, "workspace.discover", {
         root,
-        exclusions: [{ path: "secret.txt", reason: "private" }],
+        exclusions: [{ path: excluded, reason: "private" }],
       });
       expect(rediscovered.ok).toBe(true);
       expect(rediscovered.state.plan).toBeNull();
       expect(
-        (
-          await call(session, "planning.authorize", {
-            identity: preview.state.disclosure!.identity,
-          })
-        ).ok,
+        (await call(session, "planning.authorize", approvalFor(preview.state.disclosure!.identity)))
+          .ok,
       ).toBe(false);
       const staleSelection = await call(session, "planning.create", {
         id: "stale",
         inputs: { task, sources },
-        paths: ["note.txt"],
+        paths: [included],
         workspaceIdentity: workspace.workspace.identity,
       });
       expect(staleSelection.ok).toBe(false);
     } finally {
       await call(session, "workspace.discover", { root: "relative", exclusions: [] });
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("only line breaks, not boundary spaces, invalidate a nonempty offline path", async () => {
+    const session = new SessionRouter();
+    try {
+      expect((await call(session, "model.offline", { ...offline, targetPath: " " })).ok).toBe(true);
+      for (const separator of ["\r", "\n"]) {
+        const invalid = `one${separator}two`;
+        for (const [action, payload] of [
+          ["workspace.discover", { root: invalid, exclusions: [] }],
+          ["model.offline", { ...offline, targetPath: invalid }],
+        ] as const)
+          expect(await call(session, action, payload)).toMatchObject({
+            ok: false,
+            error: { message: "Project paths must not contain CR or LF" },
+          });
+      }
+    } finally {
+      await session.close();
     }
   });
 
@@ -1603,8 +1632,116 @@ describe("local workspace session router", () => {
   });
 });
 
+function offlineProposal(plan: NonNullable<State["plan"]>, workspaceIdentity: string) {
+  const command = { executable: "/usr/bin/true", args: [], cwd: "." };
+  return {
+    permission: {
+      planIdentity: plan.identity,
+      planRevision: plan.revision,
+      workspaceIdentity,
+      readPaths: [offline.targetPath],
+      commandReadPaths: ["."],
+      writePaths: [offline.targetPath],
+      writablePaths: [],
+      commands: [command],
+      disclosures: ["plan", "file-content", "command-output", "review"],
+      modelRecipient: "offline (local deterministic model)",
+      limits: {
+        totalTimeMs: 180000,
+        commandTimeMs: 90000,
+        modelCalls: 4,
+        actions: 4,
+        commands: 1,
+        outputBytes: 10000,
+      },
+      expiresAt: Date.now() + 180000,
+      isolation: "bubblewrap-no-network",
+    },
+    verification: {
+      checks: [
+        {
+          id: "check",
+          version: "1",
+          environmentIdentity: null,
+          ...command,
+          readPaths: ["."],
+          timeoutMs: 90000,
+          maxOutputBytes: 1000,
+        },
+      ],
+    },
+  };
+}
+
 const linux = process.platform === "linux" ? describe : describe.skip;
 linux("real workspace authorization", () => {
+  test("withdrawing a bound plan revokes an unused execution approval without losing its source", async () => {
+    const session = new SessionRouter();
+    const root = await mkdtemp(join(tmpdir(), "withdraw-bound-plan-"));
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+      git("init");
+      await writeFile(join(root, offline.targetPath), "base");
+      git("add", offline.targetPath);
+      git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base");
+      const discovered = await call(session, "workspace.discover", { root, exclusions: [] });
+      const workspaceIdentity = discovered.state.workspace!.identity;
+      const { plan } = await createPlan(session, workspaceIdentity);
+      const draft = planRef(plan!);
+      expect((await call(session, "planning.confirm", draft)).ok).toBe(true);
+      const input = offlineProposal(plan!, workspaceIdentity);
+      const proposed = await call(session, "execution.propose", input);
+      expect(proposed.ok).toBe(true);
+      const { identity: old } = proposed.state.execution.proposal as { identity: string };
+      expect(
+        (await call(session, "execution.authorize", { identity: old, decisionRef: "original" })).ok,
+      ).toBe(true);
+
+      const withdrawn = await call(session, "planning.reject", draft);
+      expect(withdrawn).toMatchObject({
+        ok: true,
+        state: {
+          workspace: { identity: workspaceIdentity },
+          plan: { status: "revoked", eligible: false },
+          execution: { status: "idle", proposal: null },
+        },
+      });
+      expect((await call(session, "execution.run", { identity: old })).ok).toBe(false);
+      expect((await call(session, "execution.propose", input)).ok).toBe(false);
+      expect((await call(session, "planning.confirm", draft)).ok).toBe(false);
+
+      const preview = await call(session, "planning.preview", {
+        ...draft,
+        instructions: "Revise the note",
+      });
+      const grant = approvalFor(preview.state.disclosure!.identity);
+      expect((await call(session, "planning.authorize", grant)).ok).toBe(true);
+      const revised = (await call(session, "planning.generate", grant)).state.plan!;
+      expect(revised.revision).toBe(draft.revision + 1);
+      const replacement = offlineProposal(revised, workspaceIdentity);
+      expect((await call(session, "execution.propose", replacement)).ok).toBe(false);
+      expect((await call(session, "planning.confirm", planRef(revised))).ok).toBe(true);
+      expect((await call(session, "execution.propose", input)).ok).toBe(false);
+      const next = await call(session, "execution.propose", replacement);
+      expect(next.ok).toBe(true);
+      const { identity: fresh } = next.state.execution.proposal as { identity: string };
+      expect(
+        (await call(session, "execution.authorize", { identity: old, decisionRef: "stale" })).ok,
+      ).toBe(false);
+      expect(
+        (await call(session, "execution.authorize", { identity: fresh, decisionRef: "revised" }))
+          .ok,
+      ).toBe(true);
+      expect(await call(session, "execution.run", { identity: old })).toMatchObject({
+        ok: false,
+        state: { execution: { status: "authorized", result: null } },
+      });
+    } finally {
+      await session.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("configured execution requires a fresh decision for each provider request", async () => {
     let providerCalls = 0;
     let planningMessages: unknown;
@@ -1669,11 +1806,16 @@ linux("real workspace authorization", () => {
             apiKey: "execution-secret",
           });
           expect(configured.ok).toBe(true);
-          await call(session, "planning.create", { id: "plan", inputs: { task, sources } });
-          const preview = await call(session, "planning.preview", {});
-          const planDisclosure = preview.state.disclosure!.identity;
-          await call(session, "planning.authorize", { identity: planDisclosure });
-          const generated = await call(session, "planning.generate", { identity: planDisclosure });
+          const created = await call(session, "planning.create", {
+            id: "plan",
+            inputs: { task, sources },
+          });
+          const preview = await call(session, "planning.preview", {
+            identity: created.state.planningSessionIdentity,
+          });
+          const approval = approvalFor(preview.state.disclosure!.identity);
+          await call(session, "planning.authorize", approval);
+          const generated = await call(session, "planning.generate", approval);
           expect(generated.ok).toBe(true);
           expect(planningMessages).toEqual(preview.state.disclosure!.request.messages);
           await call(session, "planning.confirm", {
@@ -1846,44 +1988,7 @@ linux("real workspace authorization", () => {
         identity: plan.plan!.identity,
         revision: plan.plan!.revision,
       });
-      const command = { executable: "/usr/bin/true", args: [], cwd: "." };
-      const proposalInput = {
-        permission: {
-          planIdentity: plan.plan!.identity,
-          planRevision: plan.plan!.revision,
-          workspaceIdentity: workspace.identity,
-          readPaths: ["note.txt"],
-          commandReadPaths: ["."],
-          writePaths: ["note.txt"],
-          writablePaths: [],
-          commands: [command],
-          disclosures: ["plan", "file-content", "command-output", "review"],
-          modelRecipient: "offline (local deterministic model)",
-          limits: {
-            totalTimeMs: 180000,
-            commandTimeMs: 90000,
-            modelCalls: 4,
-            actions: 4,
-            commands: 1,
-            outputBytes: 10000,
-          },
-          expiresAt: Date.now() + 180000,
-          isolation: "bubblewrap-no-network",
-        },
-        verification: {
-          checks: [
-            {
-              id: "check",
-              version: "1",
-              environmentIdentity: null,
-              ...command,
-              readPaths: ["."],
-              timeoutMs: 90000,
-              maxOutputBytes: 1000,
-            },
-          ],
-        },
-      };
+      const proposalInput = offlineProposal(plan.plan!, workspace.identity);
       const invalidProposal = await call(session, "execution.propose", {
         ...proposalInput,
         permission: { ...proposalInput.permission, planRevision: plan.plan!.revision + 1 },
@@ -1977,7 +2082,7 @@ linux("real workspace authorization", () => {
         instructions: "Keep the edit limited to the note",
       });
       expect(revision.ok).toBe(true);
-      const grant = { identity: revision.state.disclosure!.identity };
+      const grant = approvalFor(revision.state.disclosure!.identity);
       expect((await call(session, "planning.authorize", grant)).ok).toBe(true);
       const revised = await call(session, "planning.generate", grant);
       expect(revised).toMatchObject({
@@ -2231,7 +2336,9 @@ test("planning from a pull request binds the actual verified source without send
       url: "https://github.com/up/project/pull/3",
     });
     expect(created.ok).toBe(true);
-    const preview = await call(session, "planning.preview", {});
+    const preview = await call(session, "planning.preview", {
+      identity: created.state.planningSessionIdentity,
+    });
     const source = preview.state.disclosure?.request.sources.find(
       (item) => item.id === "pull-request",
     );

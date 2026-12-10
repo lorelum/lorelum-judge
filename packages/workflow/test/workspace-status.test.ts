@@ -197,6 +197,88 @@ linux("workspace Git index flags", () => {
   });
 });
 
+linux("workspace path fidelity", () => {
+  test("reads and snapshots only the exact included name, preserving spaces and a UTF-8 BOM", async () => {
+    const base = await mkdtemp(join(tmpdir(), "workspace-whitespace-"));
+    const root = join(base, "project ");
+    const reads = spyOn(source, "readSafeSource");
+    let snapshot: WorkspaceSnapshot | undefined;
+    try {
+      await mkdir(root);
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+      git("init");
+      await writeFile(join(root, "note"), "reviewed");
+      await writeFile(join(root, "note "), "must stay local");
+      git("add", "note", "note ");
+      git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "base");
+      // As the first untracked path this starts the entire NUL-delimited Git response.
+      const bom = "\uFEFFprivate";
+      await writeFile(join(root, bom), "also private");
+      const review = await discoverWorkspace(root, [
+        { path: "note ", reason: "sensitive" },
+        { path: bom, reason: "sensitive" },
+      ]);
+      try {
+        expect(review.root).toBe(root);
+        expect(
+          review.candidates
+            .filter((item) => item.status === "excluded")
+            .map((item) => [item.path, item.contentIdentity, item.size]),
+        ).toEqual([
+          ["note ", null, null],
+          [bom, null, null],
+        ]);
+        snapshot = await createWorkspaceSnapshot(review, () => {});
+        expect(await readdir(snapshot.root)).toEqual(["note"]);
+        expect(await readFile(join(snapshot.root, "note"), "utf8")).toBe("reviewed");
+        expect([...snapshot.baseline.keys()]).toEqual(["note"]);
+        expect(new Set(reads.mock.calls.map(([, path]) => path))).toEqual(new Set(["note"]));
+      } finally {
+        await closeWorkspaceReview(review);
+      }
+    } finally {
+      reads.mockRestore();
+      await snapshot?.remove();
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  test.each(["\n", "\r"])(
+    "rejects ambiguous names (%j) before any candidate read",
+    async (separator) => {
+      const root = await mkdtemp(join(tmpdir(), "workspace-line-break-"));
+      const reads = spyOn(source, "readSafeSource");
+      try {
+        const git = (...args: string[]) =>
+          execFileSync("git", args, { cwd: root, stdio: "ignore" });
+        git("init");
+        git(
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.invalid",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "base",
+        );
+        for (const path of ["a-first", "one", "two", `one${separator}two`])
+          await writeFile(join(root, path), path);
+        await expect(
+          discoverWorkspace(root, [
+            { path: "one", reason: "private" },
+            { path: "two", reason: "private" },
+          ]),
+        ).rejects.toThrow("Unsupported Git path");
+        expect(reads).not.toHaveBeenCalled();
+      } finally {
+        reads.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
 linux("workspace review lifetime", () => {
   test("transfers the live reader to one owner independently of discovery cancellation", async () => {
     const root = await mkdtemp(join(tmpdir(), "workspace-lifetime-"));

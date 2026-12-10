@@ -277,6 +277,7 @@ function validate(permission: ExecutionPermission): void {
       Object.keys(command).some((key) => !["executable", "args", "cwd"].includes(key)) ||
       typeof command.executable !== "string" ||
       command.executable.includes("\0") ||
+      /[\r\n]/.test(command.executable) ||
       typeof command.cwd !== "string" ||
       !isAbsolute(command.executable) ||
       !safePath(command.cwd, true) ||

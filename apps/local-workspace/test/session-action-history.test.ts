@@ -21,6 +21,7 @@ test("recent action history evicts old previews and updates the current decision
     const { chatDisclosure } = session.snapshot() as { chatDisclosure: { identity: string } };
     const decision = (await session.dispatch("chat.authorize", {
       identity: chatDisclosure.identity,
+      requestId: crypto.randomUUID(),
     })) as {
       state: { execution: { actions: { event: WorkflowSessionEvent }[] } };
     };

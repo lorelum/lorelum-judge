@@ -130,7 +130,7 @@ async function gitOutput(
   try {
     const result = await promise;
     signal?.throwIfAborted();
-    return new TextDecoder("utf-8", { fatal: true }).decode(result);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(result);
   } finally {
     signal?.removeEventListener("abort", terminate);
     terminate();
@@ -166,6 +166,7 @@ export async function discoverWorkspace(
   signal?: AbortSignal,
 ): Promise<WorkspaceCandidateReview> {
   signal?.throwIfAborted();
+  if (/[\r\n]/.test(root)) throw new Error("Project paths must not contain CR or LF");
   if (!isAbsolute(root)) throw new Error("Project root must be absolute");
   const absolute = resolve(root);
   if ((await realpath(absolute)) !== absolute)
@@ -217,6 +218,17 @@ async function inspectWorkspace(
     if (entry[1] !== " ") throw new Error("Invalid Git index tag");
     paths.add(entry.slice(2));
   }
+
+  // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
+  const parents = new Set<string>();
+  for (const path of paths) {
+    if (!safePath(path)) throw new Error("Unsupported Git path (including CR or LF)");
+    if (excluded.has(path)) continue;
+    for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
+      parents.add(path.slice(0, end));
+  }
+  for (const path of excluded.keys())
+    if (!paths.has(path)) throw new Error("Excluded path does not exactly match a Git candidate");
   const diffFlags = [
     "--name-only",
     "-z",
@@ -229,17 +241,6 @@ async function inspectWorkspace(
     ...(await git(absolute, ["diff", ...diffFlags], signal)),
     ...(await git(absolute, ["diff", "--cached", ...diffFlags], signal)),
   ]);
-  for (const path of excluded.keys())
-    if (!paths.has(path)) throw new Error(`Excluded path is not a candidate: ${path}`);
-
-  // Only parents of included Git paths belong in the snapshot, even for a deleted tracked file.
-  const parents = new Set<string>();
-  for (const path of paths) {
-    if (!safePath(path)) throw new Error(`Unsupported Git path: ${path}`);
-    if (excluded.has(path)) continue;
-    for (let end = path.indexOf("/"); end >= 0; end = path.indexOf("/", end + 1))
-      parents.add(path.slice(0, end));
-  }
   const directories: CandidateDirectory[] = [];
   for (const path of [...parents].sort()) {
     const mode = await readSafeDirectoryMode(absolute, path, rootHandle, signal);

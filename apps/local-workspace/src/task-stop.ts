@@ -35,3 +35,9 @@ export class SubmittedTask {
     this.#waiting?.resolve(this.#identity);
   }
 }
+
+// A disclosure may be visible in several tabs. Each click submits its own request.
+export function submitDisclosure(kind: "planning" | "chat", identity: string) {
+  const task = new SubmittedTask(kind, crypto.randomUUID());
+  return { task, approval: { identity, requestId: task.requestId } };
+}

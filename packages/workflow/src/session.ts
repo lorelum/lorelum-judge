@@ -32,6 +32,8 @@ interface Disclosure extends PlanningDisclosurePreview {
 }
 
 export class PlanningSession {
+  /** Identifies this instance, independently of the caller-supplied plan id or a draft. */
+  readonly sessionIdentity = randomUUID();
   readonly #id: string;
   #inputs: PlanningInputs;
   #state: DraftState | null = null;

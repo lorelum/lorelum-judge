@@ -37,6 +37,7 @@ type State = {
   planningRunning: boolean;
   activeRuns: ActiveRuns;
   workspace: { identity: string } | null;
+  planningSessionIdentity: string | null;
   plan: { identity: string; revision: number; status: string } | null;
   disclosure: { identity: string; request: { sources: { locator: string }[] } } | null;
 };
@@ -60,12 +61,47 @@ function planningEvents(session: SessionRouter) {
   return events;
 }
 
+test.each(["A", "B"])(
+  "a first preview is bound to the creation it follows (replacement id %s)",
+  async (id) => {
+    const session = new SessionRouter();
+    try {
+      await call(session, "model.offline", offline);
+      const a = await call(session, "planning.create", { id: "A", inputs });
+      const b = await call(session, "planning.create", { id, inputs });
+      expect(a.ok && b.ok).toBe(true);
+      expect(b.state.planningSessionIdentity).not.toBe(a.state.planningSessionIdentity);
+      for (const expected of [
+        {},
+        { identity: id },
+        { identity: a.state.planningSessionIdentity },
+      ]) {
+        expect(await call(session, "planning.preview", expected)).toMatchObject({
+          ok: false,
+          state: { disclosure: null, plan: null },
+        });
+      }
+      const preview = await call(session, "planning.preview", {
+        identity: b.state.planningSessionIdentity,
+      });
+      expect(preview.ok).toBe(true);
+      const stale = await call(session, "planning.preview", {
+        identity: a.state.planningSessionIdentity,
+      });
+      expect(stale.ok).toBe(false);
+      expect(stale.state.disclosure).toEqual(preview.state.disclosure);
+    } finally {
+      await session.close();
+    }
+  },
+);
+
 test("an ordinary revision can preview only the displayed plan and revision", async () => {
   const session = new SessionRouter();
-  const generate = async (expected: { identity: string; revision: number } | null) => {
-    const preview = await call(session, "planning.preview", expected ?? {});
+  const generate = async (expected: { identity: string | null; revision?: number }) => {
+    const preview = await call(session, "planning.preview", expected);
     expect(preview.ok).toBe(true);
-    const grant = { identity: preview.state.disclosure!.identity };
+    const grant = { identity: preview.state.disclosure!.identity, requestId: crypto.randomUUID() };
     expect((await call(session, "planning.authorize", grant)).ok).toBe(true);
     const generated = await call(session, "planning.generate", grant);
     expect(generated.ok).toBe(true);
@@ -85,15 +121,15 @@ test("an ordinary revision can preview only the displayed plan and revision", as
   };
   try {
     await call(session, "model.offline", offline);
-    await call(session, "planning.create", { id: "A", inputs });
-    const a = await generate(null);
+    const createdA = await call(session, "planning.create", { id: "A", inputs });
+    const a = await generate({ identity: createdA.state.planningSessionIdentity });
     const revised = await generate(a);
     await rejectPreview(a);
     await rejectPreview({ identity: revised.identity, revision: a.revision });
 
-    await call(session, "planning.create", { id: "B", inputs });
+    const createdB = await call(session, "planning.create", { id: "B", inputs });
     await rejectPreview(a);
-    const b = await generate(null);
+    const b = await generate({ identity: createdB.state.planningSessionIdentity });
     expect(b.revision).toBe(a.revision);
     await rejectPreview(a);
     await rejectPreview({});
@@ -132,15 +168,23 @@ test.skipIf(process.platform !== "linux")(
           paths: ["note.txt"],
           workspaceIdentity,
         });
-      expect((await create(a)).ok).toBe(true);
+      const createdA = await create(a);
+      expect(createdA.ok).toBe(true);
       const b = await select("B");
-      const stale = await call(session, "planning.preview", {});
+      const stale = await call(session, "planning.preview", {
+        identity: createdA.state.planningSessionIdentity,
+      });
       expect(stale.ok).toBe(false);
       expect(stale.state.disclosure).toBeNull();
       expect((await create(a)).ok).toBe(false);
-      expect((await create(b)).ok).toBe(true);
+      const createdB = await create(b);
+      expect(createdB.ok).toBe(true);
       expect(
-        (await call(session, "planning.preview", {})).state.disclosure?.request.sources,
+        (
+          await call(session, "planning.preview", {
+            identity: createdB.state.planningSessionIdentity,
+          })
+        ).state.disclosure?.request.sources,
       ).toContainEqual(expect.objectContaining({ locator: "selected-workspace", version: b }));
     } finally {
       await session.close();
@@ -199,8 +243,11 @@ test("a PR metadata failure publishes an idle snapshot and the same submission c
       { status: "failed", running: false },
     ]);
     denied = false;
-    expect((await call(session, "planning.fromPullRequest", pr)).ok).toBe(true);
-    const preview = await call(session, "planning.preview", {});
+    const created = await call(session, "planning.fromPullRequest", pr);
+    expect(created.ok).toBe(true);
+    const preview = await call(session, "planning.preview", {
+      identity: created.state.planningSessionIdentity,
+    });
     expect(preview.state.disclosure?.request.sources).toContainEqual(
       expect.objectContaining({ locator: pr.url }),
     );
@@ -264,14 +311,19 @@ test("a stop received after draft submission cannot cancel the committed plan", 
   const session = new SessionRouter();
   try {
     await call(session, "model.offline", offline);
-    await call(session, "planning.create", { id: "plan", inputs });
-    const preview = await call(session, "planning.preview", {});
-    const payload = { identity: preview.state.disclosure!.identity };
+    const created = await call(session, "planning.create", { id: "plan", inputs });
+    const preview = await call(session, "planning.preview", {
+      identity: created.state.planningSessionIdentity,
+    });
+    const payload = {
+      identity: preview.state.disclosure!.identity,
+      requestId: crypto.randomUUID(),
+    };
     await call(session, "planning.authorize", payload);
     const events = planningEvents(session);
     const generating = call(session, "planning.generate", payload);
     const first = (session.snapshot() as State).activeRuns.planning!;
-    expect(first.requestId).toBe(payload.identity);
+    expect(first.requestId).toBe(payload.requestId);
     const result = await generating;
     expect(result.state.plan?.status).toBe("draft");
     const late = await call(session, "planning.stop", { identity: first.identity });
@@ -287,14 +339,19 @@ test("a stop received after draft submission cannot cancel the committed plan", 
         })
       ).ok,
     ).toBe(true);
-    await call(session, "planning.create", { id: "plan", inputs });
-    const next = await call(session, "planning.preview", {});
-    const nextPayload = { identity: next.state.disclosure!.identity };
+    const recreated = await call(session, "planning.create", { id: "plan", inputs });
+    const next = await call(session, "planning.preview", {
+      identity: recreated.state.planningSessionIdentity,
+    });
+    const nextPayload = {
+      identity: next.state.disclosure!.identity,
+      requestId: crypto.randomUUID(),
+    };
     await call(session, "planning.authorize", nextPayload);
     const replacement = call(session, "planning.generate", nextPayload);
     const stale = await call(session, "planning.stop", { identity: first.identity });
     expect(stale.ok).toBe(false);
-    expect(stale.state.activeRuns.planning?.requestId).toBe(nextPayload.identity);
+    expect(stale.state.activeRuns.planning?.requestId).toBe(nextPayload.requestId);
     expect((await replacement).state.plan?.status).toBe("draft");
   } finally {
     await session.close();

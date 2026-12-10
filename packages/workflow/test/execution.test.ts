@@ -311,8 +311,7 @@ linux("controlled execution", () => {
     );
   }
 
-  test("retains an exited check's output when the sandbox cancels synchronously", async () => {
-    const controller = new AbortController();
+  function authorizeCheck() {
     const model = actionModel({ type: "done" });
     const configuration: VerificationConfiguration = {
       checks: [approvedCheck],
@@ -329,7 +328,69 @@ linux("controlled execution", () => {
       },
       configuration,
     );
-    session.authorize(proposal.identity, model, "decision-cancelled", checker);
+    session.authorize(proposal.identity, model, "decision:check", checker);
+    return model;
+  }
+
+  test.each([
+    ["allowed", "not_started"],
+    ["inner expiry", "not_started"],
+    ["started", "cancelled"],
+    ["sync throw", "unavailable"],
+    ["success", "passed"],
+  ] as const)(
+    "counts and announces the underlying check dispatch on %s",
+    async (scenario, checkStatus) => {
+      const model = authorizeCheck();
+      const order: string[] = [];
+      const controller = new AbortController();
+      const now = spyOn(Date, "now");
+      try {
+        const result = await implement(
+          model,
+          {
+            run({ signal }) {
+              order.push("port");
+              if (scenario === "sync throw") throw new Error("sandbox failed to launch");
+              return Promise.resolve().then(() =>
+                signal.aborted
+                  ? { status: "cancelled", exitCode: null, stdout: "", stderr: "" }
+                  : { status: "exited", exitCode: 0, stdout: "", stderr: "" },
+              );
+            },
+          },
+          controller.signal,
+          (event) => {
+            if (event.kind !== "check") return;
+            order.push(event.status);
+            if (event.status === scenario) controller.abort();
+            if (event.status === "allowed" && scenario === "inner expiry") {
+              // Pass the evidence guard after "allowed", then expire inside the budgeted runner.
+              const { expiresAt } = fixture.permission;
+              now.mockReturnValue(expiresAt).mockReturnValueOnce(expiresAt - 1);
+            }
+          },
+        );
+        const dispatched = checkStatus !== "not_started";
+        expect(order).toEqual([
+          "proposed",
+          "allowed",
+          ...(dispatched
+            ? ["port", "started", checkStatus === "passed" ? "completed" : checkStatus]
+            : []),
+        ]);
+        expect(result.usage.commands).toBe(Number(dispatched));
+        expect(result.evidence?.usage.commands).toBe(Number(dispatched));
+        expect(result.evidence?.checks[0]?.result.status).toBe(checkStatus);
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  test("retains an exited check's output when the sandbox cancels synchronously", async () => {
+    const controller = new AbortController();
+    const model = authorizeCheck();
     const events: ExecutionLifecycleEvent[] = [];
     const result = await implement(
       model,
@@ -356,7 +417,7 @@ linux("controlled execution", () => {
     expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "cancelled" });
     expect(result.status).toBe("cancelled");
     const check = {
-      spec: configuration.checks[0],
+      spec: approvedCheck,
       result: { status: "failed", exitCode: 1, stdout: "known failure", stderr: "failure output" },
     };
     expect(result.evidence?.checks[0]).toMatchObject(check);

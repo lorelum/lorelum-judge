@@ -10,6 +10,7 @@ export function safePath(path: string, dot = false): boolean {
     !isAbsolute(path) &&
     !path.includes("\\") &&
     !path.includes("\0") &&
+    !/[\r\n]/.test(path) &&
     !loneSurrogate.test(path) &&
     Buffer.byteLength(path) < 4096 &&
     !path

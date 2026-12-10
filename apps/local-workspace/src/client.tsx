@@ -10,8 +10,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { readEvaluation } from "./evaluation-reading.js";
 import { pullRequestIdentity, readReviewInput } from "./review-input.js";
-import { type ActiveRuns, SubmittedTask, type TaskKind } from "./task-stop.js";
-import { type InventoryPath, WorkspaceInventory } from "./workspace-inventory.js";
+import { type ActiveRuns, SubmittedTask, submitDisclosure, type TaskKind } from "./task-stop.js";
+import { formLines, type InventoryPath, WorkspaceInventory } from "./workspace-inventory.js";
 import "./style.css";
 
 type Plan = {
@@ -127,6 +127,7 @@ type WorkspaceState = {
   reviewTurns: ReviewTurn[];
   chatTurns: OrdinaryTurn[];
   suggestions: AnalysisResult;
+  planningSessionIdentity: string | null;
   plan: Plan | null;
   activeRuns: ActiveRuns;
   disclosure: {
@@ -195,11 +196,6 @@ type WorkflowEvent = {
   reason: string | null;
 };
 const clientHeader = { "X-Local-Workspace": "1" };
-const lines = (value: string): string[] =>
-  value
-    .split("\n")
-    .map((item) => item.trim())
-    .filter(Boolean);
 const pretty = (value: unknown): string => JSON.stringify(value, null, 2) ?? "未知";
 function planTargetsPullRequest(plan: Plan, target: string): boolean {
   return plan.plan.sources.some((source) => {
@@ -948,7 +944,7 @@ function App() {
   async function discover() {
     const result = await action("workspace.discover", {
       root,
-      exclusions: lines(excluded).map((path) => ({ path, reason: "用户排除" })),
+      exclusions: formLines(excluded).map((path) => ({ path, reason: "用户排除" })),
     });
     if (result) {
       setReadPaths("");
@@ -1113,7 +1109,9 @@ function App() {
     if (created) {
       setNewPlan(false);
       setTrackingPlan(true);
-      const preview = await action("planning.preview", { instructions: "" });
+      const preview = await action("planning.preview", {
+        identity: created.planningSessionIdentity,
+      });
       if (preview?.disclosure) {
         setSubmittedPlan({
           submission,
@@ -1148,15 +1146,11 @@ function App() {
     const submission =
       submittedPlan?.previewId === pending.identity ? submittedPlan.submission : null;
     setSubmittedPlan(null);
-    const task = beginTask("planning", pending.identity);
+    const { task, approval } = submitDisclosure("planning", pending.identity);
+    setLocalTask(task);
     setPlanningBusy(true);
     try {
-      const authorized = await action(
-        "planning.authorize",
-        { identity: pending.identity },
-        false,
-        task,
-      );
+      const authorized = await action("planning.authorize", approval, false, task);
       if (!authorized) {
         if (submission) restoreDraft(submission);
         return;
@@ -1171,16 +1165,11 @@ function App() {
         return;
       }
       if (task.stopRequested) {
-        await action("planning.dismissPreview", { identity: pending.identity });
+        await action("planning.dismissPreview", approval);
         if (submission) restoreDraft(submission);
         return;
       }
-      const generated = await action(
-        "planning.generate",
-        { identity: pending.identity },
-        true,
-        task,
-      );
+      const generated = await action("planning.generate", approval, true, task);
       if (!generated && submission) restoreDraft(submission);
     } finally {
       finishTask(task);
@@ -1200,8 +1189,9 @@ function App() {
       return;
     }
     try {
-      const parsed = lines(args);
-      if (!executable.trim()) throw new Error("请填写实际要运行的检查程序绝对路径。");
+      const parsed = formLines(args);
+      if (!executable) throw new Error("请填写实际要运行的检查程序绝对路径。");
+      if (/[\r\n]/.test(executable) || /[\r\n]/.test(cwd)) throw new Error("路径不能包含换行符。");
       const totalTimeMs = Number(seconds) * 1000;
       const commandTimeMs = Number(commandSeconds) * 1000;
       const command = { executable, args: parsed, cwd };
@@ -1209,10 +1199,10 @@ function App() {
         planIdentity: state.plan.identity,
         planRevision: state.plan.revision,
         workspaceIdentity: state.workspace.identity,
-        readPaths: lines(readPaths),
+        readPaths: formLines(readPaths),
         commandReadPaths: ["."],
-        writePaths: lines(writePaths),
-        writablePaths: lines(writablePaths),
+        writePaths: formLines(writePaths),
+        writablePaths: formLines(writablePaths),
         commands: [command],
         disclosures: Object.entries(disclosures)
           .filter(([, allowed]) => allowed)
@@ -1445,11 +1435,12 @@ function App() {
     const { identity } = chatDisclosure;
     const request = JSON.stringify(chatDisclosure.request);
     const selectionId = state?.model?.selectionId;
-    const task = beginTask("chat", identity);
+    const { task, approval } = submitDisclosure("chat", identity);
+    setLocalTask(task);
     setChatGenerating("test");
     setChatBusy(true);
     try {
-      const authorized = await action("chat.authorize", { identity }, false, task);
+      const authorized = await action("chat.authorize", approval, false, task);
       if (!authorized) return;
       if (
         !authorized.chatDisclosure?.authorized ||
@@ -1460,11 +1451,11 @@ function App() {
         return;
       }
       if (task.stopRequested) {
-        await action("chat.dismissPreview", { identity });
+        await action("chat.dismissPreview", approval);
         setTestResult({ selectionId, status: "cancelled" });
         return;
       }
-      const result = await action("chat.generate", { identity }, true, task);
+      const result = await action("chat.generate", approval, true, task);
       setTestResult({
         selectionId,
         status:
@@ -1730,7 +1721,8 @@ function App() {
                   </p>
                   <label className="field">
                     目标文件相对路径
-                    <Input
+                    <Textarea
+                      rows={1}
                       value={offlineTarget}
                       onChange={(event) => setOfflineTarget(event.target.value)}
                     />
@@ -1751,7 +1743,7 @@ function App() {
                   </label>
                   <Button
                     variant="flat"
-                    disabled={busy || !offlineTarget.trim()}
+                    disabled={busy || !offlineTarget}
                     onClick={() => {
                       void action("model.offline", {
                         targetPath: offlineTarget,
@@ -1811,7 +1803,8 @@ function App() {
                     </p>
                     <label className="field">
                       项目路径（支持 WSL 路径及 Windows 盘符路径）
-                      <Input
+                      <Textarea
+                        rows={1}
                         value={root}
                         onChange={(event) => setRoot(event.target.value)}
                         placeholder="例如 E:\project 或 /home/user/project"
@@ -1820,7 +1813,7 @@ function App() {
                     <details>
                       <summary>排除敏感文件（选择项目前设置）</summary>
                       <label className="field">
-                        排除相对路径（每行一个）
+                        排除相对路径（每行一个，保留首尾空白；不支持含换行符的路径）
                         <Textarea
                           value={excluded}
                           onChange={(event) => setExcluded(event.target.value)}
@@ -1828,13 +1821,15 @@ function App() {
                         />
                       </label>
                     </details>
-                    <Button
-                      disabled={!token || busy || !root.trim()}
-                      onClick={() => void discover()}
-                    >
+                    <Button disabled={!token || busy || !root} onClick={() => void discover()}>
                       选择项目
                     </Button>
-                    {state?.workspace && <p className="muted">已选择：{state.workspace.root}</p>}
+                    {state?.workspace && (
+                      <p className="muted">
+                        已选择：
+                        <code className="path-literal">{JSON.stringify(state.workspace.root)}</code>
+                      </p>
+                    )}
                   </Card>
                 </dialog>
               </>
@@ -2087,8 +2082,8 @@ function App() {
                   <p className="muted">勾选允许读写的文件。检查命令可读取整个隔离副本。</p>
                   <WorkspaceInventory
                     candidates={state.workspace.candidates}
-                    readPaths={lines(readPaths)}
-                    writePaths={lines(writePaths)}
+                    readPaths={readPaths}
+                    writePaths={writePaths}
                     setReadPaths={setReadPaths}
                     setWritePaths={setWritePaths}
                   />
@@ -2122,14 +2117,19 @@ function App() {
                   <div className="grid2">
                     <label className="field">
                       检查程序绝对路径
-                      <Input
+                      <Textarea
+                        rows={1}
                         value={executable}
                         onChange={(event) => setExecutable(event.target.value)}
                       />
                     </label>
                     <label className="field">
                       工作目录
-                      <Input value={cwd} onChange={(event) => setCwd(event.target.value)} />
+                      <Textarea
+                        rows={1}
+                        value={cwd}
+                        onChange={(event) => setCwd(event.target.value)}
+                      />
                     </label>
                   </div>
                   <label className="field">
@@ -2219,7 +2219,7 @@ function App() {
                     </p>
                   )}
                   {state.model?.mode === "configured" &&
-                    readPaths.trim() &&
+                    /[^\n]/.test(readPaths) &&
                     !disclosures["file-content"] && (
                       <p className="muted">如需模型读取所选文件，请允许披露文件内容。</p>
                     )}
@@ -2249,12 +2249,26 @@ function App() {
                       )}
                       <h3>当前提案与独立检查</h3>
                       <p>
-                        模型可读取：{proposal.permission.readPaths.join("、") || "无"}；可修改：
-                        {proposal.permission.writePaths.join("、") || "无"}。
+                        模型可读取：
+                        <code className="path-literal">
+                          {JSON.stringify(proposal.permission.readPaths)}
+                        </code>
+                        ；可修改：
+                        <code className="path-literal">
+                          {JSON.stringify(proposal.permission.writePaths)}
+                        </code>
+                        。
                       </p>
                       <p>
-                        命令可读取：{proposal.permission.commandReadPaths.join("、") || "无"}
-                        ；可写目录：{proposal.permission.writablePaths.join("、") || "无"}。
+                        命令可读取：
+                        <code className="path-literal">
+                          {JSON.stringify(proposal.permission.commandReadPaths)}
+                        </code>
+                        ；可写目录：
+                        <code className="path-literal">
+                          {JSON.stringify(proposal.permission.writablePaths)}
+                        </code>
+                        。
                       </p>
                       <p>
                         接收方：{proposal.permission.modelRecipient}；允许披露：
@@ -2264,8 +2278,11 @@ function App() {
                       <ul>
                         {proposal.permission.commands.map((command) => (
                           <li key={JSON.stringify(command)}>
-                            {JSON.stringify([command.executable, ...command.args])}（工作目录：
-                            {command.cwd}）
+                            <code className="path-literal">
+                              {JSON.stringify([command.executable, ...command.args])}
+                            </code>
+                            （工作目录：
+                            <code className="path-literal">{JSON.stringify(command.cwd)}</code>）
                           </li>
                         ))}
                       </ul>
