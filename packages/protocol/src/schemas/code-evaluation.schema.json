@@ -140,7 +140,8 @@
         "reason": { "$ref": "#/$defs/text" },
         "kind": { "enum": ["author", "evidence", "coverage"] },
         "read": {
-          "type": "object", "additionalProperties": false,
+          "type": "object",
+          "additionalProperties": false,
           "required": ["path", "side", "startLine", "endLine"],
           "properties": {
             "path": { "type": "string", "minLength": 1, "maxLength": 1024 },
@@ -262,7 +263,8 @@
       }
     },
     "recovery": {
-      "type": "object", "additionalProperties": false,
+      "type": "object",
+      "additionalProperties": false,
       "required": ["pendingId", "formalInputIdentity", "planIdentity", "sourceIdentity", "item"],
       "properties": {
         "pendingId": { "$ref": "#/$defs/id" },
@@ -273,7 +275,8 @@
         "requestIdentity": { "$ref": "#/$defs/identity" },
         "responseIdentity": { "$ref": "#/$defs/identity" },
         "observation": {
-          "type": "object", "additionalProperties": false,
+          "type": "object",
+          "additionalProperties": false,
           "required": ["interpretation", "startLine", "endLine", "quote"],
           "properties": {
             "interpretation": { "type": "string", "minLength": 1, "maxLength": 1200 },
