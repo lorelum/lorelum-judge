@@ -1,13 +1,13 @@
 import { identityOf } from "@lorelum/judge-protocol";
 import {
   type ModelPort,
-  ModelPortError,
   type ModelRequest,
   type ModelResponse,
   validateGenerationConfig,
 } from "@lorelum/judge-runtime";
 
-import { completionText, InvalidCompletionBody } from "./body.js";
+import { completionText } from "./body.js";
+import { ProviderReplyError, ProviderTransportError } from "./errors.js";
 import {
   type ProviderRateLimit,
   rateLimitReason,
@@ -18,6 +18,13 @@ import {
 import { readEventStream } from "./sse.js";
 import { isRecord } from "./type-guards.js";
 
+export {
+  type ProviderErrorCode,
+  type ProviderNetworkReason,
+  ProviderReplyError,
+  type ProviderResponseReason,
+  ProviderTransportError,
+} from "./errors.js";
 export type { ProviderRateLimit } from "./rate-limit.js";
 export { requestId as readProviderRequestId } from "./rate-limit.js";
 
@@ -25,37 +32,6 @@ export const OPENAI_CHAT_COMPLETIONS_PROTOCOL = "openai.chat-completions/v1";
 export const PROVIDER_LABEL = "openai-compatible";
 export const PROVIDER_ADAPTER_VERSION = "1";
 export const DEEPSEEK_THINKING_DISABLED_ADAPTER_VERSION = `${PROVIDER_ADAPTER_VERSION}/deepseek-thinking-disabled`;
-
-export type ProviderErrorCode =
-  | "unsupported_config"
-  | "invalid_endpoint"
-  | "http_error"
-  | "upstream_error"
-  | "timeout"
-  | "cancelled"
-  | "network_error"
-  | "empty_response"
-  | "invalid_response";
-
-/**
- * A transport failure with a safe, whitelisted description. Never includes raw
- * response bodies, credentials, arbitrary headers, or the raw endpoint.
- */
-export class ProviderTransportError extends ModelPortError {
-  declare readonly code: ProviderErrorCode;
-  readonly rateLimit?: ProviderRateLimit;
-
-  constructor(
-    code: ProviderErrorCode,
-    message: string,
-    httpStatus?: number,
-    rateLimit?: ProviderRateLimit,
-  ) {
-    super(code, message, httpStatus);
-    this.name = "ProviderTransportError";
-    if (rateLimit !== undefined) this.rateLimit = rateLimit;
-  }
-}
 
 const upstreamCodes: Record<string, true> = {
   "429": true,
@@ -224,28 +200,20 @@ function readResponse(
 ): ResponseFacts {
   const { status } = response;
   if (!isRecord(payload)) {
-    throw new ProviderTransportError("invalid_response", "response is not a JSON object", status);
+    throw ProviderReplyError.invalid("non_object", status);
   }
   if (payload.error != null) throw new ProviderUpstreamError(response, payload, apiKey);
   const choices = payload.choices;
   if (!Array.isArray(choices) || choices.length === 0) {
-    throw new ProviderTransportError("invalid_response", "response has no choices", status);
+    throw ProviderReplyError.invalid("no_choices", status);
   }
   const first: unknown = choices[0];
   if (!isRecord(first)) {
-    throw new ProviderTransportError(
-      "invalid_response",
-      "the first choice is not an object",
-      status,
-    );
+    throw ProviderReplyError.invalid("invalid_choice", status);
   }
   const message = first.message;
   if (!isRecord(message) || typeof message.content !== "string") {
-    throw new ProviderTransportError(
-      "invalid_response",
-      "the response contains no text content",
-      status,
-    );
+    throw ProviderReplyError.invalid("no_text_content", status);
   }
   return responseFacts(message.content, status, payload, first.finish_reason);
 }
@@ -313,8 +281,6 @@ async function readStreamingResponse(
   apiKey: string | undefined,
   onFirstText: (() => void) | undefined,
 ): Promise<ResponseFacts> {
-  const invalid = (reason = "invalid chat completion stream") =>
-    new ProviderTransportError("invalid_response", reason, response.status);
   const metadata: Record<string, unknown> = {};
   const content: string[] = [];
   let finishReason: string | undefined;
@@ -324,7 +290,8 @@ async function readStreamingResponse(
     if (event === "error" && data.length > 8192)
       throw new ProviderUpstreamError(response, undefined, apiKey);
     if (event !== "error" && data === "[DONE]") {
-      if (finishReason === undefined) throw invalid("no finished choice before DONE");
+      if (finishReason === undefined)
+        throw ProviderReplyError.invalid("unfinished_choice", response.status);
       return responseFacts(content.join(""), response.status, metadata, finishReason);
     }
     let chunk: unknown;
@@ -332,51 +299,51 @@ async function readStreamingResponse(
       chunk = JSON.parse(data);
     } catch {
       if (event === "error") throw new ProviderUpstreamError(response, undefined, apiKey);
-      throw invalid("invalid JSON event");
+      throw ProviderReplyError.invalid("invalid_json_event", response.status);
     }
     if (event === "error" || (isRecord(chunk) && chunk.error != null))
       throw new ProviderUpstreamError(response, chunk, apiKey);
-    if (!isRecord(chunk) || !Array.isArray(chunk.choices)) throw invalid();
+    if (!isRecord(chunk)) throw ProviderReplyError.invalid("invalid_stream", response.status);
+    if (!Array.isArray(chunk.choices))
+      throw ProviderReplyError.invalid("missing_stream_choices", response.status);
     for (const key of ["id", "model"] as const) {
       const value = chunk[key];
       if (typeof value !== "string" || !value) continue;
       if (metadata[key] !== undefined && metadata[key] !== value)
-        throw invalid("mismatched stream metadata");
+        throw ProviderReplyError.invalid("mismatched_chunk", response.status);
       metadata[key] = value;
     }
     if (isRecord(chunk.usage)) metadata.usage = chunk.usage;
     // Providers may send separate metadata chunks (e.g. final usage) without choices.
     if (chunk.choices.length === 0) continue;
     const choice: unknown = chunk.choices[0];
-    if (
-      chunk.choices.length !== 1 ||
-      !isRecord(choice) ||
-      (choice.index !== undefined && choice.index !== 0) ||
-      finishReason !== undefined
-    ) {
-      throw invalid();
-    }
+    if (chunk.choices.length !== 1)
+      throw ProviderReplyError.invalid("multiple_stream_choices", response.status);
+    if (!isRecord(choice))
+      throw ProviderReplyError.invalid("invalid_stream_choice", response.status);
+    if (choice.index !== undefined && choice.index !== 0)
+      throw ProviderReplyError.invalid("unexpected_choice_index", response.status);
+    if (finishReason !== undefined)
+      throw ProviderReplyError.invalid("choice_after_finish", response.status);
     if (choice.finish_reason != null) {
-      if (typeof choice.finish_reason !== "string" || !choice.finish_reason) throw invalid();
+      if (typeof choice.finish_reason !== "string" || !choice.finish_reason)
+        throw ProviderReplyError.invalid("invalid_finish_reason", response.status);
       finishReason = choice.finish_reason;
     }
     const delta = choice.delta;
     if (delta == null && finishReason !== undefined) continue;
-    if (!isRecord(delta)) throw invalid();
+    if (!isRecord(delta)) throw ProviderReplyError.invalid("invalid_delta", response.status);
     // Never use reasoning_content, reasoning, or any other private provider field.
     if (delta.content != null) {
-      if (typeof delta.content !== "string") throw invalid();
+      if (typeof delta.content !== "string")
+        throw ProviderReplyError.invalid("invalid_delta_content", response.status);
       if (delta.content) {
         if (content.length === 0) onFirstText?.();
         content.push(delta.content);
       }
     }
   }
-  throw new ProviderTransportError(
-    "network_error",
-    "the model stream ended before its completion marker",
-    response.status,
-  );
+  throw ProviderReplyError.network("premature_eof", response.status);
 }
 
 /**
@@ -443,17 +410,14 @@ export function createOpenAiCompatibleModel(config: OpenAiCompatibleConfig): Mod
             body: JSON.stringify(body),
             signal: controller.signal,
           });
-        } catch {
+        } catch (error) {
           if (timedOut) {
             throw new ProviderTransportError("timeout", "the model request timed out");
           }
           if (request.signal.aborted) {
             throw new ProviderTransportError("cancelled", "the request was cancelled");
           }
-          throw new ProviderTransportError(
-            "network_error",
-            "the model endpoint could not be reached",
-          );
+          throw ProviderReplyError.network("endpoint_unreachable", undefined, error);
         }
 
         if (!response.ok) {
@@ -506,7 +470,13 @@ export function createOpenAiCompatibleModel(config: OpenAiCompatibleConfig): Mod
             );
           } else {
             for await (const chunk of chunks) text += chunk;
-            facts = readResponse(JSON.parse(text), response, config.apiKey);
+            let payload: unknown;
+            try {
+              payload = JSON.parse(text);
+            } catch {
+              throw ProviderReplyError.invalid("invalid_json", response.status);
+            }
+            facts = readResponse(payload, response, config.apiKey);
           }
           controller.signal.throwIfAborted();
           if (!streamingResponse) config.onFirstText?.();
@@ -526,20 +496,7 @@ export function createOpenAiCompatibleModel(config: OpenAiCompatibleConfig): Mod
             );
           }
           if (error instanceof ProviderTransportError) throw error;
-          if (error instanceof InvalidCompletionBody)
-            throw new ProviderTransportError("invalid_response", error.message, response.status);
-          if (streamingResponse) {
-            throw new ProviderTransportError(
-              "network_error",
-              "the model stream could not be read",
-              response.status,
-            );
-          }
-          throw new ProviderTransportError(
-            "invalid_response",
-            "the model endpoint did not return JSON",
-            response.status,
-          );
+          throw ProviderReplyError.network("body_read_failed", response.status, error);
         } finally {
           await chunks.return();
         }

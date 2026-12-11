@@ -281,7 +281,8 @@ test("abort cancels a pending body read; a broken stream returns no partial or r
         await started.promise;
         if (abort) stop.abort(privateReason);
         const failure = await result;
-        expect(failure).toMatchObject({ code: abort ? "cancelled" : "invalid_response" });
+        if (abort) expect(failure).toMatchObject({ code: "cancelled" });
+        else expect(failure).toMatchObject({ code: "network_error", reason: "body_read_failed" });
         expect(String(failure)).not.toContain(privateReason);
         expect(cancelled).toBe(abort);
         expect(source.locked).toBe(false);

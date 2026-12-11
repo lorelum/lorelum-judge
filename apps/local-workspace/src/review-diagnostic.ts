@@ -1,5 +1,10 @@
-import { concreteMaterialGaps, coverageDiagnostic } from "./reading-material-gaps.js";
-import { isReviewFailureCode, reviewFieldPath } from "./review-trace.js";
+import { modelFailureReasonMessage } from "./model-failure-reasons.js";
+import {
+  concreteMaterialGaps,
+  coverageDiagnostic,
+  failedRequestScope,
+} from "./reading-material-gaps.js";
+import { isReviewFailureCode, type ReviewTrace, reviewFieldPath } from "./review-trace.js";
 import { hasEvaluationMismatch } from "./review-validity.js";
 import type { AnalysisKind, AnalysisResult } from "./workspace-contract.js";
 
@@ -46,12 +51,63 @@ function transportDiagnostic({ code, message }: Issue): string | undefined {
   return `传输诊断：${detail}${stream}`;
 }
 
+/** Only explain a failed formal call belonging to this result. A preparation
+ * or suggestions call on the same turn is not evidence about its response. */
+export function formalTransportFailure(result: AnalysisResult, trace?: ReviewTrace) {
+  const call = trace?.calls.findLast((entry) => entry.stage === "formal");
+  const code = call?.failureCode;
+  if (
+    result.status !== "failed" ||
+    !call ||
+    (code !== "network_error" && code !== "invalid_response")
+  )
+    return;
+  if (!result.issues?.some((issue) => issue.code === code)) return;
+  const elapsed = (at: number) => `${((at - call.startedAt) / 1000).toFixed(1)} 秒`;
+  const facts = [];
+  if (call.headersAt !== undefined && call.httpStatus !== undefined)
+    facts.push(
+      `请求发出 ${elapsed(call.headersAt)} 后收到 HTTP ${call.httpStatus}${call.format ? `（${call.format}）` : ""}。`,
+    );
+  if (call.finishedAt !== undefined)
+    facts.push(
+      `总用时 ${elapsed(call.finishedAt)}，${code === "invalid_response" ? "读取或解析响应失败" : "传输失败"}；${call.firstTextAt === undefined ? "此前未记录到可显示的正文" : "已收到部分正文，但没有完整回复"}。`,
+    );
+  const reason = modelFailureReasonMessage(call.reason);
+  if (reason) facts.push(reason);
+  else if (code === "invalid_response")
+    facts.push("这条记录没有保留具体的读取或解析错误，不能根据耗时判定为超时。");
+  else if (
+    result.issues.some(
+      (issue) =>
+        issue.code === code &&
+        issue.message.includes("the model stream ended before its completion marker"),
+    )
+  )
+    facts.push("响应流在结束标记之前中断。");
+  if (!facts.length) return;
+  const support = [];
+  if (call.inputChars !== undefined)
+    support.push(`正式请求：${call.inputChars} 个消息字符（不是 token 数）。`);
+  if (call.requestId) support.push(`可用此请求 ID 核对服务商日志：${call.requestId}`);
+  return { summary: `正式评价：${facts.join("")}`, support };
+}
+
 /** Copyable host facts for this result only. Do not substitute the latest review or raw attempt. */
-export function reviewDiagnostic(kind: AnalysisKind, result: AnalysisResult): string {
+export function reviewDiagnostic(
+  kind: AnalysisKind,
+  result: AnalysisResult,
+  trace?: ReviewTrace,
+): string {
   const report = result.report;
   const evaluation = report && "source" in report ? report : null;
   const details = new Set<string>();
   const codes = new Set<string>();
+  const formal = kind === "evaluation" ? formalTransportFailure(result, trace) : undefined;
+  if (formal) {
+    details.add(formal.summary);
+    for (const fact of formal.support) details.add(fact);
+  }
   let collectionLimited = false;
   const add = (issue: Issue) => {
     if (Object.hasOwn(collectionLimits, issue.code)) {
@@ -66,12 +122,18 @@ export function reviewDiagnostic(kind: AnalysisKind, result: AnalysisResult): st
     const field = fieldDiagnostic(issue);
     if (field) details.add(field);
     const transport = transportDiagnostic(issue);
-    if (transport) details.add(transport);
+    if (transport && !formal) details.add(transport);
   };
   for (const issue of result.issues ?? []) add(issue);
   for (const issue of evaluation?.issues ?? []) add(issue);
   if (report && "gaps" in report) for (const issue of report.gaps) add(issue);
   for (const [index, attempt] of evaluation?.execution?.attempts.entries() ?? []) {
+    if (!formal && attempt.failure?.code === "invalid_response") {
+      const status = attempt.failure.httpStatus;
+      details.add(
+        `正式评价：响应读取或解析失败${status === undefined ? "" : `（HTTP ${status}）`}。此报告未附可核对的传输细节。`,
+      );
+    }
     for (const issue of attempt.issues ?? []) add(issue);
     if (!attempt.startedAt || !attempt.finishedAt) continue;
     const ms = Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt);
@@ -79,7 +141,13 @@ export function reviewDiagnostic(kind: AnalysisKind, result: AnalysisResult): st
       details.add(`第 ${index + 1} 次正式评价：${(ms / 1000).toFixed(1)} 秒（${attempt.status}）`);
   }
   if (kind === "evaluation") {
-    if (result.changeCoverage) details.add(coverageDiagnostic(result.changeCoverage));
+    const request = evaluation && failedRequestScope(evaluation);
+    if (request?.coverage) {
+      const { total, acquired, visible } = request.coverage;
+      details.add(
+        `固定 PR 共 ${total} 个变更文件；完整采集 ${acquired} 个，宿主正式请求完整纳入 ${visible} 个。请求记录不能证明模型已处理这些文件。`,
+      );
+    } else if (result.changeCoverage) details.add(coverageDiagnostic(result.changeCoverage));
     if (hasEvaluationMismatch(evaluation, result.issues)) {
       const retained = !report && !result.text ? result.observations?.length : 0;
       details.add(
@@ -89,7 +157,10 @@ export function reviewDiagnostic(kind: AnalysisKind, result: AnalysisResult): st
       );
     }
     // materialGaps is the host's saved acquisition/projection record, not a model limitation.
-    const scope = result.materialGaps ?? (evaluation && concreteMaterialGaps(evaluation));
+    const scope =
+      request?.materialGaps ??
+      result.materialGaps ??
+      (evaluation && concreteMaterialGaps(evaluation));
     if (scope) details.add(scope);
     else if (collectionLimited)
       details.add("本轮记录未指出具体文件或行段的展示缺口，不能从采集上限倒推出缺失位置。");

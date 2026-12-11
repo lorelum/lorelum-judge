@@ -4,6 +4,7 @@ import {
   DEEPSEEK_THINKING_DISABLED_ADAPTER_VERSION,
   PROVIDER_ADAPTER_VERSION,
 } from "@lorelum/provider-openai-compatible";
+import { reviewDiagnostic } from "../src/review-diagnostic.js";
 import type { ReviewTrace } from "../src/review-trace.js";
 import { SessionRouter } from "../src/session.js";
 import { decodeWorkspaceCommand } from "../src/workspace-actions.js";
@@ -17,6 +18,7 @@ test.each([
   { failure: "stream-error", model: flashModel, requested: "fast", effective: "fast" },
   { failure: "after-first-text", model: flashModel, requested: "fast", effective: "fast" },
   { failure: "malformed", model: flashModel, requested: "fast", effective: "fast" },
+  { failure: "oversized-stream", model: flashModel, requested: "standard", effective: "standard" },
   { failure: "empty", model: flashModel, requested: "fast", effective: "fast" },
   {
     failure: "network",
@@ -86,6 +88,10 @@ test.each([
             if (failure === "malformed")
               return new Response("data: {private upstream explanation\n\n", {
                 headers: { "content-type": "text/event-stream" },
+              });
+            if (failure === "oversized-stream")
+              return new Response(new Uint8Array(4 * 1024 * 1024 + 1), {
+                headers: { "content-type": "text/event-stream", "x-request-id": "req_ab12" },
               });
             if (failure === "empty")
               return Response.json({ choices: [{ message: { content: "" } }] });
@@ -259,6 +265,16 @@ test.each([
         expect(message).toContain("HTTP 200");
         expect(message).toContain("无法解析的 JSON 事件");
         expect(JSON.stringify(failed)).not.toContain("private upstream explanation");
+      }
+      if (failure === "oversized-stream") {
+        const diagnostic = reviewDiagnostic("evaluation", original.evaluation!, trace);
+        expect(formal.failureCode).toBe("invalid_response");
+        expect(formal.reason).toBe("response_byte_limit");
+        expect(formal.firstTextAt).toBeUndefined();
+        expect(original.evaluation?.issues?.[0]?.message).toContain("4 MiB");
+        for (const fact of ["HTTP 200", "4 MiB", "未记录到可显示的正文", "req_ab12"])
+          expect(diagnostic).toContain(fact);
+        expect(diagnostic).not.toMatch(/没有保留|没有记录更具体/);
       }
       if (failure === "429") {
         expect(original).toMatchObject({

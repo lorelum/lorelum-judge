@@ -5,7 +5,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { readEvaluation } from "./evaluation-reading.js";
 import { staticReviewFooter } from "./reading-material-gaps.js";
 import { readObservations } from "./reading-observations.js";
-import { reviewDiagnostic } from "./review-diagnostic.js";
+import { formalTransportFailure, reviewDiagnostic } from "./review-diagnostic.js";
 import { readReviewInput } from "./review-input.js";
 import { hasEvaluationMismatch, invalidEvaluationMessage } from "./review-validity.js";
 import { CopyReportText, ReportDetails, TurnActivity, TurnDiagnostic } from "./turn-details.js";
@@ -38,6 +38,7 @@ function readAnalysis(
   kind: AnalysisKind,
   result: AnalysisResult,
   progress: ReviewTurn["progress"],
+  trace: ReviewTurn["trace"],
 ): { summary: string; details?: string; hideReport?: boolean } {
   const report = kind === "evaluation" ? (result.report as CodeEvaluationReport | null) : null;
   if (kind === "evaluation" && hasEvaluationMismatch(report, result.issues))
@@ -69,7 +70,7 @@ function readAnalysis(
         context.push("本轮已有 GitHub 请求，尚未调用模型。");
       const reason =
         result.status === "cancelled" ? "审查已停止，未能得出结论。" : "这次审查未能得出结论。";
-      const detail = issues.at(-1);
+      const detail = formalTransportFailure(result, trace)?.summary ?? issues.at(-1);
       if (detail) context.push(detail);
       else if (lastError?.httpStatus !== undefined)
         context.push(
@@ -127,18 +128,20 @@ function AnalysisReply({
   kind,
   result,
   progress,
+  trace,
   savedPullHead,
 }: {
   kind: AnalysisKind;
   result: AnalysisResult;
   progress: ReviewTurn["progress"];
+  trace: ReviewTurn["trace"];
   savedPullHead?: string | undefined;
 }) {
   const {
     summary: reading,
     details,
     hideReport,
-  } = useMemo(() => readAnalysis(kind, result, progress), [kind, result, progress]);
+  } = useMemo(() => readAnalysis(kind, result, progress, trace), [kind, result, progress, trace]);
   const summary = [
     reading,
     savedPullHead && !(kind === "evaluation" && result.report?.result)
@@ -236,6 +239,7 @@ export function ReviewResults({
               kind={kind}
               result={result}
               progress={turn.progress}
+              trace={turn.trace}
               savedPullHead={turn.savedPullHead}
             />
             {kind === "evaluation" && turn.canRetryFormal && (
@@ -252,7 +256,7 @@ export function ReviewResults({
             {result.status !== "completed" && (
               <ReportDetails
                 title="查看诊断"
-                text={() => reviewDiagnostic(kind, result)}
+                text={() => reviewDiagnostic(kind, result, turn.trace)}
                 copyLabel="复制诊断"
               />
             )}

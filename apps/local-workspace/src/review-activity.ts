@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { isModelPortError, type ModelPort, type ModelRequest } from "@lorelum/judge-runtime";
-import { ProviderTransportError, ProviderUpstreamError } from "@lorelum/provider-openai-compatible";
+import {
+  ProviderReplyError,
+  ProviderTransportError,
+  ProviderUpstreamError,
+} from "@lorelum/provider-openai-compatible";
 import { observeModelHttp } from "./model.js";
-import { responseIssues } from "./model-failure.js";
 import {
   MAX_REVIEW_TRACE_CALLS,
   type ReviewTrace,
@@ -219,10 +222,7 @@ export class ReviewActivity {
           this.#requestId(call, diagnostic?.requestId);
           if (error instanceof ProviderUpstreamError && error.upstreamCode)
             call.upstreamCode = error.upstreamCode;
-          if (code === "invalid_response") {
-            const reason = responseIssues[error.message]?.[0];
-            if (reason) call.reason = reason;
-          }
+          if (error instanceof ProviderReplyError) call.reason = error.reason;
         }
       }
       throw error;

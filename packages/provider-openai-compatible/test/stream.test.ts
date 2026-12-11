@@ -164,7 +164,11 @@ describe("opt-in Chat Completions SSE", () => {
       });
       const result = transport(body, undefined, 1).provider.generate(request);
       if (overflow)
-        await expect(result).rejects.toMatchObject({ code: "invalid_response", httpStatus: 200 });
+        await expect(result).rejects.toMatchObject({
+          code: "invalid_response",
+          reason: "response_byte_limit",
+          httpStatus: 200,
+        });
       else await expect(result).resolves.toMatchObject({ kind: "message", content: "好" });
       expect(cancelled).toBe(true);
       expect(body.locked).toBe(false);
@@ -189,6 +193,7 @@ describe("opt-in Chat Completions SSE", () => {
     const { provider } = transport(body, undefined, 4 * 1024 * 1024 + 1);
     await expect(provider.generate(request)).rejects.toMatchObject({
       code: "invalid_response",
+      reason: "advertised_byte_limit",
       httpStatus: 200,
     });
     expect(pulls).toBe(0);
@@ -205,6 +210,7 @@ describe("opt-in Chat Completions SSE", () => {
     });
     await expect(transport(body).provider.generate(request)).rejects.toMatchObject({
       code: "invalid_response",
+      reason: "invalid_utf8",
       httpStatus: 200,
     });
   });

@@ -5,7 +5,11 @@ import {
   type EvidenceItem,
   projectVisibleCodeSource,
 } from "@lorelum/judge-protocol";
-import { changeCoverage, concreteMaterialGaps } from "../src/reading-material-gaps.js";
+import {
+  changeCoverage,
+  concreteMaterialGaps,
+  failedRequestScope,
+} from "../src/reading-material-gaps.js";
 
 function file(id: string, path: string, overrides: Partial<CodeSourceItem> = {}): CodeSourceItem {
   return {
@@ -241,6 +245,132 @@ test("whole-PR coverage counts a modified path only when both fixed sides reach 
   expect(changeCoverage(record)).toEqual({ total: 4, acquired: 3, visible: 3 });
 });
 
+const llmMethod = () => ({
+  kind: "llm" as const,
+  provider: { protocol: "test", adapterVersion: "1" },
+  endpointIdentity: "endpoint",
+  model: { provider: "test", name: "test" },
+  decoding: {},
+  promptIdentity: "prompt",
+  compilerVersion: "lorelum.judge.review-compiler/v2",
+  renderVersion: "lorelum.judge.prompt-render/v2",
+  parserVersion: "lorelum.judge.review-parser/v2",
+  runtime: { name: "test", version: "1" },
+  repetitions: 1,
+});
+
+function failedRequest() {
+  const items = [
+    file("before", "modified.ts", { side: "old", version: "base" }),
+    file("after", "modified.ts"),
+    file("added", "added.ts"),
+  ];
+  const record = report(
+    items,
+    items.map((item) => projected(item.id, "rendered")),
+  );
+  record.status = "failed";
+  record.source.comparisons = [
+    {
+      kind: "pull:merge-base",
+      source: "PR",
+      base: "base",
+      mergeBase: "base",
+      head: "head",
+      addedPaths: ["added.ts"],
+      deletedPaths: [],
+      changedPathCount: 2,
+    },
+  ];
+  const execution = record.execution!;
+  execution.instrument.method = llmMethod();
+  const [attempt] = execution.attempts;
+  attempt.status = "failed";
+  attempt.failure = { category: "provider", code: "invalid_response", message: "invalid reply" };
+  attempt.llm = {
+    request: {
+      model: "test",
+      modelProvider: "test",
+      endpointIdentity: "endpoint",
+      parameters: {},
+      promptIdentity: "prompt",
+      messagesIdentity: "render",
+      renderIdentity: "render",
+    },
+    unknowns: ["response_metadata_missing"],
+  };
+  return record;
+}
+
+test("a failed model call records host input without gaining assessed coverage", () => {
+  const record = failedRequest();
+  expect(failedRequestScope(record)).toEqual({
+    coverage: { total: 2, acquired: 2, visible: 2 },
+    materialGaps: "",
+  });
+  expect(concreteMaterialGaps(record)).toBe("");
+  expect(changeCoverage(record)).toEqual({ total: 2, acquired: 2, visible: 0 });
+});
+
+test("an empty changed file counts only when its empty projection was included", () => {
+  const record = failedRequest();
+  record.source.items[2] = file("added", "added.ts", { text: "", endLine: 0 });
+  const render = record.execution!.attempts[0].evidenceBundle!.items[2]!.render!;
+  render.originalLength = render.renderedLength = 0;
+  expect(failedRequestScope(record)?.coverage?.visible).toBe(2);
+  render.state = "withheld";
+  expect(failedRequestScope(record)?.coverage?.visible).toBe(1);
+});
+
+test("failed request diagnostics retain missing sides, selected-line limits and acquisition gaps", () => {
+  const record = failedRequest();
+  const pin = record.source.comparisons[0]!;
+  pin.changedPathCount = 3;
+  pin.addedPaths!.push("missing.ts");
+  record.source.omitted = ["missing.ts"];
+  record.execution!.shownLines = { before: [1, 2] };
+  const scope = failedRequestScope(record)!;
+  expect(scope.coverage).toEqual({ total: 3, acquired: 2, visible: 1 });
+  expect(scope.materialGaps).toContain("modified.ts（修改前）：第 3–5 行未完整展示");
+  expect(scope.materialGaps).toContain("未取得 missing.ts（修改后）");
+  expect(scope.materialGaps).not.toContain("无展示范围记录");
+});
+
+test("a prepared bundle cannot establish that a matching request was made", () => {
+  const record = failedRequest();
+  const [attempt] = record.execution!.attempts;
+  attempt.failure!.code = "unsupported_config";
+  expect(failedRequestScope(record)).toBeUndefined();
+  attempt.failure!.code = "invalid_response";
+  attempt.llm!.request.messagesIdentity = "different";
+  expect(failedRequestScope(record)).toBeUndefined();
+  delete attempt.llm;
+  expect(failedRequestScope(record)).toBeUndefined();
+  expect(concreteMaterialGaps(record)).toContain("无展示范围记录");
+});
+
+test("a failed repeat's rendered sides cannot fill the usable repeat's withheld evidence", () => {
+  const record = failedRequest();
+  const execution = record.execution!;
+  execution.plannedCount = 2;
+  execution.attempts.push({
+    id: "second",
+    index: 1,
+    status: "partial",
+    evidenceBundle: {
+      schema: "lorelum.judge.evidence-bundle/v1",
+      items: [
+        projected("before", "withheld"),
+        projected("after", "rendered"),
+        projected("added", "rendered"),
+      ],
+    },
+  });
+  expect(failedRequestScope(record)).toBeUndefined();
+  expect(changeCoverage(record)).toEqual({ total: 2, acquired: 2, visible: 1 });
+  expect(concreteMaterialGaps(record)).toContain("modified.ts（修改前）：第 1–5 行未完整展示");
+});
+
 test("the host replays the instrument's actual prefix and intersects it with selected lines", () => {
   const entry = projected("consumer", "truncated");
   const render = entry.render!;
@@ -259,19 +389,7 @@ test("the host replays the instrument's actual prefix and intersects it with sel
   expect(read()).toContain("第 1、3–4 行未完整展示");
   delete exec.shownLines;
 
-  exec.instrument.method = {
-    kind: "llm",
-    provider: { protocol: "test", adapterVersion: "1" },
-    endpointIdentity: "endpoint",
-    model: { provider: "test", name: "test" },
-    decoding: {},
-    promptIdentity: "prompt",
-    compilerVersion: "lorelum.judge.review-compiler/v2",
-    renderVersion: "lorelum.judge.prompt-render/v2",
-    parserVersion: "lorelum.judge.review-parser/v2",
-    runtime: { name: "test", version: "1" },
-    repetitions: 1,
-  };
+  exec.instrument.method = llmMethod();
   // The same text has a different original length in escaped mode. A stale
   // length, unknown renderer or unbound snapshot cannot establish a boundary.
   expect(read()).toContain("未记录完整行边界");

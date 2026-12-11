@@ -1,3 +1,5 @@
+import { modelFailureReasonMessage } from "./model-failure-reasons.js";
+
 export interface ReviewTraceCall {
   readonly stage: "preparation" | "formal" | "suggestions";
   readonly startedAt: number;
@@ -40,11 +42,6 @@ export const reviewFieldPath =
   /^\$(?:\.(?:schema|result|summary|problems|pending|followUps|verdicts|id|text|criterionId|criterionIds|problemIds|evidenceIds|verdict|rationale|title|severity|condition|impact|locations|attribution|itemId|startLine|endLine|question|reason|reference|outcome|execution|attempts|rawResult|suggestions|omissions|read|kind|path|side)|\[(?:0|[1-9]\d{0,5})\]){0,12}$/;
 const failures = new Set(
   `unsupported_config invalid_endpoint http_error upstream_error timeout cancelled network_error empty_response invalid_response github_pr_unavailable sources_failed source_changed source_identity_conflict preparation_failed evaluation_failed unsupported_requirement review_failed truncated_response unsupported_response_kind malformed_json duplicate_key invalid_input invalid_output invalid_wrapper invalid_shape no_valid_verdict model_failed prompt_invalid missing_evidence incomplete_material version_mismatch invisible_location uncovered missing_follow_up unknown_follow_up schema report_mismatch anchor_mismatch duplicate_criterion duplicate_primary_evidence criterion_mismatch verdict_not_allowed verdict_without_evidence evidence_not_declared duplicate_evidence invalid_criterion missing_verdict duplicate_verdict unknown_criterion identity_mismatch evidence_item_invalid duplicate_evidence_item evidence_not_in_bundle verdict_unsupported invalid_applicability not_applicable invalid_entry credential_disclosure_refused github_network_error github_visibility github_repository_mismatch github_unreadable_metadata UNKNOWN_CERTIFICATE_VERIFICATION_ERROR UNABLE_TO_VERIFY_LEAF_SIGNATURE CERT_HAS_EXPIRED ECONNRESET ETIMEDOUT ENOTFOUND EAI_AGAIN ECONNREFUSED`.split(
-    " ",
-  ),
-);
-const reasons = new Set(
-  `requests tokens quota concurrency capacity unexpected_format invalid_json_event unfinished_choice invalid_stream mismatched_chunk non_object invalid_choice invalid_json no_choices no_text_content`.split(
     " ",
   ),
 );
@@ -113,7 +110,7 @@ export function sanitizeReviewTrace(value: unknown): ReviewTrace | undefined {
     )
       call.finishReason = source.finishReason;
     if (isReviewFailureCode(source.failureCode)) call.failureCode = source.failureCode;
-    if (typeof source.reason === "string" && reasons.has(source.reason))
+    if (typeof source.reason === "string" && modelFailureReasonMessage(source.reason))
       call.reason = source.reason;
     if (typeof source.upstreamCode === "string" && upstreamCodes.has(source.upstreamCode))
       call.upstreamCode = source.upstreamCode;

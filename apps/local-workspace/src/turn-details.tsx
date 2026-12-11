@@ -1,6 +1,7 @@
 import type { CodeEvaluationReport } from "@lorelum/judge-protocol";
 import { Button } from "@lorelum/lumen-ui/components/button";
 import { useState } from "react";
+import { modelFailureReasonMessage } from "./model-failure-reasons.js";
 import type { ReviewTrace } from "./review-trace.js";
 import type { ReviewProgress } from "./workspace-contract.js";
 
@@ -109,7 +110,7 @@ function traceText(trace: ReviewTrace, report?: CodeEvaluationReport | null): st
       `调用结束：${time(call.finishedAt)}`,
     );
     if (call.failureCode) rows.push(`调用错误类型：${call.failureCode}`);
-    if (call.reason) rows.push(`原因：${call.reason}`);
+    if (call.reason) rows.push(`原因：${modelFailureReasonMessage(call.reason) ?? call.reason}`);
     if (call.upstreamCode) rows.push(`上游错误码：${call.upstreamCode}`);
     if (call.inputChars !== undefined) rows.push(`请求消息：${call.inputChars} 字符`);
     if (call.finishReason) rows.push(`模型结束原因：${call.finishReason}`);

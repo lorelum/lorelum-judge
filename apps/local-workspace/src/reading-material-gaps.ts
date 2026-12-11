@@ -23,6 +23,7 @@ type Revision = {
   last: number;
   whole: boolean;
   recorded: boolean;
+  presented: boolean;
   truncated: boolean;
   shown: Range[];
   possible: Range[];
@@ -49,6 +50,66 @@ function lineList(ranges: Range[]): string {
 const sideLabels = { old: "修改前", new: "修改后", current: "当前" } as const;
 
 type ProjectLines = typeof projectVisibleCodeSource;
+
+type Attempt = NonNullable<CodeEvaluationReport["execution"]>["attempts"][number];
+
+// These failures occur during transport or while reading the submitted request's
+// response. Do not treat an arbitrary adapter error as proof of submission.
+const requestFailureCodes: Record<string, true> = {
+  network_error: true,
+  timeout: true,
+  http_error: true,
+  upstream_error: true,
+  invalid_response: true,
+  empty_response: true,
+  unsupported_response_kind: true,
+  truncated_response: true,
+  malformed_json: true,
+  duplicate_key: true,
+  invalid_wrapper: true,
+  invalid_shape: true,
+  invalid_input: true,
+};
+
+// A rendered bundle alone describes preparation, not a request. Bind it to the
+// failed model call; never merge its projection into the evidence of a usable repeat.
+function failedRequestAttempt(report: CodeEvaluationReport): Attempt | undefined {
+  const execution = report.execution;
+  if (
+    report.status !== "failed" ||
+    report.result ||
+    !execution ||
+    execution.sourceIdentity !== report.sourceIdentity ||
+    execution.plannedCount !== 1 ||
+    execution.attempts.length !== 1
+  )
+    return;
+  const [attempt] = execution.attempts;
+  const method = execution.instrument.method;
+  const request = attempt.llm?.request;
+  if (
+    attempt.status !== "failed" ||
+    !attempt.evidenceBundle?.items.length ||
+    method.kind !== "llm" ||
+    !request?.renderIdentity ||
+    request.renderIdentity !== request.messagesIdentity ||
+    request.promptIdentity !== method.promptIdentity ||
+    request.endpointIdentity !== method.endpointIdentity ||
+    request.modelProvider !== method.model.provider ||
+    request.model !== method.model.name
+  )
+    return;
+  const failure = attempt.failure;
+  // Endpoint/configuration checks can fail locally after request facts exist.
+  // Count a request handed to transport, not a local rejection of its construction.
+  if (
+    attempt.llm?.response ||
+    attempt.rawResult !== undefined ||
+    (failure?.category === "provider" &&
+      (failure.httpStatus !== undefined || Object.hasOwn(requestFailureCodes, failure.code)))
+  )
+    return attempt;
+}
 
 // Repetitions share one input. Replay the longest recorded prefix only when
 // every truncation agrees on the original length and that length matches the source.
@@ -99,7 +160,7 @@ function addShown(
 function recordedRevisions(
   report: CodeEvaluationReport,
   project?: ProjectLines,
-  includeRecovery = true,
+  scope: "review" | "formal" | Attempt = "review",
 ) {
   const { source, execution, evidenceRecovery: recovery } = report;
   const method = execution?.instrument.method;
@@ -123,10 +184,11 @@ function recordedRevisions(
       mode = "plain";
   }
   const manifests = new Map<string, EvidenceItem[]>();
-  let usableAttempts = 0;
+  let attemptCount = 0;
   for (const attempt of execution?.attempts ?? []) {
-    if (attempt.status !== "partial" && attempt.status !== "completed") continue;
-    usableAttempts++;
+    if (attempt !== scope && attempt.status !== "partial" && attempt.status !== "completed")
+      continue;
+    attemptCount++;
     for (const entry of attempt.evidenceBundle?.items ?? []) {
       const entries = manifests.get(entry.id);
       if (entries) entries.push(entry);
@@ -145,6 +207,7 @@ function recordedRevisions(
         last: 0,
         whole: false,
         recorded: false,
+        presented: false,
         truncated: false,
         shown: [],
         possible: [],
@@ -180,7 +243,7 @@ function recordedRevisions(
       !known &&
       (!entries
         ? !supplemental || !!recovery?.requestIdentity
-        : entries.length < usableAttempts ||
+        : entries.length < attemptCount ||
           (truncated && !prefix) ||
           entries.some(
             (entry) =>
@@ -188,11 +251,14 @@ function recordedRevisions(
           ));
     rev.recorded ||= !!entries || received || !!allowed;
     rev.truncated ||= truncated && !prefix;
-    if (known || prefix) addShown(rev.shown, item, allowed, prefix);
+    if (known || prefix) {
+      rev.presented = true;
+      addShown(rev.shown, item, allowed, prefix);
+    }
     if (uncertain) addShown(rev.possible, item, allowed);
   };
   for (const item of source.items) add(item);
-  if (includeRecovery && recovery) add(recovery.item, true);
+  if (scope === "review" && recovery) add(recovery.item, true);
   return byPath;
 }
 
@@ -226,6 +292,10 @@ export function staticReviewFooter(coverage?: ChangeCoverage | string): string {
 /** Count paths, not blobs, repetitions, or model-selected fragments. A modified
  * path needs both pinned versions; a supplemental model is not the formal review. */
 export function changeCoverage(report: CodeEvaluationReport): ChangeCoverage | undefined {
+  return pathCoverage(report);
+}
+
+function pathCoverage(report: CodeEvaluationReport, revisions?: Map<string, Revision[]>) {
   const [pin] = report.source.comparisons;
   if (
     !pin ||
@@ -241,7 +311,7 @@ export function changeCoverage(report: CodeEvaluationReport): ChangeCoverage | u
   );
   const added = new Set(pin.addedPaths);
   const deleted = new Set(pin.deletedPaths);
-  const versions = recordedRevisions(report, undefined, false);
+  const versions = revisions ?? recordedRevisions(report, undefined, "formal");
   let acquired = 0,
     visible = 0;
   for (const path of targets) {
@@ -254,15 +324,33 @@ export function changeCoverage(report: CodeEvaluationReport): ChangeCoverage | u
     ];
     if (!required.length || !required.every((v) => v?.whole)) continue;
     acquired++;
-    if (required.every((v) => v?.shown.length && !missing(v.shown, v.last).length)) visible++;
+    // A rendered empty revision has no line interval, unlike a withheld one.
+    if (required.every((v) => v?.presented && !missing(v.shown, v.last).length)) visible++;
   }
   return { total: pin.changedPathCount, acquired, visible };
 }
 
+/** Display-only scope of the failed request, not evidence of endpoint processing
+ * or a substitute for the coverage of an assessed review. Recompute from the
+ * report so legacy display-only counters cannot turn a submitted manifest into zero. */
+export function failedRequestScope(report: CodeEvaluationReport, project?: ProjectLines) {
+  const attempt = failedRequestAttempt(report);
+  if (!attempt) return;
+  const revisions = recordedRevisions(report, project, attempt);
+  return {
+    coverage: pathCoverage(report, revisions),
+    materialGaps: describeGaps(report, revisions),
+  };
+}
+
 /** The recorded limits of the review, not a conclusion about code or a request to its author. */
 export function concreteMaterialGaps(report: CodeEvaluationReport, project?: ProjectLines): string {
+  const scope = failedRequestAttempt(report) ?? "review";
+  return describeGaps(report, recordedRevisions(report, project, scope));
+}
+
+function describeGaps(report: CodeEvaluationReport, byPath: Map<string, Revision[]>): string {
   const { source, execution, evidenceRecovery: recovery } = report;
-  const byPath = recordedRevisions(report, project);
 
   const omitted = new Set(source.omitted);
   const gaps: { path: string; text: string; rank: number }[] = [];

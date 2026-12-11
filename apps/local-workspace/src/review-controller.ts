@@ -38,7 +38,11 @@ import {
   retainsVerifiedSource,
   type SavedPublicPull,
 } from "./public-pull-source.js";
-import { changeCoverage, concreteMaterialGaps } from "./reading-material-gaps.js";
+import {
+  changeCoverage,
+  concreteMaterialGaps,
+  failedRequestScope,
+} from "./reading-material-gaps.js";
 import { assessedObservations } from "./reading-observations.js";
 import { ReviewActivity, restoredProgress } from "./review-activity.js";
 import { parsePullRequestUrl } from "./review-input.js";
@@ -739,7 +743,8 @@ export class ReviewController {
     if (this.#active !== phase) return;
     const epoch = this.#modelEpoch;
     let state = await settle(phase, work);
-    const coverage = state.report && changeCoverage(state.report);
+    const coverage =
+      state.report && (failedRequestScope(state.report)?.coverage ?? changeCoverage(state.report));
     const rejected = rejectedEvaluation(state);
     if (rejected) {
       const report = state.report;
