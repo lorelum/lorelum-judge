@@ -1,9 +1,9 @@
 import type { CodeEvaluationReport, CodeSuggestionReport } from "@lorelum/judge-protocol";
 import { Button } from "@lorelum/lumen-ui/components/button";
 import { Message } from "@lorelum/lumen-ui/pro/message";
-import { memo, useEffect, useMemo, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useState } from "react";
 import { readEvaluation } from "./evaluation-reading.js";
-import { staticReviewFooter } from "./reading-material-gaps.js";
+import { type ObservationBrief, observationText } from "./reading-observation-brief.js";
 import { readObservations } from "./reading-observations.js";
 import { formalTransportFailure, reviewDiagnostic } from "./review-diagnostic.js";
 import { readReviewInput } from "./review-input.js";
@@ -39,17 +39,22 @@ function readAnalysis(
   result: AnalysisResult,
   progress: ReviewTurn["progress"],
   trace: ReviewTurn["trace"],
-): { summary: string; details?: string; hideReport?: boolean } {
+): { summary: string | ObservationBrief; hideReport?: boolean } {
   const report = kind === "evaluation" ? (result.report as CodeEvaluationReport | null) : null;
   if (kind === "evaluation" && hasEvaluationMismatch(report, result.issues))
     return {
       hideReport: true,
       summary:
         !report && !result.text && result.observations?.length
-          ? readObservations(result.observations, result.issues, result.materialGaps)
+          ? readObservations(
+              result.observations,
+              result.issues,
+              result.materialGaps,
+              result.changeCoverage,
+            )
           : invalidEvaluationMessage,
     };
-  if (report?.result) return readEvaluation(report, result.changeCoverage);
+  if (report?.result) return { summary: readEvaluation(report, result.changeCoverage) };
   const issues = (result.issues ?? []).map((issue) => issue.message);
   const status = `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
   if (kind === "evaluation") {
@@ -102,29 +107,30 @@ function readAnalysis(
   return { summary: [status, ...[...new Set(issues)].slice(0, 3)].join("\n\n") };
 }
 
-// Style the reader's headings without parsing its prose as HTML or changing the copied text.
-const ActionBrief = memo(function ActionBrief({ text }: { text: string }) {
+const ActionBrief = memo(function ActionBrief({ reading }: { reading: ObservationBrief }) {
   return (
     <span className="action-brief">
-      {text.split("\n\n").map((block, index) => {
-        const lineEnd = block.indexOf("\n");
-        return (
-          // biome-ignore lint/suspicious/noArrayIndexKey: Immutable text runs have no component state.
-          <span key={index}>
-            {index > 0 && "\n\n"}
-            {lineEnd !== -1 ? (
-              <>
-                <strong>{block.slice(0, lineEnd)}</strong>
-                {block.slice(lineEnd)}
-              </>
-            ) : index === 0 ? (
-              <strong>{block}</strong>
-            ) : (
-              block
-            )}
-          </span>
-        );
-      })}
+      <span>
+        <strong>{reading.lead}</strong>
+      </span>
+      {reading.sections.map(({ heading, entries }) => (
+        <span key={heading}>
+          {"\n\n"}
+          <strong>{heading}</strong>
+          {entries.map((entry) => (
+            <Fragment key={entry}>
+              {"\n• "}
+              {entry}
+            </Fragment>
+          ))}
+        </span>
+      ))}
+      {reading.notes.map((note) => (
+        <Fragment key={note}>
+          {"\n\n"}
+          {note}
+        </Fragment>
+      ))}
     </span>
   );
 });
@@ -142,40 +148,37 @@ function AnalysisReply({
   trace: ReviewTurn["trace"];
   savedPullHead?: string | undefined;
 }) {
-  const {
-    summary: reading,
-    details,
-    hideReport,
-  } = useMemo(() => readAnalysis(kind, result, progress, trace), [kind, result, progress, trace]);
-  const summary = [
-    reading,
+  const { summary: reading, hideReport } = useMemo(
+    () => readAnalysis(kind, result, progress, trace),
+    [kind, result, progress, trace],
+  );
+  const saved =
     savedPullHead && !(kind === "evaluation" && result.report?.result)
       ? `本轮使用已保存的 PR 版本 ${savedPullHead.slice(0, 8)}，GitHub 当前版本未核验。`
-      : "",
-    hideReport && !result.report && !result.text && result.observations?.length
-      ? staticReviewFooter(result.changeCoverage)
-      : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n");
-  const hasConclusion =
-    (!hideReport && !!result.report?.result) ||
-    (!result.report && !result.text && !!result.observations?.length);
-  const brief = !hideReport && result.bodyFormat === "action-brief";
-  const readable = details ? `${summary}\n\n${details}` : summary;
+      : "";
+  const brief =
+    typeof reading === "string"
+      ? undefined
+      : saved
+        ? { ...reading, notes: [saved, ...reading.notes] }
+        : reading;
+  const hasConclusion = !!brief || (!hideReport && !!result.report?.result);
   return (
     <>
       <Message.Content variant="plain" className="message-content">
-        {brief ? <ActionBrief text={readable} /> : summary}
+        {brief ? (
+          <ActionBrief reading={brief} />
+        ) : (
+          typeof reading === "string" && (saved ? `${reading}\n\n${saved}` : reading)
+        )}
       </Message.Content>
       {kind === "evaluation" ? (
         <div className="evaluation-report">
-          {!brief && details && <p className="result-text">{details}</p>}
-          {hasConclusion && (
+          {brief && (
             <div>
               <CopyReportText
-                text={readable}
-                label={result.observations?.length ? "复制局部观察" : "复制评价报告"}
+                text={observationText(brief)}
+                label={hideReport ? "复制局部观察" : "复制评价报告"}
               />
             </div>
           )}

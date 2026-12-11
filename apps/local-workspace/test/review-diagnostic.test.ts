@@ -67,7 +67,8 @@ test("copyable diagnostics keep safe coordinates and transport facts, never reje
   });
   expect(diagnostic).toContain("$.pending[3].kind（缺少必填字段）");
   expect(diagnostic).toContain("$.pending[0].read（report_mismatch）");
-  expect(diagnostic).toContain("HTTP 200，但未能读取完整回复");
+  expect(diagnostic).toContain("网络请求未完成");
+  expect(diagnostic).not.toContain("HTTP 200");
   expect(diagnostic).not.toMatch(/private-credential|rejected body|required property|24 行/);
 });
 

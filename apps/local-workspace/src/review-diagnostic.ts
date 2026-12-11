@@ -36,19 +36,9 @@ function fieldDiagnostic({ code, path, message }: Issue): string | undefined {
   return `校验字段：${path}（${code}）`;
 }
 
-function transportDiagnostic({ code, message }: Issue): string | undefined {
+function transportDiagnostic(code: string): string | undefined {
   if (code === "timeout") return "传输诊断：本轮请求超时。";
-  if (code !== "network_error") return;
-  const status = /模型服务已返回 HTTP ([1-5]\d\d)，但未能读取完整回复/.exec(message)?.[1];
-  const detail = status
-    ? `已收到 HTTP ${status}，但未能读取完整回复。`
-    : message.includes("模型请求未收到 HTTP 响应")
-      ? "模型请求未收到 HTTP 响应。"
-      : "网络请求未完成。";
-  const stream = message.includes("the model stream ended before its completion marker")
-    ? "响应流在结束标记之前中断。"
-    : "";
-  return `传输诊断：${detail}${stream}`;
+  if (code === "network_error") return "传输诊断：网络请求未完成。";
 }
 
 /** Only explain a failed formal call belonging to this result. A preparation
@@ -77,14 +67,6 @@ export function formalTransportFailure(result: AnalysisResult, trace?: ReviewTra
   if (reason) facts.push(reason);
   else if (code === "invalid_response")
     facts.push("这条记录没有保留具体的读取或解析错误，不能根据耗时判定为超时。");
-  else if (
-    result.issues.some(
-      (issue) =>
-        issue.code === code &&
-        issue.message.includes("the model stream ended before its completion marker"),
-    )
-  )
-    facts.push("响应流在结束标记之前中断。");
   if (!facts.length) return;
   const support = [];
   if (call.inputChars !== undefined)
@@ -121,10 +103,14 @@ export function reviewDiagnostic(
     codes.add(issue.code);
     const field = fieldDiagnostic(issue);
     if (field) details.add(field);
-    const transport = transportDiagnostic(issue);
+    const transport = transportDiagnostic(issue.code);
     if (transport && !formal) details.add(transport);
   };
   for (const issue of result.issues ?? []) add(issue);
+  const stage = kind === "evaluation" ? trace?.stage : "suggestions";
+  const limited = trace?.calls.findLast((call) => call.stage === stage && call.httpStatus === 429);
+  if (limited?.retryAfterSeconds !== undefined)
+    details.add(`上游建议在 ${limited.retryAfterSeconds} 秒后重试。`);
   const preparationIssue = evaluation?.issues.findLast(
     (issue) => issue.code === "preparation_failed",
   );

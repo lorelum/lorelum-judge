@@ -1,60 +1,39 @@
 import { randomUUID } from "node:crypto";
-import {
-  type EvaluateCodeResult,
-  evaluateCode,
-  generateCodeSuggestions,
-  matchesPinnedCodeReview,
-  prepareReview,
-  renderCodeEvaluation,
-} from "@lorelum/judge";
+import { type EvaluateCodeResult, generateCodeSuggestions } from "@lorelum/judge";
 import {
   type CodeEvaluationReport,
   type CodeSuggestionReport,
   codeEvaluationReportIdentity,
   type Identity,
   projectVisibleCodeSource,
-  validateCodeEvaluationReport,
 } from "@lorelum/judge-protocol";
-import { isModelPortError, type ModelPort } from "@lorelum/judge-runtime";
 import { newProgress } from "./chat-controller.js";
 import type { ConfiguredSelection, Emit, ResetReason } from "./controller-context.js";
 import {
   type FrozenFormalInput,
   frozenFormalInput,
   type ReviewMode,
-  recordedReviewMode,
   retryFormalEvaluation,
   reviewMethod,
 } from "./formal-retry.js";
-import { pullRequestRepositories } from "./github-pull.js";
-import {
-  invalidResponseMessage,
-  rateLimitFailureMessage,
-  reviewFailureMessage,
-  upstreamFailureMessage,
-} from "./model-failure.js";
-import {
-  publicPullSource,
-  retainsVerifiedSource,
-  type SavedPublicPull,
-} from "./public-pull-source.js";
 import {
   changeCoverage,
   concreteMaterialGaps,
   failedRequestScope,
 } from "./reading-material-gaps.js";
 import { assessedObservations } from "./reading-observations.js";
-import { ReviewActivity, restoredProgress } from "./review-activity.js";
+import { ReviewActivity } from "./review-activity.js";
 import { parsePullRequestUrl } from "./review-input.js";
-import { prEvidenceBudget } from "./review-profile.js";
+import { type ReviewModelIssue, reviewModelPorts } from "./review-model-dispatch.js";
+import { finishOperation } from "./review-operations.js";
+import { restoreFormalEvaluation } from "./review-restore.js";
+import { ReviewSourceObserver } from "./review-source-observer.js";
 import type { ReviewTrace } from "./review-trace.js";
 import { hasEvaluationMismatch, rejectedEvaluation } from "./review-validity.js";
 import type { TaskRun } from "./task-stop.js";
 import type { ActionPayloads, WorkspaceCommand } from "./workspace-actions.js";
 import {
   type AnalysisResult,
-  type ReviewOperation,
-  type ReviewProgress,
   type ReviewTurn,
   WorkspaceRejection,
   type WorkspaceState,
@@ -86,7 +65,7 @@ type ReviewPhase = {
   readonly kind: ReviewTurn["kind"];
   readonly actionId: string;
   readonly suggestionsActionId?: string;
-  modelIssue?: { code: string; message: string };
+  modelIssue?: ReviewModelIssue;
 };
 
 function runningSuggestions(): AnalysisResult<CodeSuggestionReport> {
@@ -105,81 +84,6 @@ function skippedSuggestions(cancelled: boolean): AnalysisResult<CodeSuggestionRe
       },
     ],
   };
-}
-
-function checkedReport(input: { report: unknown; reportIdentity: string }): CodeEvaluationReport {
-  const checked = validateCodeEvaluationReport(input.report);
-  if (!checked.ok) throw new WorkspaceRejection("Invalid evaluation report");
-  const identity = codeEvaluationReportIdentity(checked.value);
-  if (!identity.ok || identity.identity !== input.reportIdentity)
-    throw new WorkspaceRejection("Evaluation identity does not match");
-  return checked.value;
-}
-
-function beginOperation(progress: ReviewProgress, kind: ReviewOperation["kind"], label: string) {
-  const operation: ReviewOperation = {
-    id: progress.githubRequests + progress.modelRequests,
-    kind,
-    label,
-    startedAt: Date.now(),
-    status: "running",
-  };
-  if (progress.operations.length === 100) progress.operations.shift();
-  progress.operations.push(operation);
-  return operation;
-}
-
-function finishOperation(
-  operation: ReviewOperation,
-  status: Exclude<ReviewOperation["status"], "running">,
-) {
-  if (operation.status !== "running") return;
-  operation.status = status;
-  operation.durationMs = Math.max(0, Date.now() - operation.startedAt);
-}
-
-function observedGitHub(
-  phase: ReviewPhase,
-  refuseSecrets: ReviewDependencies["refuseSecrets"],
-): typeof fetch {
-  const { progress } = phase.turn;
-  const { signal } = phase.controller;
-  return Object.assign(
-    async (url: Parameters<typeof fetch>[0], options?: Parameters<typeof fetch>[1]) => {
-      signal.throwIfAborted();
-      const request = url instanceof Request ? url : undefined;
-      const target = new URL(request?.url ?? String(url));
-      // Fork names and file paths can originate in untrusted GitHub responses.
-      refuseSecrets(target.href);
-      if (target.href.includes("%")) refuseSecrets(decodeURIComponent(target.href));
-      const method = options?.method ?? request?.method ?? "GET";
-      const query = new URLSearchParams();
-      for (const key of ["page", "per_page", "recursive"]) {
-        const value = target.searchParams.get(key);
-        if (value !== null && /^\d+$/.test(value)) query.set(key, value);
-      }
-      progress.githubRequests++;
-      phase.activity.github();
-      progress.githubPending++;
-      const operation = beginOperation(
-        progress,
-        "github",
-        `${method} ${target.pathname}${query.size ? `?${query}` : ""}`,
-      );
-      try {
-        const response = await fetch(url, options);
-        operation.httpStatus = response.status;
-        finishOperation(operation, response.ok ? "completed" : "failed");
-        return response;
-      } catch (error) {
-        finishOperation(operation, signal.aborted ? "cancelled" : "failed");
-        throw error;
-      } finally {
-        progress.githubPending--;
-      }
-    },
-    { preconnect: fetch.preconnect },
-  );
 }
 
 /** Collect full Judge results. A provider error adds a safe diagnostic to partial or failed reports. */
@@ -223,34 +127,15 @@ export class ReviewController {
   #active: ReviewPhase | undefined;
   // Late evaluation facts can be retained across cancellation, up to a model change or close.
   #modelEpoch = 0;
-  #savedPull: SavedPublicPull | undefined;
+  readonly #source: ReviewSourceObserver;
   readonly #retries = new WeakMap<ReviewTurn, { selectionId: string; frozen: FrozenFormalInput }>();
 
-  constructor(private readonly deps: ReviewDependencies) {}
-
-  seedPublicPullSource(input: { report: unknown; reportIdentity: string }): void {
-    if (this.#savedPull) throw new WorkspaceRejection("Source preload requires a fresh session");
-    const report = checkedReport(input);
-    const url = report.source.comparisons[0]?.source;
-    if (
-      !url ||
-      !report.plan ||
-      !retainsVerifiedSource(report) ||
-      !this.#rememberSource(report, url)
-    )
-      throw new WorkspaceRejection("No verified public pull request source to preload");
+  constructor(private readonly deps: ReviewDependencies) {
+    this.#source = new ReviewSourceObserver((value) => deps.refuseSecrets(value), deps.githubToken);
   }
 
-  #rememberSource(report: CodeEvaluationReport, target: string): boolean {
-    const source = publicPullSource(report.source, target);
-    if (!source) return false;
-    try {
-      this.deps.refuseSecrets(source.snapshot);
-    } catch {
-      return false;
-    }
-    this.#savedPull = source;
-    return true;
+  seedPublicPullSource(input: { report: unknown; reportIdentity: string }): void {
+    this.#source.seedPublicPullSource(input);
   }
 
   restoreFailedEvaluation(
@@ -266,73 +151,9 @@ export class ReviewController {
     if (this.#turns.length)
       throw new WorkspaceRejection("Restore requires a fresh configured session");
     const id = this.deps.turnId(input.turnId);
-    const report = checkedReport(input);
-    const userText = input.userText ?? report.request;
-    if (typeof userText !== "string" || !userText.trim())
-      throw new WorkspaceRejection("Invalid user text");
-    this.deps.refuseSecrets([report, id, userText]);
-    const reviewMode = recordedReviewMode(report);
-    const model = reviewMode === "fast" ? selected.fastReviewModel : selected.model;
-    const frozen = frozenFormalInput(report, reviewMethod(selected, reviewMode));
-    const attempt = report.execution?.attempts[0];
-    if (!model || !frozen || !attempt?.startedAt || !attempt.finishedAt || !attempt.failure)
-      throw new WorkspaceRejection("Formal evaluation retry is unavailable");
-    const prepared = prepareReview(frozen, { model }, frozen);
-    if (!prepared.ok || !matchesPinnedCodeReview(prepared.value, frozen.pinned))
-      throw new WorkspaceRejection("The saved formal request cannot be reproduced");
-    // Only the formal operation has timestamps in the report.
-    const startedAt = Date.parse(attempt.startedAt);
-    const endedAt = Date.parse(attempt.finishedAt);
-    const progress: ReviewProgress =
-      input.progress === undefined
-        ? {
-            startedAt,
-            endedAt,
-            githubRequests: 0,
-            githubPending: 0,
-            modelRequests: 1,
-            modelPending: false,
-            operations: [
-              {
-                id: 1,
-                kind: "model",
-                label: `model.generate(${selected.config.model}) · 正式评价`,
-                startedAt,
-                durationMs: Math.max(0, endedAt - startedAt),
-                status: "failed",
-                ...(attempt.failure.httpStatus === undefined
-                  ? {}
-                  : { httpStatus: attempt.failure.httpStatus }),
-              },
-            ],
-          }
-        : restoredProgress(input.progress);
-    this.deps.refuseSecrets(progress);
-    const failure = attempt.failure;
-    const message =
-      failure.httpStatus === 429
-        ? rateLimitFailureMessage()
-        : failure.code === "invalid_response"
-          ? invalidResponseMessage(failure.httpStatus)
-          : failure.code === "upstream_error"
-            ? upstreamFailureMessage(failure.httpStatus)
-            : failure.message;
-    const turn: ReviewTurn = {
-      id,
-      userText,
-      kind: "evaluation",
-      reviewMode,
-      progress,
-      canRetryFormal: true,
-      evaluation: {
-        status: "failed",
-        identity: null,
-        report,
-        text: renderCodeEvaluation(report),
-        issues: [{ code: failure.code, message: `正式评价：${message}` }],
-      },
-      suggestions: null,
-    };
+    const { turn, frozen } = restoreFormalEvaluation(input, id, selected, (value) =>
+      this.deps.refuseSecrets(value),
+    );
     this.#turns.push(turn);
     this.#evaluationTurn = turn;
     this.#retries.set(turn, { selectionId: selected.selectionId, frozen });
@@ -445,7 +266,12 @@ export class ReviewController {
         );
         this.deps.track(
           this.#evaluate(phase, selected, () =>
-            this.#readEvaluation(phase, selected, target, payload.request),
+            this.#source.evaluate(
+              { target, ...(payload.request === undefined ? {} : { request: payload.request }) },
+              this.#ports(phase, selected),
+              phase.turn,
+              phase.activity,
+            ),
           ),
         );
         return;
@@ -560,77 +386,17 @@ export class ReviewController {
   }
 
   #ports(phase: ReviewPhase, selected: ConfiguredSelection) {
-    const { progress } = phase.turn;
-    const { signal } = phase.controller;
-    const mode = phase.kind === "suggestions" ? "standard" : phase.turn.reviewMode;
-    const port = mode === "fast" ? selected.fastReviewModel! : selected.model;
-    let queue = Promise.resolve();
-    const model: ModelPort = {
-      generate: (request) => {
-        const call = queue.then(async () => {
-          if (this.#active !== phase || signal.aborted || request.signal.aborted)
-            throw new WorkspaceRejection("Review cancelled");
-          progress.modelRequests++;
-          progress.modelPending = true;
-          const recovering = request.runId.startsWith("code-recovery-");
-          const callStage =
-            phase.kind === "suggestions"
-              ? "suggestions"
-              : recovering || request.runId.startsWith("code-preparation-")
-                ? "preparation"
-                : "formal";
-          const stage =
-            callStage === "suggestions"
-              ? "生成修改建议"
-              : recovering
-                ? "补充核实证据"
-                : callStage === "preparation"
-                  ? `准备证据（第 ${request.stepIndex + 1} 轮）`
-                  : "正式评价";
-          const operation = beginOperation(
-            progress,
-            "model",
-            `model.generate(${selected.config.model}) · ${stage}${mode === "fast" ? " · 快速（关闭深度思考）" : ""}`,
-          );
-          try {
-            const response = await phase.activity.generate(callStage, operation, port, {
-              ...request,
-              signal: AbortSignal.any([signal, request.signal]),
-            });
-            finishOperation(operation, "completed");
-            return response;
-          } catch (error) {
-            finishOperation(operation, signal.aborted ? "cancelled" : "failed");
-            if (isModelPortError(error)) {
-              if (error.httpStatus !== undefined) operation.httpStatus = error.httpStatus;
-              if (this.#active === phase)
-                phase.modelIssue = {
-                  code: error.code,
-                  message: `${stage}：${reviewFailureMessage(error)}`,
-                };
-            } else if (
-              this.#active === phase &&
-              error instanceof WorkspaceRejection &&
-              error.code === "credential_disclosure_refused"
-            ) {
-              phase.modelIssue = {
-                code: error.code,
-                message: "评价或建议材料包含模型凭据，已阻止发送。",
-              };
-            }
-            throw error;
-          } finally {
-            progress.modelPending = false;
-          }
-        });
-        queue = call.then(
-          () => undefined,
-          () => undefined,
-        );
-        return call;
+    return reviewModelPorts(selected, {
+      kind: phase.kind,
+      reviewMode: phase.turn.reviewMode,
+      progress: phase.turn.progress,
+      activity: phase.activity,
+      signal: phase.controller.signal,
+      isActive: () => this.#active === phase,
+      onIssue: (issue) => {
+        phase.modelIssue = issue;
       },
-    };
-    return { model, method: reviewMethod(selected, mode), signal, allowModelDisclosure: true };
+    });
   }
 
   #emitResult(state: AnalysisResult, actionId: string): void {
@@ -661,78 +427,6 @@ export class ReviewController {
         : state.status,
     );
     this.#emitResult(state, phase.actionId);
-  }
-
-  async #readEvaluation(
-    phase: ReviewPhase,
-    selected: ConfiguredSelection,
-    target: Target,
-    request?: string,
-  ): Promise<EvaluateCodeResult> {
-    const input = { target, ...(request === undefined ? {} : { request }) };
-    const ports = this.#ports(phase, selected);
-    const limits = {
-      maxContextRounds: 1,
-      evidenceBudget:
-        typeof target === "string"
-          ? prEvidenceBudget[phase.turn.reviewMode]
-          : phase.turn.reviewMode === "fast"
-            ? 36_000
-            : 112_000,
-    };
-    if (typeof target !== "string") return evaluateCode(input, { ...ports, limits });
-    const githubFetch = observedGitHub(phase, (url) => this.deps.refuseSecrets(url));
-    const token = this.deps.githubToken;
-    const source = await pullRequestRepositories(target, ports.signal, token, githubFetch);
-    ports.signal.throwIfAborted();
-    const saved = this.#savedPull?.key === target ? this.#savedPull : undefined;
-    if (!source.repositories) {
-      if (saved && source.invalidate) this.#savedPull = undefined;
-      if (source.transportFailure && saved) {
-        this.deps.refuseSecrets(saved.snapshot);
-        phase.turn.savedPullHead = saved.head;
-        return evaluateCode(input, { ...ports, limits, savedPullSource: saved.snapshot });
-      }
-      if (source.traceCode) phase.activity.trace.failureCode = source.traceCode;
-      return {
-        ok: false,
-        issues: [{ path: "$.target", code: "github_pr_unavailable", message: source.error }],
-      };
-    }
-    if (saved && (saved.base !== source.base || saved.head !== source.head))
-      this.#savedPull = undefined;
-    const result = await evaluateCode(input, {
-      ...ports,
-      limits,
-      sources: {
-        ...(phase.turn.reviewMode === "standard"
-          ? { limits: { maxFiles: 256, maxRequests: 384 } }
-          : {}),
-        github: {
-          repositories: source.repositories,
-          fetch: githubFetch,
-          ...(token ? { token } : {}),
-        },
-      },
-    });
-    if (!ports.signal.aborted && result.ok) {
-      const comparison = result.value.source.comparisons[0];
-      const verified = retainsVerifiedSource(result.value);
-      if (
-        verified &&
-        comparison &&
-        comparison.base === source.base &&
-        comparison.head === source.head
-      )
-        this.#rememberSource(result.value, target);
-      else if (
-        saved &&
-        (!verified ||
-          (comparison && (comparison.base !== saved.base || comparison.head !== saved.head)))
-      )
-        this.#savedPull = undefined;
-    }
-    return result;
   }
 
   async #evaluate(

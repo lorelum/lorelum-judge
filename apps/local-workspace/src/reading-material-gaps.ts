@@ -5,6 +5,7 @@ import type {
   EvidenceItem,
   projectVisibleCodeSource,
 } from "@lorelum/judge-protocol";
+import { isProviderTransportFailure } from "@lorelum/provider-openai-compatible/diagnostics";
 
 export function identifiers(text: string): Set<string> {
   return new Set(text.match(/[\w@/-]+(?:\.[\w@/-]+)*/g) ?? []);
@@ -56,12 +57,6 @@ type Attempt = NonNullable<CodeEvaluationReport["execution"]>["attempts"][number
 // These failures occur during transport or while reading the submitted request's
 // response. Do not treat an arbitrary adapter error as proof of submission.
 const requestFailureCodes: Record<string, true> = {
-  network_error: true,
-  timeout: true,
-  http_error: true,
-  upstream_error: true,
-  invalid_response: true,
-  empty_response: true,
   unsupported_response_kind: true,
   truncated_response: true,
   malformed_json: true,
@@ -106,7 +101,9 @@ function failedRequestAttempt(report: CodeEvaluationReport): Attempt | undefined
     attempt.llm?.response ||
     attempt.rawResult !== undefined ||
     (failure?.category === "provider" &&
-      (failure.httpStatus !== undefined || Object.hasOwn(requestFailureCodes, failure.code)))
+      (failure.httpStatus !== undefined ||
+        isProviderTransportFailure(failure.code) ||
+        Object.hasOwn(requestFailureCodes, failure.code)))
   )
     return attempt;
 }

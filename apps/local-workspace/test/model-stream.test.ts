@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createConfiguredModel, observeModelHttp } from "../src/model.js";
+import { createConfiguredModel, type ObservedModelPort } from "../src/model.js";
 
 test("the workspace host requests SSE and returns one ordinary model response", async () => {
   const received: Array<{ path: string; authorization: string | null; body: unknown }> = [];
@@ -97,25 +97,27 @@ test("model observations report headers and first public text before completion,
   const observed: string[] = [];
   try {
     const host = createConfiguredModel({ endpoint: server.url.href, config: { model: "test" } });
-    const generate = (text: string) =>
-      host.model.generate({
-        runId: text,
-        stepIndex: 0,
-        tools: [],
-        signal: AbortSignal.timeout(3000),
-        messages: [{ role: "user", content: text }],
-      });
-    const formal = observeModelHttp(
-      (status, format, id) => {
+    const generate = (text: string, observer?: Parameters<ObservedModelPort["generate"]>[1]) =>
+      host.model.generate(
+        {
+          runId: text,
+          stepIndex: 0,
+          tools: [],
+          signal: AbortSignal.timeout(3000),
+          messages: [{ role: "user", content: text }],
+        },
+        observer,
+      );
+    const formal = generate("sample", {
+      onHeaders(status, format, id) {
         observed.push(`${status} ${format} ${id}`);
         headersSeen.resolve();
       },
-      () => generate("sample"),
-      () => {
+      onFirstText() {
         observed.push("first text");
         firstTextSeen.resolve();
       },
-    );
+    });
     await headersSeen.promise;
     expect(await generate("chat")).toMatchObject({ content: "chat reply" });
     expect(observed).toEqual(["200 SSE req-abcd"]);
@@ -164,17 +166,18 @@ test("only validated public text and allowlisted nonsecret header IDs reach obse
     });
     const events: unknown[] = [];
     const generate = (text: string) =>
-      observeModelHttp(
-        (...headers) => events.push(headers),
-        () =>
-          host.model.generate({
-            runId: text,
-            stepIndex: 0,
-            tools: [],
-            signal: AbortSignal.timeout(3000),
-            messages: [{ role: "user", content: text }],
-          }),
-        (...args) => events.push(args),
+      host.model.generate(
+        {
+          runId: text,
+          stepIndex: 0,
+          tools: [],
+          signal: AbortSignal.timeout(3000),
+          messages: [{ role: "user", content: text }],
+        },
+        {
+          onHeaders: (...headers) => events.push(headers),
+          onFirstText: () => events.push([]),
+        },
       );
     await expect(generate("reasoning")).rejects.toMatchObject({ code: "empty_response" });
     expect(events).toEqual([[200, "SSE", undefined]]);

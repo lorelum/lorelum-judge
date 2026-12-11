@@ -1,8 +1,8 @@
 import { CODE_STANDARDS, type EvaluationPorts, evaluateCode } from "@lorelum/judge";
-import { isModelPortError, type ModelPort } from "@lorelum/judge-runtime";
+import { isModelPortError } from "@lorelum/judge-runtime";
 import type { ConfiguredSelection, Emit } from "./controller-context.js";
 import { reviewMethod } from "./formal-retry.js";
-import { observeModelHttp } from "./model.js";
+import type { ObservedModelPort } from "./model.js";
 import { reviewFailureMessage } from "./model-failure.js";
 import { REVIEW_TEST_CODE, REVIEW_TEST_TIMEOUT_MS } from "./review-test-sample.js";
 import { WorkspaceRejection } from "./workspace-contract.js";
@@ -30,7 +30,7 @@ const preparation = JSON.stringify({
 
 export async function runReviewTest(
   options: {
-    model: ModelPort;
+    model: ObservedModelPort;
     method: EvaluationPorts["method"];
     signal: AbortSignal;
     failureMessage: (error: unknown) => string;
@@ -69,13 +69,12 @@ export async function runReviewTest(
             if (formalRequested) throw new Error("Only one formal request is authorized");
             formalRequested = true;
             try {
-              const response = await observeModelHttp(
-                (status, format) => {
+              const response = await options.model.generate(request, {
+                onHeaders(status, format) {
                   if (!headers)
                     headers = ` 第 ${((performance.now() - start) / 1000).toFixed(1)} 秒收到 HTTP ${status}（${format}）。`;
                 },
-                () => options.model.generate(request),
-              );
+              });
               request.signal.throwIfAborted();
               received = true;
               options.validating();

@@ -24,6 +24,7 @@ import {
   PROVIDER_ADAPTER_VERSION,
   PROVIDER_LABEL,
 } from "@lorelum/provider-openai-compatible";
+import { isProviderTransportFailure } from "@lorelum/provider-openai-compatible/diagnostics";
 import { hasEvaluationMismatch, pinnedSourceLimitation } from "./review-validity.js";
 
 export type ReviewMode = "fast" | "standard";
@@ -103,14 +104,7 @@ export function frozenFormalInput(
     report.preparation.some((entry) => entry.status !== "completed") ||
     attempt?.status !== "failed" ||
     attempt.failure?.category !== "provider" ||
-    ![
-      "network_error",
-      "timeout",
-      "http_error",
-      "upstream_error",
-      "invalid_response",
-      "empty_response",
-    ].includes(attempt.failure.code) ||
+    !isProviderTransportFailure(attempt.failure.code) ||
     attempt.rawResult !== undefined ||
     attempt.llm?.response !== undefined ||
     attempt.llm?.rawResponse !== undefined ||

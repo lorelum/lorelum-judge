@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { isModelPortError, type ModelPort, type ModelRequest } from "@lorelum/judge-runtime";
+import { isModelPortError, type ModelRequest } from "@lorelum/judge-runtime";
 import {
   ProviderReplyError,
   ProviderTransportError,
   ProviderUpstreamError,
 } from "@lorelum/provider-openai-compatible";
-import { observeModelHttp } from "./model.js";
+import { isProviderErrorCode } from "@lorelum/provider-openai-compatible/diagnostics";
+import type { ObservedModelPort } from "./model.js";
 import {
+  isReviewFailureCode,
   MAX_REVIEW_TRACE_CALLS,
   type ReviewTrace,
   type ReviewTraceCall,
@@ -20,71 +22,8 @@ import {
   WorkspaceRejection,
 } from "./workspace-contract.js";
 
-const modelFailureCodes: Record<string, true> = {
-  unsupported_config: true,
-  invalid_endpoint: true,
-  http_error: true,
-  upstream_error: true,
-  timeout: true,
-  cancelled: true,
-  network_error: true,
-  empty_response: true,
-  invalid_response: true,
-};
-const reviewFailureCodes: Record<string, true> = {
-  github_pr_unavailable: true,
-  sources_failed: true,
-  source_changed: true,
-  source_identity_conflict: true,
-  preparation_failed: true,
-  evaluation_failed: true,
-  unsupported_requirement: true,
-  review_failed: true,
-  truncated_response: true,
-  unsupported_response_kind: true,
-  malformed_json: true,
-  duplicate_key: true,
-  invalid_input: true,
-  invalid_output: true,
-  invalid_wrapper: true,
-  invalid_shape: true,
-  no_valid_verdict: true,
-  model_failed: true,
-  prompt_invalid: true,
-  missing_evidence: true,
-  incomplete_material: true,
-  version_mismatch: true,
-  invisible_location: true,
-  uncovered: true,
-  missing_follow_up: true,
-  unknown_follow_up: true,
-  schema: true,
-  report_mismatch: true,
-  anchor_mismatch: true,
-  duplicate_criterion: true,
-  duplicate_primary_evidence: true,
-  criterion_mismatch: true,
-  verdict_not_allowed: true,
-  verdict_without_evidence: true,
-  evidence_not_declared: true,
-  duplicate_evidence: true,
-  invalid_criterion: true,
-  missing_verdict: true,
-  duplicate_verdict: true,
-  unknown_criterion: true,
-  identity_mismatch: true,
-  evidence_item_invalid: true,
-  duplicate_evidence_item: true,
-  evidence_not_in_bundle: true,
-  verdict_unsupported: true,
-  invalid_applicability: true,
-  not_applicable: true,
-  invalid_entry: true,
-};
 function knownReviewCode(code?: string): string | undefined {
-  return code && (Object.hasOwn(reviewFailureCodes, code) || Object.hasOwn(modelFailureCodes, code))
-    ? code
-    : undefined;
+  return isReviewFailureCode(code) ? code : undefined;
 }
 
 type ValidationDiagnostic = { failureCode: string; validationPath: string };
@@ -93,11 +32,7 @@ function validationDiagnostic(
 ) {
   let root: ValidationDiagnostic | undefined;
   for (const issue of issues ?? []) {
-    if (
-      !Object.hasOwn(reviewFailureCodes, issue.code) ||
-      !issue.path ||
-      !reviewFieldPath.test(issue.path)
-    )
+    if (!isReviewFailureCode(issue.code) || !issue.path || !reviewFieldPath.test(issue.path))
       continue;
     // AJV reports a missing required field on its parent.
     let path = issue.path;
@@ -165,7 +100,7 @@ export class ReviewActivity {
   async generate(
     stage: ReviewTraceCall["stage"],
     operation: ReviewOperation,
-    model: ModelPort,
+    model: ObservedModelPort,
     request: ModelRequest,
   ) {
     const trace = this.trace;
@@ -180,8 +115,8 @@ export class ReviewActivity {
     trace.calls.push(call);
     this.checkpoint();
     try {
-      const response = await observeModelHttp(
-        (status, format, requestId) => {
+      const response = await model.generate(request, {
+        onHeaders: (status, format, requestId) => {
           if (call.finishedAt !== undefined || call.headersAt !== undefined) return;
           call.headersAt = Date.now();
           operation.httpStatus = call.httpStatus = status;
@@ -189,13 +124,12 @@ export class ReviewActivity {
           this.#requestId(call, requestId);
           this.checkpoint();
         },
-        () => model.generate(request),
-        () => {
+        onFirstText: () => {
           if (call.finishedAt !== undefined || call.firstTextAt !== undefined) return;
           call.firstTextAt = Date.now();
           this.checkpoint();
         },
-      );
+      });
       if (call.finishedAt === undefined) {
         const reason = response.kind === "message" ? response.metadata?.finishReason : undefined;
         if (
@@ -209,7 +143,7 @@ export class ReviewActivity {
     } catch (error) {
       if (call.finishedAt === undefined) {
         const code =
-          isModelPortError(error) && Object.hasOwn(modelFailureCodes, error.code)
+          isModelPortError(error) && isProviderErrorCode(error.code)
             ? error.code
             : error instanceof WorkspaceRejection && error.code === "credential_disclosure_refused"
               ? error.code

@@ -1,17 +1,7 @@
 import { ModelPortError } from "@lorelum/judge-runtime";
+import type { ProviderErrorCode } from "./diagnostics.js";
 import type { ProviderRateLimit } from "./rate-limit.js";
 import { isRecord } from "./type-guards.js";
-
-export type ProviderErrorCode =
-  | "unsupported_config"
-  | "invalid_endpoint"
-  | "http_error"
-  | "upstream_error"
-  | "timeout"
-  | "cancelled"
-  | "network_error"
-  | "empty_response"
-  | "invalid_response";
 
 /** Transport errors never carry the raw response, endpoint, headers or underlying exception. */
 export class ProviderTransportError extends ModelPortError {

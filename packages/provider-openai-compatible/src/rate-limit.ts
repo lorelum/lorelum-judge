@@ -1,3 +1,4 @@
+import { isSafeRequestId } from "./diagnostics.js";
 import { isRecord } from "./type-guards.js";
 
 export interface ProviderRateLimit {
@@ -151,12 +152,7 @@ function retryAfter(value: string | null): number | undefined {
 }
 
 export function safeRequestId(id: unknown, apiKey: string | undefined): string | undefined {
-  if (typeof id !== "string" || !id || id.length > 128 || (apiKey && id.includes(apiKey)))
-    return undefined;
-  // Only known request-ID forms, never an arbitrary token-shaped string.
-  const format =
-    /^(?:(?:req|request)[_-][a-f0-9]+(?:-[a-f0-9]+)*|[a-f0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i;
-  return format.test(id) ? id : undefined;
+  return isSafeRequestId(id) && !(apiKey && id.includes(apiKey)) ? id : undefined;
 }
 
 export function requestId(headers: Headers, apiKey: string | undefined): string | undefined {

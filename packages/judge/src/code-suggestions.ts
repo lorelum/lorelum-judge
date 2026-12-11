@@ -14,6 +14,7 @@ import {
   validateSourceSnapshot,
 } from "@lorelum/judge-protocol";
 import { evaluationEvidence } from "./evaluation/plan.js";
+import { githubEvidenceOrder } from "./evaluation/pull-evidence.js";
 import { compilePrompt } from "./prompt-compiler.js";
 import { ReviewTimeoutError, responseFacts, withAttemptBoundary } from "./review/attempt.js";
 import { generationFor, validateMethod } from "./review/method.js";
@@ -193,7 +194,7 @@ export async function generateCodeSuggestions(
       evidenceBudget: ports.evidenceBudget ?? 180_000,
       ruleBudget: 200_000,
     },
-    evidence: evaluationEvidence({ ...evaluation.source, items }),
+    evidence: evaluationEvidence(githubEvidenceOrder(items)),
   });
   if (!prompt.ok) {
     report.status = "failed";

@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import {
   type JsonValue,
   type ModelGenerationConfig,
@@ -12,19 +11,13 @@ import {
   readProviderRequestId,
 } from "@lorelum/provider-openai-compatible";
 
-type HttpObserver = (status: number, format: "SSE" | "JSON" | "其他", requestId?: string) => void;
-const modelObservers = new AsyncLocalStorage<{
-  onHeaders: HttpObserver;
-  onFirstText: (() => void) | undefined;
-}>();
+interface TransportObserver {
+  onHeaders(status: number, format: "SSE" | "JSON" | "其他", requestId?: string): void;
+  onFirstText?(): void;
+}
 
-/** Observe transport milestones only for model calls started within work. */
-export function observeModelHttp<T>(
-  observer: HttpObserver,
-  work: () => T,
-  onFirstText?: () => void,
-): T {
-  return modelObservers.run({ onHeaders: observer, onFirstText }, work);
+export interface ObservedModelPort extends ModelPort {
+  generate(request: ModelRequest, observer?: TransportObserver): ReturnType<ModelPort["generate"]>;
 }
 
 /** The recipient and fixed generation settings are shown before disclosure approval. */
@@ -33,8 +26,8 @@ export function createConfiguredModel(options: {
   readonly apiKey?: string;
   readonly config: ModelGenerationConfig;
 }): {
-  readonly model: ModelPort;
-  readonly fastReviewModel?: ModelPort;
+  readonly model: ObservedModelPort;
+  readonly fastReviewModel?: ObservedModelPort;
   readonly recipient: string;
   readonly config: ModelGenerationConfig;
 } {
@@ -43,35 +36,9 @@ export function createConfiguredModel(options: {
   const validation = validateGenerationConfig(config);
   if (!validation.ok) throw new Error("Invalid model generation configuration");
   const { apiKey } = options;
-  const transport = {
-    endpoint: endpoint.url,
-    ...(apiKey === undefined ? {} : { apiKey }),
-    stream: true,
-    onFirstText: () => modelObservers.getStore()?.onFirstText?.(),
-    // Reasoning or a quiet proxy can leave long gaps between chunks. The host
-    // session owns cancellation rather than Bun's socket idle timer.
-    fetch: Object.assign(
-      async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-        const response = await fetch(input, { ...init, redirect: "error", timeout: false });
-        const observe = modelObservers.getStore()?.onHeaders;
-        if (observe) {
-          const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-          const format =
-            type === "text/event-stream"
-              ? "SSE"
-              : type === "application/json" || type?.endsWith("+json")
-                ? "JSON"
-                : "其他";
-          observe(response.status, format, readProviderRequestId(response.headers, apiKey));
-        }
-        return response;
-      },
-      { preconnect: fetch.preconnect },
-    ),
-  };
-  const fixedPort = (provider: ModelPort): ModelPort =>
+  const fixedPort = (deepseekThinking?: "disabled"): ObservedModelPort =>
     Object.freeze({
-      async generate(request: ModelRequest) {
+      async generate(request: ModelRequest, observer?: TransportObserver) {
         if (request.config !== undefined) {
           const requested = validateGenerationConfig(request.config);
           if (
@@ -87,19 +54,46 @@ export function createConfiguredModel(options: {
             );
           }
         }
+        const provider = createOpenAiCompatibleModel({
+          endpoint: endpoint.url,
+          ...(apiKey === undefined ? {} : { apiKey }),
+          ...(deepseekThinking === undefined ? {} : { deepseekThinking }),
+          stream: true,
+          ...(observer?.onFirstText ? { onFirstText: () => observer.onFirstText?.() } : {}),
+          fetch: Object.assign(
+            async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+              // The session owns cancellation, including during quiet SSE periods.
+              const response = await fetch(input, { ...init, redirect: "error", timeout: false });
+              if (observer) {
+                const type = response.headers
+                  .get("content-type")
+                  ?.split(";", 1)[0]
+                  ?.trim()
+                  .toLowerCase();
+                const format =
+                  type === "text/event-stream"
+                    ? "SSE"
+                    : type === "application/json" || type?.endsWith("+json")
+                      ? "JSON"
+                      : "其他";
+                observer.onHeaders(
+                  response.status,
+                  format,
+                  readProviderRequestId(response.headers, apiKey),
+                );
+              }
+              return response;
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        });
         return provider.generate({ ...request, config });
       },
     });
-  const model = fixedPort(createOpenAiCompatibleModel(transport));
+  const model = fixedPort();
   return Object.freeze({
     model,
-    ...(config.model === "deepseek-v4.1-flash"
-      ? {
-          fastReviewModel: fixedPort(
-            createOpenAiCompatibleModel({ ...transport, deepseekThinking: "disabled" }),
-          ),
-        }
-      : {}),
+    ...(config.model === "deepseek-v4.1-flash" ? { fastReviewModel: fixedPort("disabled") } : {}),
     recipient: endpoint.url,
     config,
   });

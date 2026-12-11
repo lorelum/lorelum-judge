@@ -7,6 +7,7 @@ import {
 } from "@lorelum/judge-runtime";
 
 import { completionText } from "./body.js";
+import { isSafeUpstreamCode } from "./diagnostics.js";
 import { ProviderReplyError, ProviderTransportError } from "./errors.js";
 import {
   type ProviderRateLimit,
@@ -18,8 +19,8 @@ import {
 import { readEventStream } from "./sse.js";
 import { isRecord } from "./type-guards.js";
 
+export type { ProviderErrorCode } from "./diagnostics.js";
 export {
-  type ProviderErrorCode,
   type ProviderNetworkReason,
   ProviderReplyError,
   type ProviderResponseReason,
@@ -33,31 +34,11 @@ export const PROVIDER_LABEL = "openai-compatible";
 export const PROVIDER_ADAPTER_VERSION = "1";
 export const DEEPSEEK_THINKING_DISABLED_ADAPTER_VERSION = `${PROVIDER_ADAPTER_VERSION}/deepseek-thinking-disabled`;
 
-const upstreamCodes: Record<string, true> = {
-  "429": true,
-  authentication_error: true,
-  invalid_api_key: true,
-  permission_denied: true,
-  model_not_found: true,
-  invalid_request_error: true,
-  context_length_exceeded: true,
-  content_filter: true,
-  content_policy_violation: true,
-  rate_limit_error: true,
-  rate_limit_exceeded: true,
-  too_many_requests: true,
-  insufficient_quota: true,
-  insufficient_balance: true,
-  server_error: true,
-  internal_server_error: true,
-  server_overloaded: true,
-};
-
 function upstreamCode(value: unknown, apiKey: string | undefined): string | undefined {
   const code = value === 429 ? "429" : value;
   if (typeof code !== "string" || code.length > 64) return undefined;
   const normalized = code.toLowerCase();
-  return Object.hasOwn(upstreamCodes, normalized) && !(apiKey && normalized.includes(apiKey))
+  return isSafeUpstreamCode(normalized) && !(apiKey && normalized.includes(apiKey))
     ? normalized
     : undefined;
 }

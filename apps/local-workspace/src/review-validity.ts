@@ -4,11 +4,22 @@ import type { ChangeCoverage } from "./reading-material-gaps.js";
 type ReviewIssue = { code: string; message: string; path?: string };
 export type ReviewObservation = {
   /** Absent in older snapshots; an unclassified note must not become a finding. */
-  kind?: "finding" | "minor" | "conditional" | "question" | "concern" | "note";
+  kind?:
+    | "finding"
+    | "minor"
+    | "existing"
+    | "conditional"
+    | "question"
+    | "author"
+    | "coverage"
+    | "concern"
+    | "note";
   /** Which assessed field supplied this text; absent in older projections. */
   origin?: "problem" | "pending" | "summary" | "verdict" | "followUp";
   text: string;
   citations: { evidenceId: string; location: string }[];
+  reference?: boolean;
+  disputed?: boolean;
 };
 export type ReviewState<T = unknown> = {
   status: "idle" | "running" | "completed" | "partial" | "failed" | "cancelled";

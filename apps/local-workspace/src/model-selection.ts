@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { ModelPort } from "@lorelum/judge-runtime";
 import {
   type ConfiguredSelection,
   type Emit,
@@ -7,6 +6,7 @@ import {
   type ModelSelection,
   pathText,
 } from "./controller-context.js";
+import type { ObservedModelPort } from "./model.js";
 import { createConfiguredModel, createOfflineModel } from "./model.js";
 import type { WorkspaceCommand } from "./workspace-actions.js";
 import {
@@ -110,11 +110,11 @@ export class ModelSelectionController {
     checkRecipient(host.endpoint, check);
     if (selected.recipient !== host.endpoint) checkRecipient(selected.recipient, check);
     check(selected.config);
-    const guarded = (port: ModelPort): ModelPort => ({
-      generate: async (request) => {
+    const guarded = (port: ObservedModelPort): ObservedModelPort => ({
+      generate: async (request, observer) => {
         request.signal.throwIfAborted();
         refuseCredentialDisclosure(request, this.deps.secrets);
-        return port.generate(request);
+        return port.generate(request, observer);
       },
     });
     if (raw && credential) this.deps.rememberCredential(raw, credential);

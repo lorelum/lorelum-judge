@@ -9,7 +9,6 @@ import {
   validateMeasurementDefinitionV2,
 } from "@lorelum/judge-protocol";
 import type { EvidenceMaterial } from "../evidence.js";
-import { githubComparisonPriority } from "../sources/github.js";
 
 export const CODE_STANDARDS_VERSION = "lorelum.judge.code-standards/v1";
 
@@ -51,76 +50,11 @@ export const CODE_STANDARDS = [
 
 export type StandardId = (typeof CODE_STANDARDS)[number]["id"];
 
-export function orderedEvaluationItems(
-  source: SourceSnapshot,
-  focusedIds?: ReadonlySet<string>,
-): CodeSourceItem[] {
-  const selected = new Map<string, CodeSourceItem>();
-  const implementation: CodeSourceItem[] = [];
-  const remaining: CodeSourceItem[] = [];
-  for (const item of source.items) {
-    if (focusedIds?.has(item.id)) selected.set(item.id, item);
-    else if (
-      item.provenance === "github" &&
-      item.role === "target" &&
-      item.side === "new" &&
-      githubComparisonPriority(item.path) === 0
-    )
-      implementation.push(item);
-    else remaining.push(item);
-  }
-  // A later file explicitly requested first must not lose its place to an
-  // earlier inventory entry merely because the latter was collected first.
-  const ordered: CodeSourceItem[] = [];
-  for (const id of focusedIds ?? []) {
-    const material = selected.get(id);
-    if (material) ordered.push(material);
-  }
-  return ordered.concat(implementation, remaining);
-}
-
 export function evaluationEvidence(
-  source: SourceSnapshot,
+  ordered: readonly CodeSourceItem[],
   focusedIds?: ReadonlySet<string>,
   focusBudget?: number,
 ): EvidenceMaterial[] {
-  let ordered = orderedEvaluationItems(source, focusedIds);
-  if (
-    focusBudget !== undefined &&
-    ordered.reduce((n, item) => n + item.text.length, 0) > focusBudget
-  ) {
-    // With a tight projection, an early bulky head must not hide both sides
-    // of every other changed implementation. Keep explicit read order first.
-    const compactLimit = focusBudget / 8;
-    const smallOld = new Map(
-      ordered
-        .filter(
-          (item) =>
-            item.side === "old" &&
-            item.role === "target" &&
-            item.complete &&
-            item.text.length <= compactLimit,
-        )
-        .map((item) => [item.path, item]),
-    );
-    const preferred = new Set(ordered.filter((item) => focusedIds?.has(item.id)));
-    for (const head of ordered) {
-      if (
-        head.side !== "new" ||
-        head.role !== "target" ||
-        !head.complete ||
-        head.text.length > compactLimit ||
-        githubComparisonPriority(head.path) !== 0
-      )
-        continue;
-      const old = smallOld.get(head.path);
-      if (old) {
-        preferred.add(head);
-        preferred.add(old);
-      }
-    }
-    ordered = [...preferred, ...ordered.filter((item) => !preferred.has(item))];
-  }
   const materials = ordered.map((item) => ({
     id: item.id,
     status: "present" as const,

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { observationText } from "../src/reading-observation-brief.js";
 import { readObservations } from "../src/reading-observations.js";
 import { SessionRouter } from "../src/session.js";
 import { call, nextState, selectedModel } from "./session-fixtures.js";
@@ -218,19 +219,19 @@ test("rejected report entries yield only assessed observations and cannot author
     expect(invalid.evaluation!.issues).toContainEqual(
       expect.objectContaining({ path: "$.summary[2]" }),
     );
-    const reading = readObservations(
+    const observation = readObservations(
       invalid.evaluation!.observations ?? [],
       invalid.evaluation!.issues,
     );
-    expect(reading.split("\n\n")[0]).toContain("建议补审");
+    const reading = typeof observation === "string" ? observation : observationText(observation);
+    expect(reading.split("\n\n")[0]).toContain("这是部分评价。");
     expect(reading).toContain("审查方还需核实\n• Does a production caller pass unbounded input?");
-    expect(reading).toContain("条件或依据仍待核实\n• Unbounded result");
-    expect(reading).toContain("其他局部观察\n• The shared validator trims input.");
-    expect(reading).toContain("Consider exposing a bounded page of results.");
+    expect(reading).toContain("已定位的问题（限于所列条件和材料）\n• Unbounded result");
+    expect(reading).toContain("审查观察\n• The shared validator trims input.");
     expect(reading).toContain(
-      "需要关注\n• Returning the original array also exposes mutations to the caller.",
+      "需要关注的评价项\n• Returning the original array also exposes mutations to the caller.",
     );
-    expect(reading).not.toMatch(/未采纳|未通过校验|第 [23] [条段]/);
+    expect(reading).not.toContain("Withhold this paragraph.");
     expect(reading).not.toMatch(
       /report_mismatch|\$\.|Unverified regression claim|This rejected paragraph/,
     );
@@ -272,7 +273,8 @@ test("rejected report entries yield only assessed observations and cannot author
       );
       expect(suggestions!.status).toBe("failed");
       const observations = evaluation!.observations ?? [];
-      const body = readObservations(observations, evaluation!.issues);
+      const observation = readObservations(observations, evaluation!.issues);
+      const body = typeof observation === "string" ? observation : observationText(observation);
       expect(body).toContain("这是部分评价");
       expect(body).toContain("Unbounded result");
       expect(body).not.toMatch(/Withhold this paragraph|never-shown|report_mismatch/);
