@@ -743,8 +743,10 @@ export class ReviewController {
     if (this.#active !== phase) return;
     const epoch = this.#modelEpoch;
     let state = await settle(phase, work);
+    const failedScope = state.report && failedRequestScope(state.report, projectVisibleCodeSource);
     const coverage =
-      state.report && (failedRequestScope(state.report)?.coverage ?? changeCoverage(state.report));
+      failedScope?.coverage ??
+      (state.report && changeCoverage(state.report, projectVisibleCodeSource));
     const rejected = rejectedEvaluation(state);
     if (rejected) {
       const report = state.report;
@@ -765,6 +767,7 @@ export class ReviewController {
         ? "action-brief"
         : "model-paragraphs";
     }
+    if (failedScope) state.materialGaps = failedScope.materialGaps;
     if (coverage) state.changeCoverage = coverage;
     if (epoch !== this.#modelEpoch) return;
     const { turn } = phase;

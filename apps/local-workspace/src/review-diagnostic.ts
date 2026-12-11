@@ -151,8 +151,13 @@ export function reviewDiagnostic(
   }
   if (kind === "evaluation") {
     const request = evaluation && failedRequestScope(evaluation);
-    if (request?.coverage) {
-      const { total, acquired, visible } = request.coverage;
+    const requestCoverage =
+      request &&
+      (result.materialGaps !== undefined && typeof result.changeCoverage === "object"
+        ? result.changeCoverage
+        : request.coverage);
+    if (requestCoverage) {
+      const { total, acquired, visible } = requestCoverage;
       details.add(
         `固定 PR 共 ${total} 个变更文件；完整采集 ${acquired} 个，宿主正式请求完整纳入 ${visible} 个。请求记录不能证明模型已处理这些文件。`,
       );
@@ -174,8 +179,8 @@ export function reviewDiagnostic(
     }
     // materialGaps is the host's saved acquisition/projection record, not a model limitation.
     const scope =
-      request?.materialGaps ??
       result.materialGaps ??
+      request?.materialGaps ??
       (evaluation && concreteMaterialGaps(evaluation));
     if (scope) details.add(scope);
     else if (collectionLimited)

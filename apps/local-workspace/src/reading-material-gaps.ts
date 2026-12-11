@@ -3,8 +3,8 @@ import type {
   CodeProjectionMode,
   CodeSourceItem,
   EvidenceItem,
+  projectVisibleCodeSource,
 } from "@lorelum/judge-protocol";
-import { projectVisibleCodeSource } from "@lorelum/judge-protocol";
 
 export function identifiers(text: string): Set<string> {
   return new Set(text.match(/[\w@/-]+(?:\.[\w@/-]+)*/g) ?? []);
@@ -291,11 +291,18 @@ export function staticReviewFooter(coverage?: ChangeCoverage | string): string {
 
 /** Count paths, not blobs, repetitions, or model-selected fragments. A modified
  * path needs both pinned versions; a supplemental model is not the formal review. */
-export function changeCoverage(report: CodeEvaluationReport): ChangeCoverage | undefined {
-  return pathCoverage(report);
+export function changeCoverage(
+  report: CodeEvaluationReport,
+  project?: ProjectLines,
+): ChangeCoverage | undefined {
+  return pathCoverage(report, undefined, project);
 }
 
-function pathCoverage(report: CodeEvaluationReport, revisions?: Map<string, Revision[]>) {
+function pathCoverage(
+  report: CodeEvaluationReport,
+  revisions?: Map<string, Revision[]>,
+  project?: ProjectLines,
+) {
   const [pin] = report.source.comparisons;
   if (
     !pin ||
@@ -311,7 +318,7 @@ function pathCoverage(report: CodeEvaluationReport, revisions?: Map<string, Revi
   );
   const added = new Set(pin.addedPaths);
   const deleted = new Set(pin.deletedPaths);
-  const versions = revisions ?? recordedRevisions(report, projectVisibleCodeSource, "formal");
+  const versions = revisions ?? recordedRevisions(report, project, "formal");
   let acquired = 0,
     visible = 0;
   for (const path of targets) {
@@ -336,7 +343,7 @@ function pathCoverage(report: CodeEvaluationReport, revisions?: Map<string, Revi
 export function failedRequestScope(report: CodeEvaluationReport, project?: ProjectLines) {
   const attempt = failedRequestAttempt(report);
   if (!attempt) return;
-  const revisions = recordedRevisions(report, project ?? projectVisibleCodeSource, attempt);
+  const revisions = recordedRevisions(report, project, attempt);
   return {
     coverage: pathCoverage(report, revisions),
     materialGaps: describeGaps(report, revisions),
