@@ -425,12 +425,14 @@ export async function collectGithubSource(
     const old = await view(baseRepo, oldSha, "old");
     const current = await view(headRepo, headSha, "new");
     const recorded = snapshot.comparisons.at(-1);
+    const file = (entry: { type: string } | undefined) =>
+      entry !== undefined && entry.type !== "tree";
     if (recorded && old.tree.complete && current.tree.complete) {
       recorded.addedPaths = [...current.tree.entries.values()]
-        .filter((entry) => entry.type !== "tree" && !old.tree.entries.has(entry.path))
+        .filter((entry) => file(entry) && !file(old.tree.entries.get(entry.path)))
         .map((entry) => entry.path);
       recorded.deletedPaths = [...old.tree.entries.values()]
-        .filter((entry) => entry.type !== "tree" && !current.tree.entries.has(entry.path))
+        .filter((entry) => file(entry) && !file(current.tree.entries.get(entry.path)))
         .map((entry) => entry.path);
     }
     let candidates: { path: string; view: View; priority: number; sideOrder: number }[] = [];
@@ -439,8 +441,8 @@ export async function collectGithubSource(
       const after = current.tree.entries.get(path);
       if (before?.type === "tree" && after?.type === "tree") continue;
       if (before?.sha === after?.sha && before?.mode === after?.mode) continue;
-      const hasNew = after !== undefined && after.type !== "tree";
-      const hasOld = before !== undefined && before.type !== "tree";
+      const hasNew = file(after);
+      const hasOld = file(before);
       if (!hasNew && !hasOld) continue;
       changedPaths.add(path);
       const priority = githubComparisonPriority(path);

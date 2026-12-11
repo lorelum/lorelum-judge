@@ -3,8 +3,8 @@ import type {
   CodeProjectionMode,
   CodeSourceItem,
   EvidenceItem,
-  projectVisibleCodeSource,
 } from "@lorelum/judge-protocol";
+import { projectVisibleCodeSource } from "@lorelum/judge-protocol";
 
 export function identifiers(text: string): Set<string> {
   return new Set(text.match(/[\w@/-]+(?:\.[\w@/-]+)*/g) ?? []);
@@ -311,7 +311,7 @@ function pathCoverage(report: CodeEvaluationReport, revisions?: Map<string, Revi
   );
   const added = new Set(pin.addedPaths);
   const deleted = new Set(pin.deletedPaths);
-  const versions = revisions ?? recordedRevisions(report, undefined, "formal");
+  const versions = revisions ?? recordedRevisions(report, projectVisibleCodeSource, "formal");
   let acquired = 0,
     visible = 0;
   for (const path of targets) {
@@ -336,7 +336,7 @@ function pathCoverage(report: CodeEvaluationReport, revisions?: Map<string, Revi
 export function failedRequestScope(report: CodeEvaluationReport, project?: ProjectLines) {
   const attempt = failedRequestAttempt(report);
   if (!attempt) return;
-  const revisions = recordedRevisions(report, project, attempt);
+  const revisions = recordedRevisions(report, project ?? projectVisibleCodeSource, attempt);
   return {
     coverage: pathCoverage(report, revisions),
     materialGaps: describeGaps(report, revisions),

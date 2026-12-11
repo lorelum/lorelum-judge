@@ -611,7 +611,16 @@ export async function evaluateCode(
     }
     report.execution = evaluated.value.execution;
     if (evaluated.value.result !== undefined) report.result = evaluated.value.result;
-    if (singlePull && report.result?.pending.length && !controller.signal.aborted) {
+    // A rejected pending entry can survive as a display-only question after
+    // losing its selector. Do not infer a replacement selector for that reply.
+    if (
+      singlePull &&
+      report.result?.pending.length &&
+      !report.execution.attempts.some((attempt) =>
+        attempt.issues?.some(({ path }) => path.startsWith("$.pending[")),
+      ) &&
+      !controller.signal.aborted
+    ) {
       const supplement = await recoverEvidence(
         report.result.pending,
         source,

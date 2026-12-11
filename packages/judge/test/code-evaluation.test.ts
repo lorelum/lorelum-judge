@@ -483,7 +483,7 @@ test.each([
       expect(attempt?.rawResult).toMatchObject({ pending: [{ read: { path: requestedPath } }] });
       expect(result.value.result?.pending[0]?.id).toBe("units");
     }
-    const recoverable = unit !== "ambiguous" && selector !== "malformed-uncited";
+    const recoverable = unit !== "ambiguous" && selector === "absent";
     expect(supplements).toBe(recoverable ? 1 : 0);
     const supplement = result.value.evidenceRecovery;
     if (!recoverable) expect(supplement).toBeUndefined();
@@ -492,7 +492,7 @@ test.each([
       expect(supplement?.item.version).toBe(head);
       expect(supplement!.item.startLine).toBeGreaterThan(90);
       expect(supplement!.item.endLine - supplement!.item.startLine).toBeLessThan(24);
-      if (selector === "malformed") {
+      {
         // Even the real excerpt and identities cannot be attached to a
         // question that merely names the same path but cites no item.
         const report = result.value;

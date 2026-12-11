@@ -653,7 +653,7 @@ export async function prepareEvaluation(
       parsed.value,
       source,
       sessions.length,
-      maxReads === 0 ? 0 : (ports.limits?.maxRequestsPerRound ?? 8),
+      maxReads,
       pullInput?.inventory.items,
     );
     record.status = "completed";

@@ -320,7 +320,10 @@ function compileMaterials(
     return { ok: false, issues: placeholderIssues };
   }
 
-  const visible = order === "visible" ? rendered.filter((entry) => entry.renderedLength) : rendered;
+  const visible =
+    order === "visible"
+      ? rendered.filter((entry) => entry.renderedLength || entry.state === "rendered")
+      : rendered;
   const blocks = visible.map((entry) => {
     if (entry.text === undefined) {
       return `<evidence ${headerAttributes(entry.id, entry.status, entry.conflictsWith)}/>`;

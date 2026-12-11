@@ -17,7 +17,7 @@ export function buildCodeReviewPrompt(
   const projections = new Map(manifest.items.map((item) => [item.id, item.render]));
   const sources = source.items.flatMap((item) => {
     const render = projections.get(item.id);
-    if (!render?.renderedLength) return [];
+    if (!render || (!render.renderedLength && render.state !== "rendered")) return [];
     const { id, role, path, side, version, startLine, endLine, complete } = item;
     const truncated = render.state === "truncated";
     // A rendered prefix may stop mid-line, including before the first citable line.

@@ -630,9 +630,6 @@ test("a late changed implementation and its unchanged caller reach the formal PR
                   ...(request.stepIndex === 0 ? { side: "current" } : {}),
                 },
               },
-              ...(request.stepIndex === 0
-                ? [{ session: 0, request: { kind: "read", path: "docs/notes-0.md" } }]
-                : []),
             ],
           }),
         };
