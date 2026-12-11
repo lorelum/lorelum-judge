@@ -107,6 +107,96 @@ function fixture(text = "first\nsecond\n", mode: "plain" | "escaped" = "plain") 
   return { context, raw, item, problem };
 }
 
+test("only bounded evidence gaps carry read selectors; old untyped questions remain valid", () => {
+  const { context, raw } = fixture();
+  const question = {
+    id: "q",
+    criterionId: "c1",
+    question: "What is the intended unit?",
+    reason: "Changes the recommendation.",
+    evidenceIds: [],
+  };
+  const read = { path: "consumer.ts", side: "new", startLine: 1, endLine: 24 };
+  for (const pending of [
+    question,
+    { ...question, kind: "author" },
+    { ...question, kind: "evidence", read },
+  ])
+    expect(validateReviewResultV2({ ...raw, pending: [pending] }, context).ok).toBe(true);
+  for (const pending of [
+    { ...question, kind: "author", read },
+    { ...question, kind: "evidence", read: { ...read, endLine: 25 } },
+  ])
+    expect(validateReviewResultV2({ ...raw, pending: [pending] }, context).ok).toBe(false);
+});
+
+test("a bad selector diagnoses the reply but preserves the independent question", () => {
+  const { context, raw, problem } = fixture();
+  const question = {
+    id: "q",
+    criterionId: "c1",
+    question: "Does the consumer expect a count of rows?",
+    reason: "This changes which values are compatible.",
+    evidenceIds: ["code"],
+  };
+  const selector = { path: "consumer.ts", side: "new", startLine: 1, endLine: 24 };
+  for (const [kind, read] of [
+    ["evidence", "consumer.ts"],
+    ["evidence", { ...selector, side: "current" }],
+    ["evidence", { ...selector, startLine: 25 }],
+    ["evidence", { ...selector, endLine: 25 }],
+    ["author", selector],
+  ] as const) {
+    const independent = { ...question, kind };
+    const input = { ...raw, problems: [problem], pending: [{ ...independent, read }] };
+    const assessed = assessCodeReviewResult(input, context);
+    expect(assessed.issues).toEqual([
+      expect.objectContaining({ path: expect.stringContaining("$.pending[0].read") }),
+    ]);
+    expect(validateReviewResultV2(input, context).ok).toBe(false);
+    expect(assessed.result?.pending).toEqual([independent]);
+    expect(assessed.result?.problems).toEqual([problem]);
+    expect(validateReviewResultV2(assessed.result, { ...context, allowPartial: true }).ok).toBe(
+      true,
+    );
+  }
+});
+
+test("selector salvage still rejects bad questions, references, ID collisions and verdicts", () => {
+  const { context, raw, problem } = fixture();
+  const pending = {
+    id: "q",
+    criterionId: "c1",
+    kind: "evidence",
+    question: "Does the consumer expect rows?",
+    reason: "Source needed.",
+    evidenceIds: [],
+    read: "invalid",
+  };
+  const assessed = assessCodeReviewResult(
+    {
+      ...raw,
+      problems: [problem],
+      pending: [
+        { ...pending, id: "bad-question", question: false },
+        { ...pending, id: "bad-ref", evidenceIds: ["not-shown"] },
+        { ...pending, id: "bad-criterion", criterionId: "not-a-criterion" },
+        { ...pending, id: problem.id },
+      ],
+      summary: [
+        { text: "problem", criterionIds: ["c1"], problemIds: [problem.id], evidenceIds: ["code"] },
+      ],
+    },
+    context,
+  );
+  expect(assessed.result?.pending).toEqual([]);
+  expect(assessed.result?.problems).toEqual([]);
+  expect(assessed.result?.summary).toEqual([]);
+  expect(assessed.issues.map((entry) => entry.path)).toContain("$.pending[1].evidenceIds");
+  const noVerdicts = assessCodeReviewResult({ ...raw, pending: [pending], verdicts: [] }, context);
+  expect(noVerdicts.result).toBeUndefined();
+});
+
 test("one missing criterion produces one diagnostic and keeps normalized legal verdicts", () => {
   const { context, raw } = fixture();
   raw.verdicts.pop();

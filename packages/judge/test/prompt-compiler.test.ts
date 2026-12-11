@@ -13,6 +13,7 @@ import {
   type PromptSpec,
   UNTRUSTED_NOTICE,
 } from "../src/index.js";
+import { compileCodePrompt } from "../src/prompt-compiler.js";
 
 function spec(overrides: Partial<PromptSpec> = {}): PromptSpec {
   return {
@@ -35,6 +36,22 @@ function must(result: CompileResult) {
   }
   return result.value;
 }
+
+test("code review spends the evidence budget in source priority order, not id order", () => {
+  const input = {
+    prompt: spec({ evidenceBudget: 4 }),
+    evidence: [present("z-implementation", "code"), present("a-docs", "docs")],
+  };
+  const review = must(compileCodePrompt(input));
+  const standard = must(compilePrompt(input));
+  expect(review.manifest.items.find((item) => item.id === "z-implementation")?.render?.state).toBe(
+    "rendered",
+  );
+  expect(review.manifest.items.find((item) => item.id === "a-docs")?.render?.state).toBe(
+    "withheld",
+  );
+  expect(review.promptIdentity).not.toBe(standard.promptIdentity);
+});
 
 function codes(result: CompileResult): string[] {
   return result.ok ? [] : result.issues.map((issue) => issue.code);

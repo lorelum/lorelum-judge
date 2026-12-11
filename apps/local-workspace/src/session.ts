@@ -6,6 +6,8 @@ import { ExecutionController } from "./execution-controller.js";
 import { ModelSelectionController } from "./model-selection.js";
 import { PlanningController } from "./planning-controller.js";
 import { ReviewController } from "./review-controller.js";
+import { ReviewTestController } from "./review-test.js";
+import type { ReviewTrace } from "./review-trace.js";
 import type { WorkspaceAction, WorkspaceCommand } from "./workspace-actions.js";
 import {
   type ActionResult,
@@ -42,17 +44,23 @@ export class SessionRouter {
   #resetting = false;
   readonly #chat: ChatController;
   readonly #review: ReviewController;
+  readonly #reviewTest: ReviewTestController;
   readonly #planning: PlanningController;
   readonly #execution: ExecutionController;
   readonly #models: ModelSelectionController;
   readonly #routes: ReadonlyMap<string, Handler>;
 
   constructor(
-    options: { readonly configuredModel?: HostModel; readonly githubToken?: string } = {},
+    options: {
+      readonly configuredModel?: HostModel;
+      readonly githubToken?: string;
+      readonly writeReviewTrace?: (trace: ReviewTrace) => void;
+    } = {},
   ) {
     const githubToken = options.githubToken ? checkedBearerKey(options.githubToken) : undefined;
     if (options.githubToken && githubToken) this.#secrets.add(options.githubToken).add(githubToken);
     const emit: Emit = this.#emit.bind(this);
+    this.#reviewTest = new ReviewTestController(emit);
     const safeText = (text: string) => secretMask(this.#secrets)(text);
     const refuseSecrets = (value: unknown) => {
       for (const key of this.#secrets)
@@ -72,6 +80,16 @@ export class SessionRouter {
           this.#secrets.add(raw).add(normalized);
         },
         reset: () => this.#reset("modelChanged"),
+        startReviewTest: (selected) => {
+          if (
+            this.#review.run ||
+            this.#planning.run ||
+            this.#execution.resources.running ||
+            this.#chat.run
+          )
+            throw new WorkspaceRejection("Another background operation is running");
+          this.#reviewTest.start(selected);
+        },
         emit,
         rejected: (e, key) => this.#rejected(e, key),
       },
@@ -89,10 +107,18 @@ export class SessionRouter {
       emit,
       configuredSelection,
       turnId,
-      backgroundBusy: () => this.#execution.resources.running || !!this.#planning.run,
+      backgroundBusy: () =>
+        this.#reviewTest.running || this.#execution.resources.running || !!this.#planning.run,
       replacePlan: () => this.#reset("planReplaced"),
       refuseSecrets,
       githubToken,
+      writeReviewTrace:
+        options.writeReviewTrace &&
+        ((trace) => {
+          if (!this.safeReviewTrace(trace))
+            throw new WorkspaceRejection("Credential disclosure refused");
+          options.writeReviewTrace?.(trace);
+        }),
       track: (work) => {
         void this.#track(work);
       },
@@ -137,6 +163,7 @@ export class SessionRouter {
   #reset(reason: ResetReason) {
     this.#resetting = true;
     try {
+      if (reason === "modelChanged" || reason === "closed") this.#reviewTest.reset();
       for (const owner of [this.#review, this.#chat, this.#execution, this.#planning])
         owner.reset(reason);
     } finally {
@@ -227,6 +254,23 @@ export class SessionRouter {
     };
   }
 
+  safeReviewTrace(trace: ReviewTrace | null): ReviewTrace | null {
+    if (!trace) return null;
+    for (const secret of this.#secrets) if (containsSecret(trace, secret, true)) return null;
+    return trace;
+  }
+  /** Trusted host imports only. Neither operation is exposed as a browser command. */
+  seedPublicPullSource(input: Parameters<ReviewController["seedPublicPullSource"]>[0]): void {
+    if (this.#closed || this.#sequence !== 0)
+      throw new WorkspaceRejection("Source preload requires a fresh session");
+    this.#review.seedPublicPullSource(input);
+  }
+  restoreFailedEvaluation(input: Parameters<ReviewController["restoreFailedEvaluation"]>[0]): void {
+    const selected = this.#models.current;
+    if (this.#closed || this.#sequence !== 1 || selected?.mode !== "configured")
+      throw new WorkspaceRejection("Restore requires a fresh configured session");
+    this.#review.restoreFailedEvaluation(input, selected);
+  }
   snapshot(): WorkspaceState {
     return this.#snapshot(this.#secrets);
   }
@@ -237,6 +281,7 @@ export class SessionRouter {
         sessionId: this.#id,
         sequence: this.#sequence,
         model: this.#models.view(),
+        reviewTest: this.#reviewTest.view(),
         ...this.#chat.view(),
         ...this.#review.view(),
         ...this.#planning.view(),

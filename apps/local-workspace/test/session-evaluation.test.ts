@@ -486,62 +486,74 @@ test("review cancellation emits terminal statuses before the first model call", 
   expect(decodeWorkspaceCommand("evaluation.cancel", {})).toBeNull();
   unsubscribe();
 });
-test("failed evaluation terminates chained suggestions without a pending approval or extra model call", async () => {
-  let requests = 0;
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch() {
-      requests++;
-      return new Response("private provider review failure", { status: 503 });
-    },
-  });
-  try {
-    const session = new SessionRouter({
-      configuredModel: {
-        endpoint: `http://127.0.0.1:${server.port}/v1`,
-        config: { model: "review-model" },
+test.each([503, 429])(
+  "HTTP %d in preparation terminates chained suggestions without an extra model call",
+  async (status) => {
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        requests++;
+        return new Response("private provider review failure", { status });
       },
     });
-    const selected = await call(session, "model.configured", {});
-    const finished = Promise.withResolvers<void>();
-    const unsubscribe = session.subscribe(() => {
-      const state = session.snapshot();
-      if (state.reviewTurns[0]?.suggestions?.status === "failed") finished.resolve();
-    });
-    const started = await call(session, "evaluation.start", {
-      selectionId: selectedModel(selected.state).selectionId,
-      target: { kind: "snippet", text: "const x = 1;" },
-      includeSuggestions: true,
-    });
-    expect(started.ok).toBe(true);
-    await finished.promise;
-    const result = session.snapshot();
-    expect(result.reviewTurns[0]?.evaluation?.report?.status).toBe("failed");
-    expect(result.evaluation?.identity).toBeNull();
-    expect(result.executionDisclosure).toBeNull();
-    expect(JSON.stringify(result)).toContain("HTTP 503");
-    expect(JSON.stringify(result)).not.toContain("private provider review failure");
-    expect(result).toMatchObject({
-      reviewTurns: [
-        {
-          kind: "evaluation",
-          suggestions: { status: "failed", issues: [{ code: "evaluation_unusable" }] },
-          progress: { operations: [{ kind: "model", status: "failed", httpStatus: 503 }] },
+    try {
+      const session = new SessionRouter({
+        configuredModel: {
+          endpoint: `http://127.0.0.1:${server.port}/v1`,
+          config: { model: "review-model" },
         },
-      ],
-    });
-    const planning = await call(session, "planning.fromEvaluation", {
-      id: "plan",
-      evaluationId: "missing",
-      sourceIdentity: "missing",
-      text: "Fix the issues",
-    });
-    expect(planning.ok).toBe(false);
-    expect(planning.error?.message).toBe("A usable evaluation is required for planning");
-    expect(requests).toBe(1);
-    unsubscribe();
-  } finally {
-    server.stop(true);
-  }
-});
+      });
+      const selected = await call(session, "model.configured", {});
+      const finished = Promise.withResolvers<void>();
+      const unsubscribe = session.subscribe(() => {
+        const state = session.snapshot();
+        if (state.reviewTurns[0]?.suggestions?.status === "failed") finished.resolve();
+      });
+      const started = await call(session, "evaluation.start", {
+        selectionId: selectedModel(selected.state).selectionId,
+        target: { kind: "snippet", text: "const x = 1;" },
+        includeSuggestions: true,
+      });
+      expect(started.ok).toBe(true);
+      await finished.promise;
+      const result = session.snapshot();
+      expect(result.reviewTurns[0]?.evaluation?.report?.status).toBe("failed");
+      expect(result.evaluation?.identity).toBeNull();
+      expect(result.executionDisclosure).toBeNull();
+      expect(JSON.stringify(result)).toContain(`HTTP ${status}`);
+      if (status === 429) {
+        const diagnostic = result.reviewTurns[0]?.evaluation?.issues?.findLast(
+          (issue) => issue.code === "http_error",
+        );
+        expect(diagnostic?.message).toContain("准备证据");
+        expect(diagnostic?.message).toContain("上游限流原因未知");
+        expect(diagnostic?.message).not.toMatch(/配额|余额|请求 ID|秒后重试/);
+        expect(result.reviewTurns[0]?.canRetryFormal).toBe(false);
+      }
+      expect(JSON.stringify(result)).not.toContain("private provider review failure");
+      expect(result).toMatchObject({
+        reviewTurns: [
+          {
+            kind: "evaluation",
+            suggestions: { status: "failed", issues: [{ code: "evaluation_unusable" }] },
+            progress: { operations: [{ kind: "model", status: "failed", httpStatus: status }] },
+          },
+        ],
+      });
+      const planning = await call(session, "planning.fromEvaluation", {
+        id: "plan",
+        evaluationId: "missing",
+        sourceIdentity: "missing",
+        text: "Fix the issues",
+      });
+      expect(planning.ok).toBe(false);
+      expect(planning.error?.message).toBe("A usable evaluation is required for planning");
+      expect(requests).toBe(1);
+      unsubscribe();
+    } finally {
+      server.stop(true);
+    }
+  },
+);

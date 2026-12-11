@@ -9,10 +9,17 @@
       "types": "./src/index.ts",
       "bun": "./src/index.ts",
       "import": "./dist/index.js"
+    },
+    "./diagnostics": {
+      "types": "./src/diagnostics.ts",
+      "browser": "./src/diagnostics.ts",
+      "bun": "./src/diagnostics.ts",
+      "import": "./dist/diagnostics.js"
     }
   },
   "files": [
     "dist",
+    "src/diagnostics.ts",
     "README.md"
   ],
   "scripts": {

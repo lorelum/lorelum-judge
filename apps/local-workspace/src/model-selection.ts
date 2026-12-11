@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import type { ModelPort } from "@lorelum/judge-runtime";
 import {
   type ConfiguredSelection,
   type Emit,
@@ -7,6 +6,7 @@ import {
   type ModelSelection,
   pathText,
 } from "./controller-context.js";
+import type { ObservedModelPort } from "./model.js";
 import { createConfiguredModel, createOfflineModel } from "./model.js";
 import type { WorkspaceCommand } from "./workspace-actions.js";
 import {
@@ -25,6 +25,7 @@ interface ModelDependencies {
   readonly secrets: ReadonlySet<string>;
   rememberCredential(raw: string, normalized: string): void;
   reset(): void;
+  startReviewTest(selection: ConfiguredSelection): void;
   emit: Emit;
   rejected(error: unknown, candidate: string): ActionResult;
 }
@@ -86,6 +87,7 @@ export class ModelSelectionController {
           selectionId: model.selectionId,
           recipient: model.recipient,
           config: model.config,
+          fastReviewAvailable: !!model.fastReviewModel,
         }
       : { mode: model.mode, recipient: model.recipient, config: null };
   }
@@ -108,13 +110,13 @@ export class ModelSelectionController {
     checkRecipient(host.endpoint, check);
     if (selected.recipient !== host.endpoint) checkRecipient(selected.recipient, check);
     check(selected.config);
-    const model: ModelPort = {
-      generate: async (request) => {
+    const guarded = (port: ObservedModelPort): ObservedModelPort => ({
+      generate: async (request, observer) => {
         request.signal.throwIfAborted();
         refuseCredentialDisclosure(request, this.deps.secrets);
-        return selected.model.generate(request);
+        return port.generate(request, observer);
       },
-    };
+    });
     if (raw && credential) this.deps.rememberCredential(raw, credential);
     this.#hostModel = host;
     this.#current = {
@@ -122,12 +124,15 @@ export class ModelSelectionController {
       selectionId: randomUUID(),
       endpoint: host.endpoint,
       ...selected,
-      model,
+      model: guarded(selected.model),
+      ...(selected.fastReviewModel ? { fastReviewModel: guarded(selected.fastReviewModel) } : {}),
     };
   }
 
   execute({ action, payload }: ModelCommand): void | ActionResult {
     switch (action) {
+      case "model.reviewTest":
+        return this.deps.startReviewTest(this.requireConfiguredSelection(payload.selectionId));
       case "model.offline": {
         const targetPath = pathText(payload.targetPath);
         const { replacement, checkDescription } = payload;

@@ -100,7 +100,7 @@ describe("local workspace HTTP boundary", () => {
       expect(boot.state).toEqual(session.snapshot());
       expect(boot.token).toMatch(/^[0-9a-f]{64}$/);
       expect(otherBoot.token).not.toBe(boot.token);
-      for (const path of ["state", "events"]) {
+      for (const path of ["state", "events", `review-traces/${crypto.randomUUID()}`]) {
         expect((await fetch(`${server.url}/api/${path}`, { headers: client })).status).toBe(403);
         expect(
           (
@@ -114,6 +114,12 @@ describe("local workspace HTTP boundary", () => {
       const state = await fetch(`${server.url}/api/state`, { headers });
       expect(await state.json()).toEqual({ state: boot.state });
       expect(state.headers.get("cache-control")).toBe("no-store");
+      expect(
+        (await fetch(`${server.url}/api/review-traces/${crypto.randomUUID()}`, { headers })).status,
+      ).toBe(404);
+      expect((await fetch(`${server.url}/api/review-traces/not-a-uuid`, { headers })).status).toBe(
+        404,
+      );
       const action = `${server.url}/api/action/planning.stop`;
       expect(
         (
@@ -235,15 +241,19 @@ describe("local workspace HTTP boundary", () => {
     const { session, listeners, disconnected } = fixture();
     const server = createWorkspaceServer({ session });
     const aborters: AbortController[] = [];
+    const responses: Response[] = [];
     try {
       const { token } = await bootstrap(server.url);
       const headers = { ...client, "X-CSRF-Token": token };
       for (let i = 0; i < 16; i++) {
         const aborter = new AbortController();
         aborters.push(aborter);
-        expect(
-          (await fetch(`${server.url}/api/events`, { headers, signal: aborter.signal })).status,
-        ).toBe(200);
+        const response = await fetch(`${server.url}/api/events`, {
+          headers,
+          signal: aborter.signal,
+        });
+        responses.push(response);
+        expect(response.status).toBe(200);
       }
       expect(listeners.size).toBe(16);
       expect((await fetch(`${server.url}/api/events`, { headers })).status).toBe(429);
@@ -253,6 +263,7 @@ describe("local workspace HTTP boundary", () => {
       expect((await fetch(`${server.url}/api/events`, { headers })).status).toBe(200);
     } finally {
       for (const aborter of aborters) aborter.abort();
+      await Promise.allSettled(responses.map((response) => response.body?.cancel()));
       server.stop();
     }
   });

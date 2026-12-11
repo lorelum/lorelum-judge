@@ -18,6 +18,7 @@ planIdentity?: string
 execution?: ReviewExecutionV2
 preparation: Preparation[]
 result?: Result
+evidenceRecovery?: Recovery
 issues: Issue[]
 limitations: Strings
 previousReportIdentity?: string
@@ -35,6 +36,7 @@ kind: string
 base: string
 head: string
 mergeBase?: string
+changedPathCount?: number
 addedPaths?: Strings
 deletedPaths?: Strings
 }[]
@@ -342,6 +344,13 @@ id: string
 criterionId: string
 question: string
 reason: string
+kind?: ("author" | "evidence" | "coverage")
+read?: {
+path: string
+side: ("old" | "new")
+startLine: number
+endLine: number
+}
 evidenceIds: Ids
 }
 export interface FollowUp {
@@ -358,4 +367,19 @@ requestIdentity?: string
 responseIdentity?: string
 model?: string
 error?: string
+}
+export interface Recovery {
+pendingId: string
+formalInputIdentity: string
+planIdentity: string
+sourceIdentity: string
+item: Item
+requestIdentity?: string
+responseIdentity?: string
+observation?: {
+interpretation: string
+startLine: number
+endLine: number
+quote: string
+}
 }

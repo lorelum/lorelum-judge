@@ -24,11 +24,33 @@ export type ExecuteCodeReviewResult =
     }
   | { ok: false; issues: readonly ValidationIssue[] };
 
+/** The four comparisons guard the original inputs, instrument, evidence order and messages. */
+export interface PinnedCodeReview {
+  inputIdentity: string;
+  instrumentIdentity: string;
+  evidenceIdentity: string;
+  renderIdentity: string;
+}
+
+export function matchesPinnedCodeReview(
+  actual: Omit<PinnedCodeReview, "renderIdentity"> & { renderIdentity: string | undefined },
+  pinned: PinnedCodeReview,
+): boolean {
+  return (
+    actual.inputIdentity === pinned.inputIdentity &&
+    actual.instrumentIdentity === pinned.instrumentIdentity &&
+    actual.evidenceIdentity === pinned.evidenceIdentity &&
+    actual.renderIdentity === pinned.renderIdentity
+  );
+}
+
 export async function executeCodeReview(
   input: ExecuteReviewInput & {
     plan: ReviewPlan;
     source: SourceSnapshot;
     followUpReferences?: readonly string[];
+    /** A replay must reproduce all four identities before calling the model. */
+    pinned?: PinnedCodeReview;
   },
   ports: ReviewPorts,
 ): Promise<ExecuteCodeReviewResult> {
@@ -41,6 +63,18 @@ export async function executeCodeReview(
         : { followUpReferences: input.followUpReferences }),
     });
     if (!prepared.ok) return prepared;
+    const pinned = input.pinned;
+    if (pinned && !matchesPinnedCodeReview(prepared.value, pinned))
+      return {
+        ok: false,
+        issues: [
+          {
+            path: "$.pinned",
+            code: "identity_mismatch",
+            message: "无法复现原正式评价的请求和证据投影。",
+          },
+        ],
+      };
     const code = prepared.value.codeReview;
     if (code === undefined)
       return {

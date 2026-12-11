@@ -32,7 +32,7 @@ test("only the public base and named source fork are authorized by PR metadata",
     {
       url: "https://api.github.com/repos/org/project/pulls/7",
       authorization: `Bearer ${token}`,
-      redirect: "error",
+      redirect: "manual",
     },
   ]);
   expect(result.repositories).toEqual(["org/project", "Fork/Project"]);
@@ -60,7 +60,11 @@ test("malformed GitHub metadata cannot authorize a repository", async () => {
       "fixture-token",
       metadataResponse(metadata),
     );
-    expect(result).toEqual({ error: "无法核验 PR 的基础仓库与来源仓库。" });
+    expect(result).toEqual({
+      invalidate: true,
+      traceCode: "github_repository_mismatch",
+      error: "无法核验 PR 的基础仓库与来源仓库。",
+    });
   }
 });
 
@@ -72,7 +76,11 @@ test("a private base or head cannot be used, even when the API returns its metad
       { base: publicRef, head: privateRef },
     ]) {
       const result = await pullRequestRepositories(url, signal, token, metadataResponse(metadata));
-      expect(result).toEqual({ error: "只支持公开 PR，且基础仓库和来源仓库均须公开。" });
+      expect(result).toEqual({
+        invalidate: true,
+        traceCode: "github_visibility",
+        error: "只支持公开 PR，且基础仓库和来源仓库均须公开。",
+      });
     }
   }
 });

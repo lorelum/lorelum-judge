@@ -1,34 +1,9 @@
 import { expect, test } from "bun:test";
 import { Buffer } from "node:buffer";
-import { createHash } from "node:crypto";
 import type { ModelPort } from "@lorelum/judge-runtime";
 import { evaluateCode } from "../src/index.js";
 import { collectGithubSource } from "../src/sources/github.js";
-
-function blob(text: string | Uint8Array) {
-  const bytes = typeof text === "string" ? Buffer.from(text, "utf8") : Buffer.from(text);
-  return {
-    sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
-    size: bytes.length,
-    encoding: "base64",
-    content: bytes.toString("base64"),
-  };
-}
-function http(routes: Record<string, unknown>, observed: string[] = []): typeof globalThis.fetch {
-  return (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
-    expect(url.origin).toBe("https://api.github.com");
-    expect(init?.method).toBe("GET");
-    expect(init?.redirect).toBe("error");
-    const key = url.pathname + url.search;
-    observed.push(key);
-    const row = routes[key];
-    return new Response(JSON.stringify(row ?? { message: "Not found" }), {
-      status: row === undefined ? 404 : 200,
-      headers: { "Content-Type": "application/json" },
-    });
-  }) as typeof globalThis.fetch;
-}
+import { blob, http } from "./github-source.fixtures.js";
 
 test("fork PR uses merge-base trees, recovers a truncated tree and binds inline opinions and requirements", async () => {
   const base = "a".repeat(40);
@@ -88,8 +63,8 @@ test("fork PR uses merge-base trees, recovers a truncated tree and binds inline 
       .filter((item) => item.path === "src/a.ts")
       .map((item) => [item.side, item.version, item.text]),
   ).toEqual([
-    ["old", mergeBase, "old behavior\n"],
     ["new", head, "new behavior\n"],
+    ["old", mergeBase, "old behavior\n"],
   ]);
   expect(
     session.snapshot.items.some(
@@ -124,6 +99,165 @@ test("fork PR uses merge-base trees, recovers a truncated tree and binds inline 
     ),
   ).toBe(true);
   expect(observed.some((path) => path.includes("/pulls/3/files"))).toBe(false);
+});
+
+test("planner failure records moved PR pins instead of seeding a seemingly verified snapshot", async () => {
+  const target = "https://github.com/up/project/pull/1";
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const code = blob("export const value = 1;\n");
+  const pull = { base: { sha: base }, head: { sha: head, repo: { full_name: "up/project" } } };
+  const routes = {
+    "/repos/up/project/pulls/1": pull,
+    [`/repos/up/project/compare/${base}...${head}`]: { merge_base_commit: { sha: base } },
+    [`/repos/up/project/git/trees/${base}?recursive=1`]: { tree: [] },
+    [`/repos/up/project/git/trees/${head}?recursive=1`]: {
+      tree: [{ path: "a.ts", sha: code.sha, type: "blob", mode: "100644", size: code.size }],
+    },
+    [`/repos/up/project/git/blobs/${code.sha}`]: code,
+    "/repos/up/project/issues/1/comments?per_page=100&page=1": [],
+    "/repos/up/project/pulls/1/reviews?per_page=100&page=1": [],
+    "/repos/up/project/pulls/1/comments?per_page=100&page=1": [],
+  };
+  const result = await evaluateCode(
+    { target },
+    {
+      method: {
+        kind: "llm",
+        provider: { protocol: "openai.chat-completions/v1", adapterVersion: "1" },
+        endpointIdentity: `sha256:${"a".repeat(64)}`,
+        model: { provider: "offline", name: "failed-plan" },
+      },
+      allowModelDisclosure: true,
+      sources: { github: { fetch: http(routes) } },
+      model: {
+        async generate() {
+          pull.head.sha = "c".repeat(40);
+          throw new Error("planner unavailable");
+        },
+      },
+    },
+  );
+  if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  expect(result.value.status).toBe("failed");
+  expect(result.value.source.comparisons[0]?.head).toBe(head);
+  expect(result.value.source.consistent).toBe(false);
+  expect(result.value.source.issues.some(({ code }) => code === "source_changed")).toBe(true);
+});
+
+test("a bounded fork PR prioritizes implementation and reuses verified bytes across a rename", async () => {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const moved = blob("unchanged content\n");
+  const extra = blob("outside the output budget\n");
+  const entry = (path: string, { sha, size }: { sha: string; size: number }) => ({
+    path,
+    sha,
+    size,
+    type: "blob",
+    mode: "100644",
+  });
+  const observed: string[] = [];
+  const pull = "/repos/up/project/pulls/3";
+  const routes = {
+    [pull]: { base: { sha: base }, head: { sha: head, repo: { full_name: "fork/project" } } },
+    [`/repos/up/project/compare/${base}...fork%3A${head}`]: { merge_base_commit: { sha: base } },
+    [`/repos/up/project/git/trees/${base}?recursive=1`]: { tree: [entry("a.ts", moved)] },
+    [`/repos/fork/project/git/trees/${head}?recursive=1`]: {
+      tree: [entry("README.md", extra), entry("b.ts", moved)],
+    },
+    [`/repos/up/project/git/blobs/${moved.sha}`]: moved,
+    [`/repos/fork/project/git/blobs/${moved.sha}`]: moved,
+    [`/repos/fork/project/git/blobs/${extra.sha}`]: extra,
+    "/repos/up/project/issues/3/comments?per_page=100&page=1": [],
+    "/repos/up/project/pulls/3/reviews?per_page=100&page=1": [],
+    "/repos/up/project/pulls/3/comments?per_page=100&page=1": [],
+  };
+  const session = await collectGithubSource(
+    { kind: "github", url: "https://github.com/up/project/pull/3" },
+    { github: { fetch: http(routes, observed) }, limits: { maxFiles: 3, maxRequests: 9 } },
+  );
+  await session.verify();
+  expect(observed.filter((path) => path.includes("/git/blobs/"))).toEqual([
+    `/repos/fork/project/git/blobs/${moved.sha}`,
+  ]);
+  expect(observed).toHaveLength(9);
+  expect(observed.at(-1)).toBe(pull);
+  expect(session.snapshot.items.filter((item) => item.role === "target")).toMatchObject([
+    { path: "b.ts", side: "new", version: head, text: "unchanged content\n" },
+    { path: "a.ts", side: "old", version: base, text: "unchanged content\n" },
+  ]);
+  expect(session.snapshot.comparisons[0]).toMatchObject({
+    deletedPaths: ["a.ts"],
+    addedPaths: ["README.md", "b.ts"],
+  });
+  expect(session.snapshot.omitted).toEqual(["README.md"]);
+  expect(session.snapshot.issues.map(({ code }) => code)).toEqual(["byte_or_file_limit"]);
+});
+
+test("PR byte headroom admits a selected old side, not a different head or repository", async () => {
+  const base = "a".repeat(40);
+  const head = "b".repeat(40);
+  const old = blob("o".repeat(8));
+  const changed = blob(`${"n".repeat(77)}\nx\n`);
+  const other = blob("x".repeat(16));
+  const entry = (path: string, data: { sha: string; size: number }) => ({
+    path,
+    sha: data.sha,
+    size: data.size,
+    type: "blob",
+    mode: "100644",
+  });
+  const observed: string[] = [];
+  const fetch = http(
+    {
+      "/repos/up/project/pulls/3": {
+        base: { sha: base },
+        head: { sha: head, repo: { full_name: "fork/project" } },
+      },
+      [`/repos/up/project/compare/${base}...fork%3A${head}`]: { merge_base_commit: { sha: base } },
+      [`/repos/up/project/git/trees/${base}?recursive=1`]: {
+        tree: [entry("a.ts", old), entry("renamed.ts", changed)],
+      },
+      [`/repos/fork/project/git/trees/${head}?recursive=1`]: {
+        tree: [entry("a.ts", changed), entry("b.ts", other)],
+      },
+      [`/repos/fork/project/git/blobs/${changed.sha}`]: changed,
+      [`/repos/up/project/git/blobs/${old.sha}`]: old,
+      "/repos/up/project/issues/3/comments?per_page=100&page=1": [],
+      "/repos/up/project/pulls/3/reviews?per_page=100&page=1": [],
+      "/repos/up/project/pulls/3/comments?per_page=100&page=1": [],
+    },
+    observed,
+  );
+  const session = await collectGithubSource(
+    { kind: "github", url: "https://github.com/up/project/pull/3" },
+    { github: { fetch, repositories: ["up/project", "fork/project"] }, limits: { maxBytes: 100 } },
+    1,
+  );
+  // 80 bytes are in use; the remaining 20 could fit either blob, but the
+  // automatic pass must leave its 13-byte reserve for explicit reads.
+  expect(session.snapshot.items.filter((item) => item.role === "target")).toHaveLength(1);
+  await session.read({ kind: "read", path: "a.ts", side: "old" });
+  expect(session.snapshot.items.at(-1)).toMatchObject({
+    path: "a.ts",
+    side: "old",
+    version: base,
+    text: "o".repeat(8),
+  });
+  await session.read({ kind: "read", path: "renamed.ts", side: "old", startLine: 2, endLine: 2 });
+  expect(session.snapshot.items.at(-1)).toMatchObject({
+    path: "renamed.ts",
+    side: "old",
+    version: base,
+    text: "x",
+  });
+  await session.read({ kind: "read", path: "b.ts", side: "old" });
+  expect(session.snapshot.issues.at(-1)?.code).toBe("file_not_found");
+  expect(observed.filter((url) => url.includes("/git/blobs/"))).toEqual([
+    `/repos/fork/project/git/blobs/${changed.sha}`,
+    `/repos/up/project/git/blobs/${old.sha}`,
+  ]);
 });
 
 test("slash ref with multiple valid path interpretations is rejected rather than guessed", async () => {

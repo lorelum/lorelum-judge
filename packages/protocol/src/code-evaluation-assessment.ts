@@ -133,6 +133,40 @@ function readEntries<T>(
   return entries;
 }
 
+function readPending(raw: unknown, issues: ValidationIssue[]): Entry<PendingObservation>[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: Entry<PendingObservation>[] = [];
+  for (const [index, value] of raw.entries()) {
+    const path = `$.pending[${index}]`;
+    if (checks.pending(value)) {
+      const { read } = value;
+      if (
+        !read ||
+        (value.kind === "evidence" &&
+          read.endLine >= read.startLine &&
+          read.endLine - read.startLine < 24)
+      ) {
+        entries.push({ value, path });
+        continue;
+      }
+      issues.push(
+        issue(
+          `${path}.read`,
+          "only an evidence gap may request one ordered range of up to 24 lines",
+        ),
+      );
+    } else {
+      issues.push(...prefixIssues(schemaIssues(checks.pending.errors), path));
+    }
+    // Keep the original diagnostic (strict validation still fails). Only the
+    // separately valid question can survive, never any part of this selector.
+    if (typeof value !== "object" || value === null || !Object.hasOwn(value, "read")) continue;
+    const { read: _discarded, ...question } = value;
+    if (checks.pending(question)) entries.push({ value: question, path });
+  }
+  return entries;
+}
+
 export interface CodeReviewAssessment extends Assessment {
   readonly result?: ReviewResultV2;
 }
@@ -164,7 +198,7 @@ export function assessCodeReviewResult(
       );
       const issues: ValidationIssue[] = [...shapeIssues, ...assessed.issues];
       const problems = readEntries(record.problems, "problems", checks.problems, issues);
-      const pending = readEntries(record.pending, "pending", checks.pending, issues);
+      const pending = readPending(record.pending, issues);
       const followUps = readEntries(record.followUps, "followUps", checks.followUps, issues);
       const summaries = readEntries(record.summary, "summary", checks.summary, issues);
       const ids = new Map<string, number>();

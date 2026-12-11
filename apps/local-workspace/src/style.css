@@ -262,6 +262,12 @@ body {
   line-height: 1.75;
   color: var(--workspace-ink);
 }
+.action-brief strong {
+  font-weight: 700;
+}
+.action-brief > :first-child > strong {
+  font-size: 1.1em;
+}
 .chat-message.user .message-content {
   background: #eaf1e7;
 }

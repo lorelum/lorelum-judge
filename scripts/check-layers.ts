@@ -274,7 +274,9 @@ function checkImports(
       }
 
       const isLocalWorkspace = source.name === "@lorelum/judge-local-workspace";
-      if (isLocalWorkspace && specifier !== target.name) {
+      // This public entry contains only browser-safe diagnostic metadata guards.
+      const isBrowserDiagnostics = specifier === "@lorelum/provider-openai-compatible/diagnostics";
+      if (isLocalWorkspace && specifier !== target.name && !isBrowserDiagnostics) {
         recordFailure(failures, source, target, "application imports must use the package entry");
         continue;
       }

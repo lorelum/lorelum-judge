@@ -59,6 +59,8 @@ export interface SourceSnapshot {
     base: string;
     head: string;
     mergeBase?: string;
+    /** Number of changed paths from two complete pinned trees; renames count as two paths. */
+    changedPathCount?: number;
     /** Paths whose absence on the opposite side was established by the reader. */
     addedPaths?: string[];
     deletedPaths?: string[];
@@ -88,6 +90,9 @@ export interface PendingObservation {
   question: string;
   reason: string;
   evidenceIds: string[];
+  /** Historical untyped questions are not read authority. */
+  kind?: "author" | "evidence" | "coverage";
+  read?: { path: string; side: "old" | "new"; startLine: number; endLine: number };
 }
 export interface FollowUp {
   id: string;
@@ -139,6 +144,17 @@ export interface ReviewExecutionV2 {
   shownLines?: Record<string, number[]>;
   followUpReferences?: string[];
 }
+/** Supplemental evidence never replaces the measured formal result. */
+export interface EvidenceRecovery {
+  pendingId: string;
+  formalInputIdentity: string;
+  planIdentity: string;
+  sourceIdentity: string;
+  item: CodeSourceItem;
+  requestIdentity?: string;
+  responseIdentity?: string;
+  observation?: { interpretation: string; startLine: number; endLine: number; quote: string };
+}
 export interface CodeEvaluationReport {
   schema: "lorelum.judge.code-evaluation-report/v1";
   id: string;
@@ -151,6 +167,7 @@ export interface CodeEvaluationReport {
   execution?: ReviewExecutionV2;
   preparation: PreparationRecord[];
   result?: ReviewResultV2;
+  evidenceRecovery?: EvidenceRecovery;
   issues: SourceIssue[];
   limitations: string[];
   previousReportIdentity?: string;

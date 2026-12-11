@@ -12,11 +12,13 @@ async function cancelDuringVerification(restart: boolean) {
   let evaluated = false;
   let suggestionRequests = 0;
   let verificationSignal: AbortSignal | null | undefined;
+  let metadataChecked = false;
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
     if (url.origin !== "https://api.github.com") return originalFetch(input, init);
     expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${githubToken}`);
-    expect(init?.redirect).toBe("error");
+    expect(init?.redirect).toBe(metadataChecked ? "error" : "manual");
+    metadataChecked = true;
     const key = url.pathname + url.search;
     if (evaluated && key === "/repos/up/project/pulls/3") {
       verificationSignal = init?.signal;

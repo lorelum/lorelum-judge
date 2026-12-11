@@ -9,6 +9,7 @@ import type {
 } from "./code-evaluation.js";
 import { assessCodeReviewResult } from "./code-evaluation-assessment.js";
 import { deriveCodeEvaluationCompletion } from "./code-evaluation-completion.js";
+import { matchesRecoveryRecord } from "./code-evaluation-recovery.js";
 import { sourceSnapshotIdentity, validateSourceSnapshot } from "./code-evaluation-source.js";
 import { identifyValidated } from "./identity.js";
 import { validateMeasurementDefinitionV2 } from "./measurement-v2.js";
@@ -221,6 +222,13 @@ export function validateCodeEvaluationReport(raw: unknown): ValidationResult<Cod
       )
         issues.push(issue("$.result", "report result must come from a recorded attempt"));
     } else if (value.result) issues.push(issue("$.result", "result needs a recorded execution"));
+    if (value.evidenceRecovery && !matchesRecoveryRecord(value, value.evidenceRecovery))
+      issues.push(
+        issue(
+          "$.evidenceRecovery",
+          "supplemental evidence does not match the formal gap, source, pins, or quotation",
+        ),
+      );
     const completion = deriveCodeEvaluationCompletion(value);
     if (value.status !== completion.status)
       issues.push(issue("$.status", "report status must match its completion facts"));

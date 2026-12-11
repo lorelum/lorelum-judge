@@ -1,9 +1,14 @@
 import type { CodeEvaluationReport, CodeSuggestionReport } from "@lorelum/judge-protocol";
+import { Button } from "@lorelum/lumen-ui/components/button";
 import { Message } from "@lorelum/lumen-ui/pro/message";
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useState } from "react";
 import { readEvaluation } from "./evaluation-reading.js";
+import { type ObservationBrief, observationText } from "./reading-observation-brief.js";
+import { readObservations } from "./reading-observations.js";
+import { formalTransportFailure, reviewDiagnostic } from "./review-diagnostic.js";
 import { readReviewInput } from "./review-input.js";
-import { CopyReportText, TurnActivity } from "./turn-details.js";
+import { hasEvaluationMismatch, invalidEvaluationMessage } from "./review-validity.js";
+import { CopyReportText, ReportDetails, TurnActivity, TurnDiagnostic } from "./turn-details.js";
 import type { ActionPayloads } from "./workspace-actions.js";
 import type { Submission, WorkspaceConnectionView } from "./workspace-connection.js";
 import type { AnalysisKind, AnalysisResult, ReviewTurn } from "./workspace-contract.js";
@@ -33,9 +38,23 @@ function readAnalysis(
   kind: AnalysisKind,
   result: AnalysisResult,
   progress: ReviewTurn["progress"],
-): { summary: string; details?: string } {
+  trace: ReviewTurn["trace"],
+): { summary: string | ObservationBrief; hideReport?: boolean } {
   const report = kind === "evaluation" ? (result.report as CodeEvaluationReport | null) : null;
-  if (report?.result) return readEvaluation(report);
+  if (kind === "evaluation" && hasEvaluationMismatch(report, result.issues))
+    return {
+      hideReport: true,
+      summary:
+        !report && !result.text && result.observations?.length
+          ? readObservations(
+              result.observations,
+              result.issues,
+              result.materialGaps,
+              result.changeCoverage,
+            )
+          : invalidEvaluationMessage,
+    };
+  if (report?.result) return { summary: readEvaluation(report, result.changeCoverage) };
   const issues = (result.issues ?? []).map((issue) => issue.message);
   const status = `${analysisLabels[kind]}${analysisStatuses[result.status]}。`;
   if (kind === "evaluation") {
@@ -51,12 +70,17 @@ function readAnalysis(
       else if (report?.source.comparisons.length && progress.githubRequests)
         context.push("已取得 PR 的版本对比。");
       if (lastModel?.status === "cancelled")
-        context.push(`第 ${progress.modelRequests} 次模型请求在返回前被取消。`);
+        context.push(`第 ${progress.modelRequests} 次模型请求已取消。`);
       else if (progress.githubRequests && !progress.modelRequests)
-        context.push("任务停在读取 PR 资料这一步，还没开始模型评价。");
+        context.push("本轮已有 GitHub 请求，尚未调用模型。");
       const reason =
         result.status === "cancelled" ? "审查已停止，未能得出结论。" : "这次审查未能得出结论。";
-      const detail = issues.at(-1);
+      const prepFailed =
+        !report?.execution && report?.issues.some((issue) => issue.code === "preparation_failed");
+      const detail =
+        formalTransportFailure(result, trace)?.summary ??
+        issues.at(-1) ??
+        (prepFailed ? "评价准备失败，未发出正式评价请求。" : undefined);
       if (detail) context.push(detail);
       else if (lastError?.httpStatus !== undefined)
         context.push(
@@ -83,102 +107,85 @@ function readAnalysis(
   return { summary: [status, ...[...new Set(issues)].slice(0, 3)].join("\n\n") };
 }
 
-function reviewDiagnostic(result: AnalysisResult): string {
-  const report = result.report as CodeEvaluationReport | CodeSuggestionReport | null;
-  const lines: string[] = [];
-  for (const [label, issues] of [
-    ["宿主错误码", result.issues],
-    ["评价记录", report && "source" in report ? report.issues : null],
-  ] as const) {
-    if (!Array.isArray(issues)) continue;
-    const codes = new Set<string>();
-    for (const issue of issues) if (typeof issue?.code === "string") codes.add(issue.code);
-    if (codes.size) lines.push(`${label}：${[...codes].join(", ")}`);
-  }
-  if (Array.isArray(result.issues)) {
-    for (const issue of result.issues) {
-      if (
-        (issue?.code === "network_error" || issue?.code === "timeout") &&
-        typeof issue.message === "string"
-      )
-        lines.push(`传输诊断：${issue.message}`);
-    }
-  }
-  if (report && "execution" in report) {
-    for (const attempt of report.execution?.attempts ?? []) {
-      if (!attempt.startedAt || !attempt.finishedAt) continue;
-      const ms = Date.parse(attempt.finishedAt) - Date.parse(attempt.startedAt);
-      if (Number.isFinite(ms))
-        lines.push(`正式评价：${(ms / 1000).toFixed(1)} 秒（${attempt.status}）`);
-    }
-  }
-  return lines.join("\n");
-}
-
-function ReviewDiagnostic({ text }: { text: string }) {
+const ActionBrief = memo(function ActionBrief({ reading }: { reading: ObservationBrief }) {
   return (
-    <details className="result-panel">
-      <summary>查看诊断</summary>
-      <pre className="result-text">{text}</pre>
-      <CopyReportText text={text} label="复制诊断" />
-    </details>
+    <span className="action-brief">
+      <span>
+        <strong>{reading.lead}</strong>
+      </span>
+      {reading.sections.map(({ heading, entries }) => (
+        <span key={heading}>
+          {"\n\n"}
+          <strong>{heading}</strong>
+          {entries.map((entry) => (
+            <Fragment key={entry}>
+              {"\n• "}
+              {entry}
+            </Fragment>
+          ))}
+        </span>
+      ))}
+      {reading.notes.map((note) => (
+        <Fragment key={note}>
+          {"\n\n"}
+          {note}
+        </Fragment>
+      ))}
+    </span>
   );
-}
-
-function ReportDetails({
-  text,
-  title,
-  copyLabel,
-}: {
-  text: string;
-  title: string;
-  copyLabel: string;
-}) {
-  const [open, setOpen] = useState(false);
-  return (
-    <details className="result-panel" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>{title}</summary>
-      {open && (
-        <>
-          <CopyReportText text={text} label={copyLabel} />
-          <p className="result-text">{text}</p>
-        </>
-      )}
-    </details>
-  );
-}
+});
 
 function AnalysisReply({
   kind,
   result,
   progress,
+  trace,
+  savedPullHead,
 }: {
   kind: AnalysisKind;
   result: AnalysisResult;
   progress: ReviewTurn["progress"];
+  trace: ReviewTurn["trace"];
+  savedPullHead?: string | undefined;
 }) {
-  const { summary, details } = useMemo(
-    () => readAnalysis(kind, result, progress),
-    [kind, result, progress],
+  const { summary: reading, hideReport } = useMemo(
+    () => readAnalysis(kind, result, progress, trace),
+    [kind, result, progress, trace],
   );
+  const saved =
+    savedPullHead && !(kind === "evaluation" && result.report?.result)
+      ? `本轮使用已保存的 PR 版本 ${savedPullHead.slice(0, 8)}，GitHub 当前版本未核验。`
+      : "";
+  const brief =
+    typeof reading === "string"
+      ? undefined
+      : saved
+        ? { ...reading, notes: [saved, ...reading.notes] }
+        : reading;
+  const hasConclusion = !!brief || (!hideReport && !!result.report?.result);
   return (
     <>
       <Message.Content variant="plain" className="message-content">
-        {summary}
+        {brief ? (
+          <ActionBrief reading={brief} />
+        ) : (
+          typeof reading === "string" && (saved ? `${reading}\n\n${saved}` : reading)
+        )}
       </Message.Content>
       {kind === "evaluation" ? (
         <div className="evaluation-report">
-          {details && <p className="result-text">{details}</p>}
-          <div>
-            <CopyReportText
-              text={details ? `${summary}\n\n${details}` : summary}
-              label="复制评价报告"
-            />
-          </div>
-          {result.text && (
+          {brief && (
+            <div>
+              <CopyReportText
+                text={observationText(brief)}
+                label={hideReport ? "复制局部观察" : "复制评价报告"}
+              />
+            </div>
+          )}
+          {result.text && !hideReport && (
             <ReportDetails
               text={result.text}
-              title="查看审查记录（逐项判断与依据）"
+              title={hasConclusion ? "查看审查记录（逐项判断与依据）" : "查看取材与运行记录"}
               copyLabel="复制审查记录"
             />
           )}
@@ -202,10 +209,28 @@ function skippedAdvice(kind: AnalysisKind, result: AnalysisResult): boolean {
   );
 }
 
-export function ReviewResults({ turn, now }: { turn: ReviewTurn; now: number }) {
+export function ReviewResults({
+  turn,
+  connection,
+  planningMode,
+}: {
+  turn: ReviewTurn;
+  connection: WorkspaceConnectionView;
+  planningMode: boolean;
+}) {
   return (
     <>
-      <TurnActivity progress={turn.progress} now={now} />
+      <TurnActivity progress={turn.progress} now={connection.progressNow} />
+      {turn.kind === "evaluation" && (
+        <p className="muted">
+          {turn.reviewMode === "fast" ? "快速评价 · 优先审查关键片段" : "标准评价"}
+          {turn.retryOf && " · 复用原轮固定的来源、计划和证据，未重新核验当前来源"}
+        </p>
+      )}
+      {turn.trace && <TurnDiagnostic trace={turn.trace} report={turn.evaluation?.report} />}
+      {turn.savedPullHead && turn.evaluation?.status === "running" && (
+        <p role="status">使用已保存的 PR 版本 {turn.savedPullHead}，当前版本未核验。</p>
+      )}
       {(["evaluation", "suggestions"] as const).map((kind) => {
         const result = turn[kind];
         if (
@@ -215,12 +240,34 @@ export function ReviewResults({ turn, now }: { turn: ReviewTurn; now: number }) 
           skippedAdvice(kind, result)
         )
           return null;
-        const diagnostic = result.status !== "completed" && reviewDiagnostic(result);
         return (
           <Message key={kind} from="assistant" className="chat-message assistant">
             <Message.Header className="message-label">{analysisLabels[kind]}</Message.Header>
-            <AnalysisReply kind={kind} result={result} progress={turn.progress} />
-            {diagnostic && <ReviewDiagnostic text={diagnostic} />}
+            <AnalysisReply
+              kind={kind}
+              result={result}
+              progress={turn.progress}
+              trace={turn.trace}
+              savedPullHead={turn.savedPullHead}
+            />
+            {kind === "evaluation" && turn.canRetryFormal && (
+              <Button
+                disabled={planningMode || !connection.canStart}
+                onClick={() => {
+                  if (connection.canSubmit())
+                    void connection.action("evaluation.retry", { turnId: turn.id });
+                }}
+              >
+                用本轮已读取的代码继续评价
+              </Button>
+            )}
+            {result.status !== "completed" && (
+              <ReportDetails
+                title="查看诊断"
+                text={() => reviewDiagnostic(kind, result, turn.trace)}
+                copyLabel="复制诊断"
+              />
+            )}
           </Message>
         );
       })}
@@ -233,7 +280,7 @@ type ReviewRequest =
       kind: "evaluation";
       payload: Pick<
         ActionPayloads["evaluation.start"],
-        "target" | "request" | "includeSuggestions"
+        "target" | "request" | "includeSuggestions" | "reviewMode"
       >;
     }
   | {
@@ -245,6 +292,7 @@ export function reviewRequest(
   text: string,
   wholeSnippet: boolean,
   evaluationIdentity: string | null | undefined,
+  reviewMode?: "fast" | "standard",
 ): ReviewRequest | { kind: "chat" } | { kind: "error"; message: string } {
   const { request, snippet, pullRequests, includeSuggestions, unclosedFence } = wholeSnippet
     ? {
@@ -267,6 +315,7 @@ export function reviewRequest(
       kind: "evaluation",
       payload: {
         target,
+        ...(reviewMode ? { reviewMode } : {}),
         ...(request ? { request } : {}),
         ...(includeSuggestions ? { includeSuggestions: true } : {}),
       },
@@ -288,6 +337,7 @@ export function useSubmitReview(
   );
   useEffect(() => {
     if (!submittedReview) return;
+    if (connection.connectionIssue) submittedReview.restore();
     const turn = state?.reviewTurns.find((item) => item.id === submittedReview.id);
     if (!turn || turn.progress.endedAt === undefined) return;
     if (
@@ -297,7 +347,7 @@ export function useSubmitReview(
     )
       submittedReview.restore();
     setSubmittedReview(null);
-  }, [submittedReview, state?.reviewTurns]);
+  }, [submittedReview, state?.reviewTurns, connection.connectionIssue]);
 
   return async (
     review: ReviewRequest,
@@ -308,6 +358,7 @@ export function useSubmitReview(
     const task = beginTask("review", turnId);
     if (!task) return;
     const submission = submit();
+    setSubmittedReview({ ...submission, id: turnId });
     try {
       const started =
         review.kind === "evaluation"
@@ -316,9 +367,9 @@ export function useSubmitReview(
       if (started) {
         task.observe(started.activeRuns.review);
         if (review.kind === "evaluation") startConversationScope();
-        setSubmittedReview({ ...submission, id: turnId });
       } else {
         submission.restore();
+        setSubmittedReview(null);
       }
     } finally {
       finishTask(task);

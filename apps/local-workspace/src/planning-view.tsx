@@ -87,11 +87,12 @@ export function usePlanning(
   const [newPlan, setNewPlan] = useState(false);
   useEffect(() => {
     if (!submittedPlan || !state || state.sequence < submittedPlan.sequence) return;
+    if (connection.connectionIssue) submittedPlan.submission.restore();
     if (state.disclosure?.identity !== submittedPlan.previewId) {
       submittedPlan.submission.restore();
       setSubmittedPlan(null);
     }
-  }, [submittedPlan, state]);
+  }, [submittedPlan, state, connection.connectionIssue]);
 
   useEffect(() => {
     if (!(trackingPlan || planningMode) || !state?.plan) return;

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
+import { createReviewTraceStore } from "./review-trace-store.js";
 import { createWorkspaceServer } from "./server.js";
 import { SessionRouter } from "./session.js";
 
@@ -21,7 +22,9 @@ const githubAuth =
         windowsHide: true,
       });
 const githubToken = githubAuth?.status === 0 ? githubAuth.stdout.trim() : undefined;
+const traceStore = createReviewTraceStore();
 const session = new SessionRouter({
+  writeReviewTrace: traceStore.write,
   ...(githubToken ? { githubToken } : {}),
   ...(endpoint && model
     ? {
@@ -40,6 +43,7 @@ if (endpoint && model) {
   if (!selected.ok) throw new Error("Could not select the host-configured model at startup");
 }
 const server = createWorkspaceServer({
+  readReviewTrace: (id) => session.safeReviewTrace(traceStore.read(id)),
   session,
   staticDirectory: resolve(import.meta.dir, "../dist"),
   port,

@@ -99,7 +99,7 @@ test("page configuration selects a real provider only after disclosure authoriza
     expect(requests).toEqual([
       {
         authorization: `Bearer ${secret}`,
-        body: { model: "first", messages, stream: false },
+        body: { model: "first", messages, stream: true, stream_options: { include_usage: true } },
       },
     ]);
     expect(JSON.stringify([selected, preview, reply, events])).not.toContain(secret);
@@ -113,7 +113,12 @@ test("page configuration selects a real provider only after disclosure authoriza
     const noKey = await call(session, "chat.generate", nextApproval);
     expect(noKey.ok).toBe(true);
     expect(requests[1]?.authorization).toBeNull();
-    expect(requests[1]?.body).toEqual({ model: "second", messages, stream: false });
+    expect(requests[1]?.body).toEqual({
+      model: "second",
+      messages,
+      stream: true,
+      stream_options: { include_usage: true },
+    });
     expect((await call(session, "model.configured", {})).state.model?.mode).toBe("configured");
   } finally {
     server.stop(true);

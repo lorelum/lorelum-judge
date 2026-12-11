@@ -3,88 +3,9 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateCodeEvaluationReport, validateReviewExecutionV2 } from "@lorelum/judge-protocol";
-import type { ModelPort, ModelRequest } from "@lorelum/judge-runtime";
-import { type EvaluationPorts, evaluateCode } from "../src/index.js";
-
-const method: EvaluationPorts["method"] = {
-  kind: "llm",
-  provider: { protocol: "openai.chat-completions/v1", adapterVersion: "1" },
-  endpointIdentity: `sha256:${"a".repeat(64)}`,
-  model: { provider: "offline", name: "code-evaluation-test" },
-};
-
-const preparation = {
-  task: "inspect",
-  focus: [],
-  standards: ["behavior"],
-  requirements: [],
-  excluded: ["boundaries", "security", "concurrency", "performance", "maintenance"].map((id) => ({
-    id,
-    reason: "This test examines one explicit behavioral contract only.",
-  })),
-  reads: [],
-};
-
-function evaluatedResponse(request: ModelRequest, invalidLocation = false) {
-  const user = request.messages.find((message) => message.role === "user")?.content ?? "";
-  const marker = "Untrusted review context:\n";
-  const context = JSON.parse(user.slice(user.lastIndexOf(marker) + marker.length)) as {
-    sources: { id: string; role: string; startLine: number }[];
-  };
-  const item = context.sources.find((source) => source.role === "target");
-  if (item === undefined) throw new Error("test requires actual target evidence");
-  const criteria = [...user.matchAll(/^Criterion ([^ ]+) \((quality|contract),/gm)].map(
-    (match) => ({ id: match[1] ?? "", kind: match[2] }),
-  );
-  const contract = criteria.find((criterion) => criterion.kind === "contract");
-  const criterionId = contract?.id ?? criteria[0]?.id ?? "behavior";
-  const hasProblem = invalidLocation || contract !== undefined;
-  return {
-    schema: "lorelum.judge.review-result/v2",
-    verdicts: criteria.map((criterion) => ({
-      schema: "lorelum.judge.verdict/v1",
-      criterionId: criterion.id,
-      verdict: criterion.kind === "contract" ? "unmet" : hasProblem ? "weak" : "strong",
-      evidenceIds: [item.id],
-      rationale: contract
-        ? "The visible implementation returns all items rather than the explicit limit."
-        : "Assessment is limited to the provided function.",
-    })),
-    summary: [
-      {
-        text: hasProblem ? "可见实现与明确的条数约定不一致。" : "本次仅检查提供的函数。",
-        criterionIds: [criterionId],
-        problemIds: hasProblem ? ["limit"] : [],
-        evidenceIds: [item.id],
-      },
-    ],
-    problems: hasProblem
-      ? [
-          {
-            id: "limit",
-            criterionId,
-            title: "返回全部数据而非限定条数",
-            severity: "medium",
-            condition: "输入超过约定条数",
-            impact: "调用方收到超出约定的结果",
-            rationale: "实现直接返回原数组。",
-            evidenceIds: [item.id],
-            locations: [
-              {
-                itemId: item.id,
-                startLine: invalidLocation ? 999 : item.startLine,
-                endLine: invalidLocation ? 999 : item.startLine,
-              },
-            ],
-            attribution: "not_applicable",
-          },
-        ]
-      : [],
-    pending: [],
-    followUps: [],
-  };
-}
+import type { ModelPort } from "@lorelum/judge-runtime";
+import { evaluateCode } from "../src/index.js";
+import { evaluatedResponse, method, preparation } from "./code-evaluation.fixtures.js";
 
 test("source disclosure is denied before a model call and leaves the target unchanged", async () => {
   const root = await mkdtemp(join(tmpdir(), "judge-disclosure-"));
@@ -110,6 +31,8 @@ test("source disclosure is denied before a model call and leaves the target unch
       true,
     );
     expect(calls).toBe(0);
+    expect(result.text).toContain("无正式投影记录");
+    expect(result.text).not.toContain("完整可见 0 行");
     expect(await readFile(path, "utf8")).toBe(text);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -145,14 +68,10 @@ test("a preparation model cannot invent a user requirement", async () => {
 test("explicit requirements remain enforceable when preparation omits them", async () => {
   const model: ModelPort = {
     async generate(request) {
-      return {
-        kind: "message",
-        content: JSON.stringify(
-          request.messages[0]?.content.includes("You prepare")
-            ? preparation
-            : evaluatedResponse(request),
-        ),
-      };
+      const system = request.messages[0]?.content ?? "";
+      if (system.includes("You prepare"))
+        return { kind: "message", content: JSON.stringify(preparation) };
+      return { kind: "message", content: JSON.stringify(evaluatedResponse(request)) };
     },
   };
   const result = await evaluateCode(
@@ -171,6 +90,15 @@ test("explicit requirements remain enforceable when preparation omits them", asy
   expect(
     result.value.result?.verdicts.find((entry) => entry.criterionId === requirement?.id)?.verdict,
   ).toBe("unmet");
+  expect(result.text).toContain("代码片段第 1 行");
+  expect(result.text).toContain("输入超过约定条数");
+  expect(result.text).toContain("实现直接返回原数组。");
+  expect(result.text.match(/引用资料：代码片段/g)).toHaveLength(1);
+  expect(result.text.match(/The visible implementation returns all items/g)).toHaveLength(1);
+  expect(result.text).not.toMatch(/存在有限不足|存在实质问题/);
+  const linkedSummary = result.value.result?.summary[0];
+  expect(linkedSummary?.problemIds).toEqual(["limit"]);
+  expect(result.text).not.toContain(linkedSummary!.text);
 });
 
 test("an invented final line cannot produce a complete or clean report", async () => {
@@ -216,45 +144,6 @@ test("cancellation during preparation never starts formal evaluation", async () 
   expect(result.value.status).toBe("cancelled");
   expect(result.value.execution).toBeUndefined();
   expect(calls).toBe(1);
-});
-
-test("new-file attribution requires reader-established absence, not merely a new-side assertion", async () => {
-  const model: ModelPort = {
-    async generate(request) {
-      if (request.messages[0]?.content.includes("You prepare"))
-        return { kind: "message", content: JSON.stringify(preparation) };
-      const response = evaluatedResponse(request);
-      for (const problem of response.problems) problem.attribution = "introduced";
-      return { kind: "message", content: JSON.stringify(response) };
-    },
-  };
-  const added = await evaluateCode(
-    {
-      target: {
-        kind: "comparison",
-        old: [],
-        new: [{ path: "new.ts", text: "function list(items) { return items; }" }],
-      },
-      requirements: ["最多返回 20 条"],
-    },
-    { model, method, limits: { maxContextRounds: 0 } },
-  );
-  const unproven = await evaluateCode(
-    {
-      target: {
-        kind: "files",
-        files: [{ path: "new.ts", text: "function list(items) { return items; }" }],
-      },
-      requirements: ["最多返回 20 条"],
-    },
-    { model, method, limits: { maxContextRounds: 0 } },
-  );
-  if (!added.ok) throw new Error(JSON.stringify(added.issues));
-  if (!unproven.ok) throw new Error(JSON.stringify(unproven.issues));
-  expect(added.value.status).toBe("completed");
-  expect(added.value.result?.problems[0]?.attribution).toBe("introduced");
-  expect(unproven.value.status).toBe("partial");
-  expect(unproven.value.result?.problems).toEqual([]);
 });
 
 test("the requested projection budget also constrains final problem locations", async () => {
@@ -389,6 +278,44 @@ test("valid decisive verdicts cannot hide truncated final target coverage", asyn
     ),
   ).toBe(true);
   expect(result.value.status).toBe("partial");
+  expect(result.text).toContain("2 个目标路径，2 项材料，共 2 行");
+  expect(result.text).toContain("截断 1 项");
+  expect(result.text).toContain("完整可见 1 行");
+});
+
+test("the formal reviewer can cite the offered source IDs without citing a withheld file", async () => {
+  let formal = "";
+  const model: ModelPort = {
+    async generate(request) {
+      if (request.messages[0]?.content.includes("You prepare"))
+        return { kind: "message", content: JSON.stringify(preparation) };
+      formal = request.messages[1]?.content ?? "";
+      const reply = evaluatedResponse(request);
+      const ids = [...formal.matchAll(/<evidence id="([^"]+)"/g)].map((match) => match[1]!);
+      for (const paragraph of reply.summary) paragraph.evidenceIds = ids;
+      return { kind: "message", content: JSON.stringify(reply) };
+    },
+  };
+  const result = await evaluateCode(
+    {
+      target: {
+        kind: "files",
+        files: [
+          { path: "first.ts", text: "export const first = 1;".repeat(4) },
+          { path: "second.ts", text: "export const second = 2;".repeat(4) },
+        ],
+      },
+    },
+    { model, method, limits: { maxContextRounds: 0, evidenceBudget: 85 } },
+  );
+  if (!result.ok) throw new Error(JSON.stringify(result.issues));
+  const attempt = result.value.execution?.attempts[0];
+  const withheld = attempt?.evidenceBundle?.items.find((item) => item.render?.state === "withheld");
+  if (!withheld) throw new Error("expected a withheld source");
+  expect(formal).not.toContain(withheld.id);
+  expect(result.value.result?.summary[0]?.text).toBe("本次仅检查提供的函数。");
+  expect(attempt?.status).toBe("completed");
+  expect(result.value.status).toBe("partial");
 });
 
 test("unresolved opinion and previous-problem references keep the overall request partial", async () => {
@@ -441,44 +368,6 @@ test("unresolved opinion and previous-problem references keep the overall reques
   expect(result.value.status).toBe("partial");
 });
 
-test("criterion order does not reject complete or partial results, but changed rationale still does", async () => {
-  for (const invalidLocation of [false, true]) {
-    const model: ModelPort = {
-      async generate(request) {
-        if (request.messages[0]?.content.includes("You prepare"))
-          return { kind: "message", content: JSON.stringify(preparation) };
-        const response = evaluatedResponse(request, invalidLocation);
-        response.verdicts.reverse();
-        return { kind: "message", content: JSON.stringify(response) };
-      },
-    };
-    const result = await evaluateCode(
-      {
-        target: { kind: "snippet", text: "function list(items) { return items; }" },
-        requirements: ["最多返回 20 条"],
-      },
-      { model, method, limits: { maxContextRounds: 0 } },
-    );
-    if (!result.ok) throw new Error(JSON.stringify(result.issues));
-    expect(result.value.status).toBe(invalidLocation ? "partial" : "completed");
-    expect(
-      Object.fromEntries(
-        result.value.result?.verdicts.map((verdict) => [verdict.criterionId, verdict.verdict]) ??
-          [],
-      ),
-    ).toEqual({ behavior: "weak", "explicit-1": "unmet" });
-    if (!result.value.execution || !result.value.plan)
-      throw new Error("missing completed preparation or execution");
-    const corrupted = structuredClone(result.value.execution);
-    const verdict = corrupted.attempts[0]?.result?.verdicts[0];
-    if (!verdict) throw new Error("missing result verdict");
-    verdict.rationale = "Changed independently of the measurement.";
-    expect(validateReviewExecutionV2(corrupted, result.value.plan, result.value.source).ok).toBe(
-      false,
-    );
-  }
-});
-
 test("terminal LF, CRLF and CR in requirements and opinions do not invalidate their source ranges", async () => {
   const model: ModelPort = {
     async generate(request) {
@@ -521,100 +410,4 @@ test("terminal LF, CRLF and CR in requirements and opinions do not invalidate th
         .map((item) => item.endLine),
     ).toEqual([1, 1]);
   }
-});
-
-test("record validation cannot promote unknown or insufficient judgments to a completed report", async () => {
-  for (const judgment of ["unknown", "insufficient"]) {
-    const model: ModelPort = {
-      async generate(request) {
-        if (request.messages[0]?.content.includes("You prepare"))
-          return { kind: "message", content: JSON.stringify(preparation) };
-        const response = evaluatedResponse(request);
-        return {
-          kind: "message",
-          content: JSON.stringify({
-            ...response,
-            verdicts: response.verdicts.map((verdict) => ({
-              ...verdict,
-              verdict: judgment,
-              evidenceIds: [],
-              rationale: "必要的调用条件尚不可获得。",
-            })),
-          }),
-        };
-      },
-    };
-    const result = await evaluateCode(
-      { target: { kind: "snippet", text: "export const value = 1;" } },
-      { model, method, limits: { maxContextRounds: 0 } },
-    );
-    if (!result.ok) throw new Error(JSON.stringify(result.issues));
-    expect(result.value.execution?.attempts[0]?.status).toBe("completed");
-    expect(result.value.status).toBe("partial");
-    const changed = structuredClone(result.value);
-    changed.limitations = [];
-    expect(validateCodeEvaluationReport(changed).ok).toBe(true);
-    changed.status = "completed";
-    expect(validateCodeEvaluationReport(changed).ok).toBe(false);
-  }
-});
-
-test("explanatory text does not change completion of otherwise completed facts", async () => {
-  const model: ModelPort = {
-    async generate(request) {
-      return {
-        kind: "message",
-        content: JSON.stringify(
-          request.messages[0]?.content.includes("You prepare")
-            ? preparation
-            : evaluatedResponse(request),
-        ),
-      };
-    },
-  };
-  const result = await evaluateCode(
-    { target: { kind: "snippet", text: "export const value = 1;" } },
-    { model, method, limits: { maxContextRounds: 0 } },
-  );
-  if (!result.ok) throw new Error(JSON.stringify(result.issues));
-  expect(result.value.status).toBe("completed");
-  const annotated = structuredClone(result.value);
-  annotated.limitations = ["宿主补充说明，不是未完成或停止事实。"];
-  expect(validateCodeEvaluationReport(annotated).ok).toBe(true);
-});
-
-test("one missing criterion produces one assessment diagnostic", async () => {
-  const model: ModelPort = {
-    async generate(request) {
-      if (request.messages[0]?.content.includes("You prepare"))
-        return {
-          kind: "message",
-          content: JSON.stringify({
-            ...preparation,
-            standards: ["behavior", "boundaries"],
-            excluded: preparation.excluded.filter((entry) => entry.id !== "boundaries"),
-          }),
-        };
-      const response = evaluatedResponse(request);
-      return {
-        kind: "message",
-        content: JSON.stringify({
-          ...response,
-          verdicts: response.verdicts.filter((verdict) => verdict.criterionId !== "boundaries"),
-        }),
-      };
-    },
-  };
-  const result = await evaluateCode(
-    { target: { kind: "snippet", text: "export const value = 1;" } },
-    { model, method, limits: { maxContextRounds: 0 } },
-  );
-  if (!result.ok) throw new Error(JSON.stringify(result.issues));
-  expect(result.value.status).toBe("partial");
-  expect(
-    result.value.execution?.attempts[0]?.issues?.filter(
-      (issue) => issue.code === "missing_verdict",
-    ),
-  ).toHaveLength(1);
-  expect(result.value.result?.verdicts.map((verdict) => verdict.criterionId)).toEqual(["behavior"]);
 });

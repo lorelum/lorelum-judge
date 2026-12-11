@@ -1,5 +1,6 @@
 import type { WorkflowSessionEvent } from "@lorelum/judge-protocol";
 import type { ModelGenerationConfig, ModelPort } from "@lorelum/judge-runtime";
+import type { ObservedModelPort } from "./model.js";
 import { WorkspaceRejection } from "./workspace-contract.js";
 
 export type HostModel = {
@@ -11,7 +12,8 @@ export type ConfiguredSelection = {
   readonly mode: "configured";
   readonly selectionId: string;
   readonly recipient: string;
-  readonly model: ModelPort;
+  readonly model: ObservedModelPort;
+  readonly fastReviewModel?: ObservedModelPort;
   readonly config: ModelGenerationConfig;
   readonly endpoint: string;
   readonly offline?: never;

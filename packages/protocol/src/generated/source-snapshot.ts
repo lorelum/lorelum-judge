@@ -15,6 +15,7 @@ kind: string
 base: string
 head: string
 mergeBase?: string
+changedPathCount?: number
 addedPaths?: Strings
 deletedPaths?: Strings
 }[]

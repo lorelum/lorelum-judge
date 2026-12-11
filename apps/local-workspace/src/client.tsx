@@ -45,7 +45,13 @@ function App() {
           </div>
           <span className="state" data-active={hostRunning}>
             <span className="state-dot" />
-            {state ? (hostRunning ? "任务运行中" : "就绪") : "正在连接"}
+            {connection.connectionIssue
+              ? "状态未知"
+              : state
+                ? hostRunning
+                  ? "任务运行中"
+                  : "就绪"
+                : "正在连接"}
           </span>
           <aside aria-label="工作区设置">
             <Button size="sm" variant="flat" onClick={() => setSettings("model")}>
@@ -79,6 +85,21 @@ function App() {
             {error}
           </p>
         )}
+        {connection.connectionIssue && (
+          <p role="status" className="notice">
+            {connection.connectionIssue === "replaced"
+              ? "本地服务已更换会话。"
+              : connection.connectionIssue === "denied"
+                ? "本页的会话凭据已失效。"
+                : "暂时无法确认原会话状态。"}
+            最后确认于 {new Date(connection.progressNow).toLocaleTimeString()}
+            ，计时停在该时刻，后续进展未知。 本页不会自动重新提交。可保留此页和草稿，
+            <a href="/" target="_blank" rel="noreferrer">
+              在新标签页查看工作区
+            </a>
+            。
+          </p>
+        )}
         <main>
           <Card className="section conversation">
             <div className="conversation-heading">
@@ -104,11 +125,7 @@ function App() {
             </div>
             {planningMode && <SelectedConflictsHint planning={planning} />}
             {!state?.model && <p className="notice model-notice">请先在模型设置中选择模型。</p>}
-            <ChatTranscript
-              history={history}
-              planningMode={planningMode}
-              progressNow={connection.progressNow}
-            />
+            <ChatTranscript history={history} planningMode={planningMode} connection={connection} />
             {planningMode && (
               <PlanningView
                 connection={connection}

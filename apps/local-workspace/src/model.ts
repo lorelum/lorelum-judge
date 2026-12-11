@@ -5,32 +5,19 @@ import {
   type ModelRequest,
   validateGenerationConfig,
 } from "@lorelum/judge-runtime";
-import { createOpenAiCompatibleModel, describeEndpoint } from "@lorelum/provider-openai-compatible";
+import {
+  createOpenAiCompatibleModel,
+  describeEndpoint,
+  readProviderRequestId,
+} from "@lorelum/provider-openai-compatible";
 
-const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+interface TransportObserver {
+  onHeaders(status: number, format: "SSE" | "JSON" | "其他", requestId?: string): void;
+  onFirstText?(): void;
+}
 
-async function workspaceFetch(input: Parameters<typeof fetch>[0], init?: RequestInit) {
-  // Generation can be quiet; the session owns cancellation instead of a socket idle timer.
-  const response = await fetch(input, { ...init, redirect: "error", timeout: false });
-  if (!response.ok || !response.body) return response; // The provider cancels HTTP errors.
-
-  let remaining = MAX_RESPONSE_BYTES;
-  const limited = new TransformStream<Uint8Array, Uint8Array>({
-    start(controller) {
-      const length = response.headers.get("content-length");
-      if (length !== null && /^\d+$/.test(length) && Number(length) > remaining)
-        controller.error(new RangeError("Model response exceeds byte limit"));
-    },
-    transform(chunk, controller) {
-      if (chunk.byteLength > remaining) throw new RangeError("Model response exceeds byte limit");
-      remaining -= chunk.byteLength;
-      if (chunk.byteLength) controller.enqueue(chunk);
-    },
-  });
-  // A failed or aborted pipe cancels and unlocks the upstream body. The provider
-  // consumes only the bounded stream and classifies body failures as invalid_response.
-  const body = response.body.pipeThrough(limited, init?.signal ? { signal: init.signal } : {});
-  return new Response(body, { status: response.status });
+export interface ObservedModelPort extends ModelPort {
+  generate(request: ModelRequest, observer?: TransportObserver): ReturnType<ModelPort["generate"]>;
 }
 
 /** The recipient and fixed generation settings are shown before disclosure approval. */
@@ -39,7 +26,8 @@ export function createConfiguredModel(options: {
   readonly apiKey?: string;
   readonly config: ModelGenerationConfig;
 }): {
-  readonly model: ModelPort;
+  readonly model: ObservedModelPort;
+  readonly fastReviewModel?: ObservedModelPort;
   readonly recipient: string;
   readonly config: ModelGenerationConfig;
 } {
@@ -47,32 +35,68 @@ export function createConfiguredModel(options: {
   const config = Object.freeze(structuredClone(options.config));
   const validation = validateGenerationConfig(config);
   if (!validation.ok) throw new Error("Invalid model generation configuration");
-  const provider = createOpenAiCompatibleModel({
-    endpoint: endpoint.url,
-    ...(options.apiKey === undefined ? {} : { apiKey: options.apiKey }),
-    fetch: Object.assign(workspaceFetch, { preconnect: fetch.preconnect }),
-  });
-  const model: ModelPort = Object.freeze({
-    async generate(request: ModelRequest) {
-      if (request.config !== undefined) {
-        const requested = validateGenerationConfig(request.config);
-        if (
-          !requested.ok ||
-          requested.value.model !== config.model ||
-          requested.value.temperature !== config.temperature ||
-          requested.value.topP !== config.topP ||
-          requested.value.maxTokens !== config.maxTokens ||
-          requested.value.seed !== config.seed
-        ) {
-          throw new Error(
-            "Model request configuration differs from the approved host configuration",
-          );
+  const { apiKey } = options;
+  const fixedPort = (deepseekThinking?: "disabled"): ObservedModelPort =>
+    Object.freeze({
+      async generate(request: ModelRequest, observer?: TransportObserver) {
+        if (request.config !== undefined) {
+          const requested = validateGenerationConfig(request.config);
+          if (
+            !requested.ok ||
+            requested.value.model !== config.model ||
+            requested.value.temperature !== config.temperature ||
+            requested.value.topP !== config.topP ||
+            requested.value.maxTokens !== config.maxTokens ||
+            requested.value.seed !== config.seed
+          ) {
+            throw new Error(
+              "Model request configuration differs from the approved host configuration",
+            );
+          }
         }
-      }
-      return provider.generate({ ...request, config });
-    },
+        const provider = createOpenAiCompatibleModel({
+          endpoint: endpoint.url,
+          ...(apiKey === undefined ? {} : { apiKey }),
+          ...(deepseekThinking === undefined ? {} : { deepseekThinking }),
+          stream: true,
+          ...(observer?.onFirstText ? { onFirstText: () => observer.onFirstText?.() } : {}),
+          fetch: Object.assign(
+            async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+              // The session owns cancellation, including during quiet SSE periods.
+              const response = await fetch(input, { ...init, redirect: "error", timeout: false });
+              if (observer) {
+                const type = response.headers
+                  .get("content-type")
+                  ?.split(";", 1)[0]
+                  ?.trim()
+                  .toLowerCase();
+                const format =
+                  type === "text/event-stream"
+                    ? "SSE"
+                    : type === "application/json" || type?.endsWith("+json")
+                      ? "JSON"
+                      : "其他";
+                observer.onHeaders(
+                  response.status,
+                  format,
+                  readProviderRequestId(response.headers, apiKey),
+                );
+              }
+              return response;
+            },
+            { preconnect: fetch.preconnect },
+          ),
+        });
+        return provider.generate({ ...request, config });
+      },
+    });
+  const model = fixedPort();
+  return Object.freeze({
+    model,
+    ...(config.model === "deepseek-v4.1-flash" ? { fastReviewModel: fixedPort("disabled") } : {}),
+    recipient: endpoint.url,
+    config,
   });
-  return Object.freeze({ model, recipient: endpoint.url, config });
 }
 
 /** Deterministic local model: replaces one user-selected text file with user-supplied text. */

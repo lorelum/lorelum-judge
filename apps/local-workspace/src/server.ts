@@ -1,5 +1,6 @@
 import { readFile, realpath } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import type { ReviewTrace } from "./review-trace.js";
 import { decodeWorkspaceCommand, type WorkspaceCommand } from "./workspace-actions.js";
 import type { ActionResult, WorkflowEvent, WorkspaceState } from "./workspace-contract.js";
 
@@ -11,6 +12,7 @@ export interface WorkspaceSession {
 
 export interface WorkspaceServerOptions {
   session: WorkspaceSession;
+  readReviewTrace?: (id: string) => ReviewTrace | null;
   /** An explicitly supplied directory containing the built application. */
   staticDirectory?: string;
   port?: number;
@@ -135,6 +137,17 @@ export function createWorkspaceServer(options: WorkspaceServerOptions) {
             return json({ state: options.session.snapshot() });
           } catch {
             return json({ error: "Session unavailable" }, 500);
+          }
+        }
+        if (request.method === "GET" && url.pathname.startsWith("/api/review-traces/")) {
+          const id = url.pathname.slice("/api/review-traces/".length);
+          if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id))
+            return denied(404);
+          try {
+            const trace = options.readReviewTrace?.(id);
+            return trace ? json(trace) : denied(404);
+          } catch {
+            return denied(404);
           }
         }
         if (url.pathname === "/api/events" && request.method === "GET") {

@@ -1,4 +1,7 @@
 import {
+  type CodeSourceItem,
+  escapeEvidenceText,
+  normalizeEvidenceText,
   projectCodeSource,
   type ReviewPlan,
   type SourceSnapshot,
@@ -47,12 +50,40 @@ export const CODE_STANDARDS = [
 
 export type StandardId = (typeof CODE_STANDARDS)[number]["id"];
 
-export function evaluationEvidence(source: SourceSnapshot): EvidenceMaterial[] {
-  return source.items.map((item) => ({
+export function evaluationEvidence(
+  ordered: readonly CodeSourceItem[],
+  focusedIds?: ReadonlySet<string>,
+  focusBudget?: number,
+): EvidenceMaterial[] {
+  const materials = ordered.map((item) => ({
     id: item.id,
-    status: "present",
+    status: "present" as const,
     text: projectCodeSource(item),
   }));
+  if (!focusedIds?.size || focusBudget === undefined) return materials;
+  // Don't let one explicitly requested whole file hide every other selected
+  // link in a trace. Preserve request order among items that fit, then spend
+  // the remainder on the first oversized read before any unselected source.
+  const costs = [];
+  let total = 0;
+  for (const material of materials) {
+    if (!focusedIds.has(material.id)) break;
+    let cost = 0;
+    for (const _ of escapeEvidenceText(normalizeEvidenceText(material.text))) {
+      if (++cost > focusBudget) break;
+    }
+    costs.push({ id: material.id, cost });
+    total += cost;
+  }
+  if (total <= focusBudget) return materials;
+  const fits = new Set<string>();
+  for (const { id, cost } of costs.sort((a, b) => a.cost - b.cost)) {
+    if (cost > focusBudget) break;
+    fits.add(id);
+    focusBudget -= cost;
+  }
+  // Stable partition: maximize complete selected sources, not file fragments.
+  return materials.sort((a, b) => Number(fits.has(b.id)) - Number(fits.has(a.id)));
 }
 
 export interface PlanSelection {

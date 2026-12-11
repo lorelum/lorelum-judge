@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { createHash, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type {
   CodeSide,
   CodeSourceItem,
@@ -64,7 +64,7 @@ export class SourceCollector {
   private acquiredBytes = 0;
   private verifiedBytes = 0;
   private requests = 0;
-  private readonly namespace = randomUUID();
+  private readonly namespace = randomBytes(16).toString("base64url");
   private readonly seen = new Set<string>();
   private readonly emitted = new Set<string>();
 
@@ -107,7 +107,7 @@ export class SourceCollector {
     return !this.cancelled();
   }
 
-  canAcquireBytes(size: number, path: string, verifying = false): boolean {
+  canAcquireBytes(size: number, path: string, verifying = false, reservedBytes = 0): boolean {
     if (size > this.limits.maxFileBytes) {
       if (verifying)
         this.issue("verification_unavailable", "File exceeds raw verification byte limit", path);
@@ -115,7 +115,11 @@ export class SourceCollector {
       return false;
     }
     const used = verifying ? this.verifiedBytes : this.acquiredBytes;
-    if (!Number.isSafeInteger(size) || size < 0 || used + size > this.limits.maxBytes) {
+    if (
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      used + size > this.limits.maxBytes - reservedBytes
+    ) {
       if (verifying)
         this.issue("verification_unavailable", "Raw verification byte budget exhausted", path);
       else this.omit(path, "byte_limit", "Raw source acquisition byte budget exhausted");
@@ -147,6 +151,17 @@ export class SourceCollector {
     this.issue(code, message, path);
   }
 
+  canEmitItem(path: string, size: number, reservedSlots = 0, reservedBytes = 0): boolean {
+    if (
+      this.snapshot.items.length >= this.limits.maxFiles - reservedSlots ||
+      this.bytes + size > this.limits.maxBytes - reservedBytes
+    ) {
+      this.omit(path, "byte_or_file_limit", "Source output budget exhausted");
+      return false;
+    }
+    return true;
+  }
+
   add(input: {
     path: string;
     bytes: Uint8Array;
@@ -155,6 +170,8 @@ export class SourceCollector {
     role?: CodeSourceRole;
     provenance: CodeSourceItem["provenance"];
     request?: SourceReadRequest;
+    /** Keep the last literal hit and its neighboring lines for PR context selection. */
+    searchContextLines?: number;
     startLine?: number;
     complete?: boolean;
   }): void {
@@ -191,10 +208,24 @@ export class SourceCollector {
       this.omit(path, "lfs_pointer", "Git LFS pointer is not the referenced file content");
       return;
     }
-    if (request?.kind === "search" && !text.includes(request.query ?? "")) return;
+    const query = request?.kind === "search" ? request.query : undefined;
+    if (query !== undefined && !text.includes(query)) return;
     const origin = input.startLine ?? 1;
-    const start = Math.max(first, origin);
-    const end = Math.min(last ?? origin + lines.length - 1, origin + lines.length - 1);
+    let start = Math.max(first, origin);
+    let end = Math.min(last ?? origin + lines.length - 1, origin + lines.length - 1);
+    if (
+      input.searchContextLines !== undefined &&
+      query &&
+      !/[\r\n]/.test(query) &&
+      request?.startLine === undefined &&
+      last === undefined
+    ) {
+      // A symbol's first occurrence is frequently its import, not its use.
+      const hit = lines.findLastIndex((line) => line.includes(query));
+      if (hit < 0) return;
+      start = Math.max(start, origin + hit - input.searchContextLines);
+      end = Math.min(end, origin + hit + input.searchContextLines);
+    }
     if ((lines.length && start > end) || (!lines.length && first !== origin)) {
       this.issue("range_unavailable", "Requested source lines are unavailable", path);
       return;
@@ -202,21 +233,16 @@ export class SourceCollector {
     const selected =
       start === origin && end === origin + lines.length - 1
         ? text
-        : lines.slice(start - origin, end - origin + 1).join("\n");
+        : lines.slice(start - origin, end - origin + 1).join("\n") +
+          (lines[end - origin] === "" ? "\n" : "");
     const key = JSON.stringify([path, side, input.version, identity, start, end]);
     if (this.emitted.has(key)) return;
     const size = Buffer.byteLength(selected);
-    if (
-      this.snapshot.items.length >= this.limits.maxFiles ||
-      this.bytes + size > this.limits.maxBytes
-    ) {
-      this.omit(path, "byte_or_file_limit", "Source output budget exhausted");
-      return;
-    }
+    if (!this.canEmitItem(path, size)) return;
     this.bytes += size;
     this.emitted.add(key);
     this.snapshot.items.push({
-      id: `source:${this.namespace}:${createHash("sha256").update(key).digest("hex")}`,
+      id: `source:${this.namespace}:${this.emitted.size}`,
       role: input.role ?? "target",
       path,
       side,

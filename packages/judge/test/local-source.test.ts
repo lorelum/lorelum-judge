@@ -146,6 +146,20 @@ test("a verification budget refusal is uncertainty rather than an observed chang
   }
 });
 
+test("a requested blank line is still one original line, not an empty file", async () => {
+  const source = await collectDirectSource(
+    { kind: "files", files: [{ path: "a.ts", text: "first\r\n\r\nlast" }] },
+    {},
+  );
+  await source.read({ kind: "read", path: "a.ts", startLine: 2, endLine: 2 });
+  expect(source.snapshot.items.at(-1)).toMatchObject({
+    startLine: 2,
+    endLine: 2,
+    text: "\n",
+    complete: false,
+  });
+});
+
 test("local and supplied sources agree on mixed separators, slices and raw identity", async () => {
   const root = await mkdtemp(join(tmpdir(), "judge-source-lines-"));
   const path = join(root, "a.ts");

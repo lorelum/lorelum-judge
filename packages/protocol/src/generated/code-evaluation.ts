@@ -23,6 +23,7 @@ kind: Text
 base: Text
 head: Text
 mergeBase?: Text
+changedPathCount?: number
 addedPaths?: Strings
 deletedPaths?: Strings
 }[]
@@ -165,6 +166,13 @@ id: Id
 criterionId: Id
 question: Text
 reason: Text
+kind?: ("author" | "evidence" | "coverage")
+read?: {
+path: string
+side: ("old" | "new")
+startLine: number
+endLine: number
+}
 evidenceIds: Ids
 }
 export interface FollowUp {
@@ -186,6 +194,7 @@ planIdentity?: Identity
 execution?: ReviewExecutionV2
 preparation: Preparation[]
 result?: Result
+evidenceRecovery?: Recovery
 issues: Issue[]
 limitations: Strings
 previousReportIdentity?: Identity
@@ -397,6 +406,13 @@ id: string
 criterionId: string
 question: string
 reason: string
+kind?: ("author" | "evidence" | "coverage")
+read?: {
+path: string
+side: ("old" | "new")
+startLine: number
+endLine: number
+}
 evidenceIds: Ids1
 }
 export interface FollowUp1 {
@@ -413,4 +429,19 @@ requestIdentity?: Identity
 responseIdentity?: Identity
 model?: Text
 error?: Text
+}
+export interface Recovery {
+pendingId: Id
+formalInputIdentity: Identity
+planIdentity: Identity
+sourceIdentity: Identity
+item: Item
+requestIdentity?: Identity
+responseIdentity?: Identity
+observation?: {
+interpretation: string
+startLine: number
+endLine: number
+quote: string
+}
 }

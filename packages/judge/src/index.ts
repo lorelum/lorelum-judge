@@ -10,6 +10,7 @@ export * from "./review-prompt.js";
 export * from "./review-workflow.js";
 export * from "./rubric-compiler.js";
 export { collectCodeSources } from "./sources/index.js";
+export { canonicalGithubPullUrl, matchesSavedPullSource } from "./sources/saved-pull.js";
 export type {
   SourceLimits,
   SourceOptions,
