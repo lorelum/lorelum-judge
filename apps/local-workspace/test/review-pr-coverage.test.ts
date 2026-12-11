@@ -19,13 +19,20 @@ test.each(["within-budget", "over-budget", "invalid-json", "invalid-selection"] 
       const sha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
       const ref = (side === "old" ? "c" : "b").repeat(40);
       routes[`/repos/up/project/git/trees/${ref}?recursive=1`] = {
-        tree: paths.map((path) => ({
-          type: "blob",
-          mode: "100644",
-          path,
-          sha,
-          size: bytes.length,
-        })),
+        tree: [
+          ...paths.map((path) => ({ type: "blob", mode: "100644", path, sha, size: bytes.length })),
+          ...(scenario === "invalid-selection" && side === "new"
+            ? [
+                {
+                  type: "blob",
+                  mode: "100644",
+                  path: "src/oversized.ts",
+                  sha: "e".repeat(40),
+                  size: 100_000_000,
+                },
+              ]
+            : []),
+        ],
         truncated: false,
       };
       routes[`/repos/up/project/git/blobs/${sha}`] = {
@@ -130,6 +137,8 @@ test.each(["within-budget", "over-budget", "invalid-json", "invalid-selection"] 
           scenario === "invalid-json" ? "有效的单个 JSON 对象" : "补读引用了无效的来源会话",
         );
         expect(diagnostic).toContain("未发出正式评价请求");
+        if (scenario === "invalid-selection")
+          expect(diagnostic).toContain("未取得 src/oversized.ts");
         expect(diagnostic).not.toMatch(/完整展示 0|must-not-be-fetched|invalid fixture/);
       } else {
         expect(evaluation.report?.result).toBeDefined();

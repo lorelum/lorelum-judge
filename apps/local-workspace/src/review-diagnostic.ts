@@ -176,9 +176,7 @@ export function reviewDiagnostic(
     const scope =
       request?.materialGaps ??
       result.materialGaps ??
-      (evaluation &&
-        (!preparationIssue || evaluation.execution) &&
-        concreteMaterialGaps(evaluation));
+      (evaluation && concreteMaterialGaps(evaluation));
     if (scope) details.add(scope);
     else if (collectionLimited)
       details.add("本轮记录未指出具体文件或行段的展示缺口，不能从采集上限倒推出缺失位置。");
