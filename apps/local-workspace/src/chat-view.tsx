@@ -339,7 +339,7 @@ export function ChatComposer({
               {prEvidenceBudget[
                 supportsFastReview && fastReview ? "fast" : "standard"
               ].toLocaleString("en-US")}{" "}
-              个字符的固定版本证据，按实际内容使用。大 PR 会增加模型输入和用时。
+              个字符的固定版本证据。超出单次预算的内容不会全部进入正式评价。
             </p>
           )}
         <div className="composer-actions">

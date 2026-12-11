@@ -46,6 +46,9 @@ const tasks: Record<string, true> = {
 };
 const sourceSides: Record<string, true> = { current: true, old: true, new: true };
 
+/** Only adapter-independent rejection of returned preparation content. */
+export class InvalidPreparationReply extends Error {}
+
 function stringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((entry) => typeof entry === "string");
 }
@@ -57,7 +60,7 @@ export function validateSelection(
   maxReads: number,
   listedItems?: readonly { id: string; baselineId?: string }[],
 ): ContextSelection {
-  if (!isRecord(raw)) throw new Error("preparation output must be an object");
+  if (!isRecord(raw)) throw new InvalidPreparationReply("回复不是 JSON 对象");
   const keys: Record<string, true> = {
     task: true,
     focus: true,
@@ -68,28 +71,28 @@ export function validateSelection(
   };
   if (listedItems) keys.prioritize = true;
   if (Object.keys(raw).some((key) => !Object.hasOwn(keys, key)))
-    throw new Error("unknown preparation field");
+    throw new InvalidPreparationReply("回复包含未定义字段");
   if (
     typeof raw.task !== "string" ||
     !Object.hasOwn(tasks, raw.task) ||
     !stringArray(raw.focus) ||
     !stringArray(raw.standards)
   )
-    throw new Error("invalid preparation selection");
+    throw new InvalidPreparationReply("审查任务、关注点或检查项类型无效");
   const selectedStandards = raw.standards;
   const allowed = CODE_STANDARDS.map((entry) => entry.id as string);
   if (
     raw.standards.some((id) => !allowed.includes(id)) ||
     new Set(raw.standards).size !== raw.standards.length
   )
-    throw new Error("invalid selected standard");
+    throw new InvalidPreparationReply("检查项未知或重复");
   if (
     !Array.isArray(raw.requirements) ||
     !Array.isArray(raw.excluded) ||
     !Array.isArray(raw.reads) ||
     raw.reads.length > maxReads
   )
-    throw new Error("invalid preparation collections");
+    throw new InvalidPreparationReply("要求、排除项或补读列表无效，或补读数量超出上限");
   const requirements = raw.requirements.map((entry, index) => {
     if (
       !isRecord(entry) ||
@@ -98,12 +101,12 @@ export function validateSelection(
       typeof entry.source !== "string" ||
       Object.keys(entry).some((key) => key !== "text" && key !== "source")
     )
-      throw new Error("invalid requirement");
+      throw new InvalidPreparationReply("要求条目格式无效");
     if (
       entry.source !== "user" &&
       !source.items.some((item) => item.id === entry.source && item.role === "requirement")
     )
-      throw new Error("requirement has no authorized source");
+      throw new InvalidPreparationReply("要求未引用获准的来源");
     return { id: `requirement-${index + 1}`, text: entry.text, source: entry.source };
   });
   const excluded = raw.excluded.map((entry) => {
@@ -116,7 +119,7 @@ export function validateSelection(
       selectedStandards.includes(entry.id) ||
       Object.keys(entry).some((key) => key !== "id" && key !== "reason")
     )
-      throw new Error("invalid excluded standard");
+      throw new InvalidPreparationReply("排除的检查项无效或与已选检查项冲突");
     return { id: entry.id, reason: entry.reason };
   });
   if (
@@ -125,11 +128,11 @@ export function validateSelection(
       (id) => !selectedStandards.includes(id) && !excluded.some((entry) => entry.id === id),
     )
   )
-    throw new Error("standards must be selected or explicitly excluded");
+    throw new InvalidPreparationReply("检查项未完整选择或排除，或排除项重复");
   let prioritize: string[] | undefined;
   if (raw.prioritize !== undefined) {
     if (!listedItems || !stringArray(raw.prioritize) || raw.prioritize.length > source.items.length)
-      throw new Error("invalid source selection");
+      throw new InvalidPreparationReply("材料优先级列表无效");
     prioritize = raw.prioritize;
     const available = new Set<string>();
     for (const row of listedItems) {
@@ -137,7 +140,7 @@ export function validateSelection(
       if (row.baselineId) available.add(row.baselineId);
     }
     if (prioritize.some((id) => !available.delete(id)))
-      throw new Error("unknown or repeated source ID");
+      throw new InvalidPreparationReply("引用了未列出或重复的材料 ID");
   }
   const reads = raw.reads.map((entry) => {
     if (
@@ -148,15 +151,15 @@ export function validateSelection(
       entry.session >= sessionCount ||
       !isRecord(entry.request)
     )
-      throw new Error("invalid read session");
+      throw new InvalidPreparationReply("补读引用了无效的来源会话");
     if (Object.keys(entry).some((key) => key !== "session" && key !== "request"))
-      throw new Error("unknown read field");
+      throw new InvalidPreparationReply("补读包含未定义字段");
     const request = entry.request;
     if (
       !["read", "list", "search"].includes(String(request.kind)) ||
       typeof request.path !== "string"
     )
-      throw new Error("invalid read request");
+      throw new InvalidPreparationReply("补读类型或文件路径无效");
     const readKeys: Record<string, true> = {
       kind: true,
       path: true,
@@ -166,12 +169,12 @@ export function validateSelection(
       query: true,
     };
     if (Object.keys(request).some((key) => !Object.hasOwn(readKeys, key)))
-      throw new Error("unknown read request field");
+      throw new InvalidPreparationReply("补读选择器包含未定义字段");
     if (
       request.side !== undefined &&
       (typeof request.side !== "string" || !Object.hasOwn(sourceSides, request.side))
     )
-      throw new Error("invalid read side");
+      throw new InvalidPreparationReply("补读指定了无效的文件版本侧");
     for (const field of ["startLine", "endLine"] as const) {
       if (
         request[field] !== undefined &&
@@ -179,23 +182,23 @@ export function validateSelection(
           !Number.isSafeInteger(request[field]) ||
           request[field] < 1)
       )
-        throw new Error("invalid read range");
+        throw new InvalidPreparationReply("补读行号无效");
     }
     if (
       typeof request.startLine === "number" &&
       typeof request.endLine === "number" &&
       request.endLine < request.startLine
     )
-      throw new Error("reversed read range");
+      throw new InvalidPreparationReply("补读结束行小于起始行");
     if (request.query !== undefined && typeof request.query !== "string")
-      throw new Error("invalid search text");
+      throw new InvalidPreparationReply("补读搜索词类型无效");
     if (
       request.kind === "search" &&
       (typeof request.query !== "string" ||
         request.query.length === 0 ||
         request.query.length > 256)
     )
-      throw new Error("search needs bounded literal text");
+      throw new InvalidPreparationReply("补读搜索词为空或超出长度上限");
     return { session: entry.session, request: request as unknown as SourceReadRequest };
   });
   return {
@@ -636,13 +639,16 @@ export async function prepareEvaluation(
     );
     if (signal.aborted) throw new Error("cancelled");
     const facts = responseFacts(response);
-    if (facts === undefined || facts.metadata?.finishReason === "length")
-      throw new Error("invalid or truncated preparation response");
+    if (facts === undefined) throw new InvalidPreparationReply("没有可解析的文本回复");
+    if (facts.metadata?.finishReason === "length")
+      throw new InvalidPreparationReply("回复被模型输出长度限制截断");
     const responseIdentity = identityOf("lorelum.judge.preparation-response/v1", facts.content);
     if (responseIdentity.ok) record.responseIdentity = responseIdentity.identity;
     const parsed = parseJsonObject(facts.content);
     if (!parsed.ok)
-      throw new Error(`invalid preparation JSON: ${parsed.issues[0]?.code ?? "invalid"}`);
+      throw new InvalidPreparationReply(
+        `回复不是有效的单个 JSON 对象（${parsed.issues[0]?.code ?? "invalid"}）`,
+      );
     const selected = validateSelection(
       parsed.value,
       source,

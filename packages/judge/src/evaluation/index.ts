@@ -31,7 +31,7 @@ import {
   finalizeCodeEvaluationReport,
 } from "./finalize.js";
 import { evaluationEvidence, makeEvaluationPlan } from "./plan.js";
-import { type ContextSelection, prepareEvaluation } from "./prepare.js";
+import { type ContextSelection, InvalidPreparationReply, prepareEvaluation } from "./prepare.js";
 import { recoverEvidence } from "./recover.js";
 import { CODE_REPORT_RENDERER_VERSION, renderCodeEvaluation } from "./render.js";
 import type { EvaluateCodeInput, EvaluateCodeResult, EvaluationPorts } from "./types.js";
@@ -422,18 +422,28 @@ export async function evaluateCode(
       // A PR supplementary read supplies code, not new requirement sources.
       // No final planning call is needed just to hand that evidence to review.
       if (singlePull && selection && !roundReads) break;
-      selection = await prepareEvaluation(
-        taskRequest,
-        source,
-        sessionInventory,
-        preparationPorts,
-        controller.signal,
-        preparation,
-        round,
-        roundReads,
-        focusedIds,
-        singlePull?.source,
-      );
+      try {
+        selection = await prepareEvaluation(
+          taskRequest,
+          source,
+          sessionInventory,
+          preparationPorts,
+          controller.signal,
+          preparation,
+          round,
+          roundReads,
+          focusedIds,
+          singlePull?.source,
+        );
+      } catch (error) {
+        if (!(error instanceof InvalidPreparationReply) || controller.signal.aborted) throw error;
+        diagnostics.push({
+          code: "preparation_failed",
+          message: `评价准备回复不可用：${error.message}。未发出正式评价请求。`,
+          fatal: true,
+        });
+        throw error;
+      }
       for (const id of selection.prioritize ?? []) focusedIds.add(id);
       if (selection.reads.length === 0) break;
       const roundFocus = new Set<string>();

@@ -125,7 +125,16 @@ export function reviewDiagnostic(
     if (transport && !formal) details.add(transport);
   };
   for (const issue of result.issues ?? []) add(issue);
+  const preparationIssue = evaluation?.issues.findLast(
+    (issue) => issue.code === "preparation_failed",
+  );
   for (const issue of evaluation?.issues ?? []) add(issue);
+  if (preparationIssue) {
+    details.add(preparationIssue.message);
+    const preparation = trace?.calls.findLast((call) => call.stage === "preparation");
+    if (preparation?.finishReason === "stop" && preparation.firstTextAt !== undefined)
+      details.add("准备模型已返回正文并正常结束；这不代表准备计划通过校验。");
+  }
   if (report && "gaps" in report) for (const issue of report.gaps) add(issue);
   for (const [index, attempt] of evaluation?.execution?.attempts.entries() ?? []) {
     if (!formal && attempt.failure?.code === "invalid_response") {
@@ -147,6 +156,13 @@ export function reviewDiagnostic(
       details.add(
         `固定 PR 共 ${total} 个变更文件；完整采集 ${acquired} 个，宿主正式请求完整纳入 ${visible} 个。请求记录不能证明模型已处理这些文件。`,
       );
+    } else if (preparationIssue && !evaluation?.execution) {
+      const coverage = result.changeCoverage;
+      if (coverage && typeof coverage !== "string") {
+        details.add(
+          `固定 PR 共 ${coverage.total} 个变更文件；完整采集 ${coverage.acquired} 个。未发出正式评价请求。`,
+        );
+      } else details.add("未发出正式评价请求。");
     } else if (result.changeCoverage) details.add(coverageDiagnostic(result.changeCoverage));
     if (hasEvaluationMismatch(evaluation, result.issues)) {
       const retained = !report && !result.text ? result.observations?.length : 0;
@@ -160,7 +176,9 @@ export function reviewDiagnostic(
     const scope =
       request?.materialGaps ??
       result.materialGaps ??
-      (evaluation && concreteMaterialGaps(evaluation));
+      (evaluation &&
+        (!preparationIssue || evaluation.execution) &&
+        concreteMaterialGaps(evaluation));
     if (scope) details.add(scope);
     else if (collectionLimited)
       details.add("本轮记录未指出具体文件或行段的展示缺口，不能从采集上限倒推出缺失位置。");

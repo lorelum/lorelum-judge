@@ -70,7 +70,12 @@ function readAnalysis(
         context.push("本轮已有 GitHub 请求，尚未调用模型。");
       const reason =
         result.status === "cancelled" ? "审查已停止，未能得出结论。" : "这次审查未能得出结论。";
-      const detail = formalTransportFailure(result, trace)?.summary ?? issues.at(-1);
+      const prepFailed =
+        !report?.execution && report?.issues.some((issue) => issue.code === "preparation_failed");
+      const detail =
+        formalTransportFailure(result, trace)?.summary ??
+        issues.at(-1) ??
+        (prepFailed ? "评价准备失败，未发出正式评价请求。" : undefined);
       if (detail) context.push(detail);
       else if (lastError?.httpStatus !== undefined)
         context.push(
