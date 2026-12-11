@@ -225,6 +225,7 @@ test.each([
             httpStatus: 429,
             failureCode: "http_error",
             reason: "quota",
+            retryAfterSeconds: 17,
             requestId: "req-94ae322bf3ac4d5eaf9a27058eb80fc6",
           });
         if (failure === "stream-error")

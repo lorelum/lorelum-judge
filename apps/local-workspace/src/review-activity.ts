@@ -217,6 +217,8 @@ export class ReviewActivity {
         call.failureCode = code;
         if (error instanceof ProviderTransportError) {
           if (error.httpStatus !== undefined) call.httpStatus = error.httpStatus;
+          if (error.rateLimit?.retryAfterSeconds !== undefined)
+            call.retryAfterSeconds = error.rateLimit.retryAfterSeconds;
           const diagnostic = error instanceof ProviderUpstreamError ? error : error.rateLimit;
           if (diagnostic?.reason) call.reason = diagnostic.reason;
           this.#requestId(call, diagnostic?.requestId);

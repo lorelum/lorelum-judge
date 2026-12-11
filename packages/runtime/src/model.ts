@@ -35,12 +35,16 @@ export interface ModelGenerationConfig {
   readonly seed?: number;
 }
 
+// Bun file dependencies can load multiple copies in one process.
+const modelPortError = Symbol.for("lorelum.judge.runtime.model-port-error/v1");
+
 /**
  * A model-port failure with safe, caller-readable identity. Providers should throw
  * this (or a subclass) so callers do not have to guess from arbitrary `code`
  * properties; transport bodies and credentials never belong here.
  */
 export class ModelPortError extends Error {
+  readonly [modelPortError] = true;
   readonly code: string;
   readonly httpStatus: number | undefined;
 
@@ -53,7 +57,19 @@ export class ModelPortError extends Error {
 }
 
 export function isModelPortError(error: unknown): error is ModelPortError {
-  return error instanceof ModelPortError;
+  return (
+    error instanceof Error &&
+    modelPortError in error &&
+    error[modelPortError] === true &&
+    "code" in error &&
+    typeof error.code === "string" &&
+    (!("httpStatus" in error) ||
+      error.httpStatus === undefined ||
+      (typeof error.httpStatus === "number" &&
+        Number.isInteger(error.httpStatus) &&
+        error.httpStatus >= 100 &&
+        error.httpStatus <= 599))
+  );
 }
 
 function generationIssue(path: string, message: string): ValidationIssue {

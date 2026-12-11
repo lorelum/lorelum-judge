@@ -5,6 +5,7 @@ export interface ReviewTraceCall {
   readonly startedAt: number;
   headersAt?: number;
   httpStatus?: number;
+  retryAfterSeconds?: number;
   format?: "SSE" | "JSON" | "其他";
   firstTextAt?: number;
   finishedAt?: number;
@@ -104,6 +105,8 @@ export function sanitizeReviewTrace(value: unknown): ReviewTrace | undefined {
     }
     if (count(source.httpStatus) && source.httpStatus >= 100 && source.httpStatus <= 599)
       call.httpStatus = source.httpStatus;
+    if (call.httpStatus === 429 && count(source.retryAfterSeconds))
+      call.retryAfterSeconds = source.retryAfterSeconds;
     if (oneOf(source.format, "SSE", "JSON", "其他")) call.format = source.format;
     if (
       oneOf(source.finishReason, "stop", "length", "content_filter", "tool_calls", "function_call")

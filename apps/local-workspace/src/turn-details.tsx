@@ -110,6 +110,8 @@ function traceText(trace: ReviewTrace, report?: CodeEvaluationReport | null): st
       `调用结束：${time(call.finishedAt)}`,
     );
     if (call.failureCode) rows.push(`调用错误类型：${call.failureCode}`);
+    if (call.retryAfterSeconds !== undefined)
+      rows.push(`上游建议在 ${call.retryAfterSeconds} 秒后重试。`);
     if (call.reason) rows.push(`原因：${modelFailureReasonMessage(call.reason) ?? call.reason}`);
     if (call.upstreamCode) rows.push(`上游错误码：${call.upstreamCode}`);
     if (call.inputChars !== undefined) rows.push(`请求消息：${call.inputChars} 字符`);
