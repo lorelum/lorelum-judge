@@ -1,13 +1,14 @@
 /**
  * 模块 1 终端演示脚本：直接拉取任意公开 GitHub PR 并打印零模型画像。
  * 用法：bun run scripts/demo-source.ts https://github.com/owner/repo/pull/123
- * 可选环境变量：GITHUB_TOKEN=<token>（提升 GitHub API 每小时配额）
+ * 如遇 GitHub 匿名每小时 60 次配额限制，可在项目根目录 `.env` 填写只读 GITHUB_TOKEN。
  */
 import {
   fetchPublicPrSnapshot,
   formatModuleTitle,
   SourceError,
 } from "../packages/core/src/index.js";
+import { loadLocalDotEnv, resolveLocalGitHubToken } from "./load-local-env.js";
 
 const prUrl = process.argv[2];
 if (!prUrl) {
@@ -15,8 +16,18 @@ if (!prUrl) {
   process.exit(1);
 }
 
-const token = process.env.GITHUB_TOKEN?.trim();
+const { token, source: authSource } = resolveLocalGitHubToken(loadLocalDotEnv());
 let requestCount = 0;
+
+console.log(
+  `GitHub 访问方式：${
+    authSource === "dotenv"
+      ? "项目 .env Token"
+      : authSource === "gh-cli"
+        ? "复用本机 gh 登录态（仅内存，不落盘）"
+        : "匿名公开访问（每小时限 60 次）"
+  }`,
+);
 
 try {
   const startedAt = Date.now();

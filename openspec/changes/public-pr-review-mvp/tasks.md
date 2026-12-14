@@ -11,9 +11,9 @@
 
 ## 阶段 3：模块 2 — 模型通道与真实流式心跳（`packages/core/src/model/`）
 
-- [ ] 3.1 实现 `model/sse.ts`：解码标准 SSE 事件、保活注释帧、分片 UTF-8、上游错误事件与 `[DONE]` 终止符，流中途断开返回明确断流原因。
-- [ ] 3.2 实现 `model/client.ts`：OpenAI-compatible 流式/JSON 请求器，支持独立思考模式参数、只读脱敏心跳回调（字节数 / SSE 事件数 / 公开文本字数）、HTTP 429 `Retry-After` 提取与零自动重试，不泄露思考原文或密钥。
-- [ ] 3.3 编写离线流式/429/断流/不泄露思考原文单测 + 一个终端直连模型体检脚本，通过 `bun run validate`。
+- [x] 3.1 实现 `model/sse.ts`：解码标准 SSE 事件、保活注释帧、分片 UTF-8、上游错误事件与 `[DONE]` 终止符，流中途断开返回明确断流原因。
+- [x] 3.2 实现 `model/client.ts`：OpenAI-compatible 流式/JSON 请求器，支持独立思考模式参数、只读脱敏心跳回调（字节数 / SSE 事件数 / 公开文本字数）、HTTP 429 `Retry-After` 提取与零自动重试，不泄露思考原文或密钥。
+- [x] 3.3 编写离线流式/429/断流/不泄露思考原文单测 + 一个终端直连模型体检脚本，通过 `bun run validate`。
 
 ## 阶段 4：模块 3 — 语义主题审查引擎与四层同源报告（`packages/core/src/review/`）
 

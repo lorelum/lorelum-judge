@@ -69,8 +69,8 @@
 | --- | --- | --- | --- |
 | **阶段 0** | Monorepo 基础设施、边界检查、OpenSpec 目录与统一 `validate` 门禁 | **已完成（commit `eeca810`）** | 2026-12-12 |
 | **阶段 1** | 按准则编写 MVP 的 OpenSpec（产品体验说明 + 正式验收规矩 + 设计 + 任务） | **已完成（commit `9bdfd5a`）** | 2026-12-14 |
-| **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | **已完成（待审阅提交）** | 2026-12-14 |
-| **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | 待开始 | — |
+| **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | **已完成（commit `2abeb63`）** | 2026-12-14 |
+| **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | **已完成（待审阅提交）** | 2026-12-14 |
 | **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | 待开始 | — |
 | **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | 待开始 | — |
 | **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | 待开始 | — |
@@ -174,7 +174,7 @@
 - [packages/core/test/source.test.ts](../packages/core/test/source.test.ts)：10 项离线单测（覆盖 URL 规范化/拦截、分类与导入、双侧变更与超限/二进制归入 `omitted`、私有库拒收、404 与配额耗尽区分、SHA-1 篡改拦截、版本漂移拦截）。
 - [scripts/demo-source.ts](../scripts/demo-source.ts)：终端演示脚本（`bun run scripts/demo-source.ts <公开 PR 链接>`），几秒内直观看到零模型 PR 画像。
 
-### 阶段 2 实测验证记录（2026-12-14）
+### 阶段 2 实测验证记录（2026-12-14，commit `2abeb63`）
 - `bun run validate`：Biome 18 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` 12/12 通过（43 断言，43ms，含乱序并发保序与早于正文触发 `onOverview` 校验）。
 - 真实公开 PR 实测（`scripts/demo-source.ts`，零模型调用）：
   - 小 PR `lorelum/lorelum#314`（1 文件）：5.22 秒（7 次 GitHub API）。
@@ -183,7 +183,48 @@
 
 ---
 
-## 八、换新对话如何无缝续接
+## 八、阶段 3 详细复盘：模块 2 — 模型通道与真实流式心跳（2026-12-14）
+
+### 这个模块在 Agent 架构里管什么？
+它承担 **推理传输层（Model Transport）+ 可观测心跳（Observability）+ 限流熔断底层（Rate-Limit Control）**。它不关心什么是 PR、代码或审查报告，只负责一件事：**把消息安全地送给大模型，把回复完整、干净、可观测地接回来，出了任何网络/流/限流故障都如实定性并立刻停手**。
+
+### 底层核心名词速查（模块 2 为什么这么设计）
+- **SSE（Server-Sent Events，服务端推送事件流）**：大模型生成回复像打字一样一个词一个词吐出来；SSE 就是服务器保持一条 HTTP 连接不断，每吐出一小段就发一条以 `data: ...` 开头、空行（`\n\n`）结尾的事件帧，最后发一条 `data: [DONE]` 表示正常结束。
+- **`: keep-alive` 保活注释帧**：很多推理型模型在吐出第一段正文之前，会先在后台安静“思考”几十秒。网关为了不让连接超时，会定期发以冒号 `:` 开头的注释行保活。解码器必须合法忽略它，既不能当成报错，也不能伪造正文。
+- **`reasoning_content`（私有思考内容）**：推理模型在 SSE 里会附带内部思考过程字段。按安全与产品边界，我们只读取公开正文 `delta.content`，**绝不把私有思考原文暴露到心跳、日志或界面**；但思考期间每收到一个 SSE 帧仍会递增 `sseEventCount` 心跳，所以前端依然能明确告诉用户“连接活着、模型正在思考”，彻底消灭“页面卡死几十秒不知道活没活”的黑盒感。
+- **HTTP 429 与 HTTP 200 响应体限流（`rate_limit_error`）**：标准限流会直接返回 HTTP 429 并可能附带 `Retry-After` 秒数；但部分兼容网关会先回 HTTP 200（SSE）把连接建起来，几十秒后才在流里塞一条 `{"error":{"code":"rate_limit_error"}}` 报告并发已满。客户端两条路径都会统一归类为 `rate_limited`，保留 `requestId` 和 `retryAfterSeconds`。
+
+### 关键工程设计与防坑点
+1. **严格零自动重试（尤其对 429）**：
+   - 客户端层遇到任何限流或错误都**立刻抛出结构化 `ModelClientError`，绝不在内部偷偷重发**。自动重试不仅会打爆服务商并发额度、延长冷却，还会让用户完全搞不清发了几次请求；冷却等待与断点续跑统一交由阶段 5 的服务端状态机按用户指令控制。
+2. **分片 UTF-8 与未封口帧安全（`model/sse.ts`）**：
+   - 网络分包可能把一个 3 字节中文字符硬拆在两个 TCP 包里；`readUtf8Stream` 用流式 `TextDecoder("utf-8", { fatal: true })` 拼接并守住 8 MB 响应上限；
+   - 只要在拿到 `[DONE]` 和 `finish_reason` 之前连接中断，一律判为 `stream_broken`，**绝不把半截回复当成成功交给下游**；
+   - 流提前结束（如拿到 `[DONE]`、取消或报错）时在 `finally` 里主动 `reader.cancel()`，避免残留未关闭的 HTTP 连接占着上游并发名额。
+3. **只读脱敏心跳与凭据防漏（`model/client.ts`）**：
+   - `onHeartbeat` 只吐阶段（`headers / chunk / sse_event / public_text`）和纯数字计数（`bytesReceived / sseEventCount / publicTextChars`），不含正文、思考原文或 API 密钥；
+   - 端点 URL 拒绝内嵌 `user:pass@` 和查询参数；即使上游在 `x-request-id` 里意外回显了密钥片段，也会被脱敏过滤器拦掉。
+4. **独立思考模式与单响应 JSON 兼容**：
+   - `thinkingMode`（`"default" | "disabled"`）完全独立于审查档位，不跟特定模型名写死绑定；
+   - 某些兼容网关即使挂着 `text/event-stream` 头也会直接吐一整段 JSON；通道会通过首段非空白字符自动切换为整段 JSON 解析，**复用同一条响应流，绝不重发第二次请求**。
+
+### 阶段 3 产出文件
+- [packages/core/src/model/sse.ts](../packages/core/src/model/sse.ts)：严格 UTF-8 流式解码器与 SSE 帧解析器（含保活注释、防超大响应体与提前退出自动关流）。
+- [packages/core/src/model/client.ts](../packages/core/src/model/client.ts)：OpenAI-compatible 流式/JSON 客户端、只读脱敏心跳与结构化 `ModelClientError`。
+- [packages/core/test/model.test.ts](../packages/core/test/model.test.ts)：8 项离线单测（端点校验、中文跨分片 UTF-8 + 思考静默期心跳不泄密、`thinkingMode=disabled` 与整段 JSON 兼容、HTTP 429 零自动重试与密钥过滤、HTTP 200 SSE `rate_limit_error`、中途断流拦截、401/超时/手动取消区分）。
+- [scripts/load-local-env.ts](../scripts/load-local-env.ts) 与 [.env.example](../.env.example)：项目级本地 `.env` 显式读取器与模板（`.env` 已被 `.gitignore` 忽略；仅返回局部变量，不读不改系统/终端全局环境变量）。
+- [scripts/demo-model.ts](../scripts/demo-model.ts)：终端三步模型体检脚本（显式读取项目根目录 `.env`，支持 `--model` 临时切模型，拒绝命令行明文传密钥，支持 `--no-dotenv` 隔离测试）。
+
+### 阶段 3 实测验证记录（2026-12-14）
+- `bun run validate`：Biome 23 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` 20/20 通过（73 断言，73ms）。
+- Node ESM 编译产物实测：`normalizeModelEndpoint('https://api.example.com/v1/')` 返回 `https://api.example.com/v1`，真实 Node ESM 加载通过。
+- 本机回环四故障场景实测（`127.0.0.1` 真实 HTTP/SSE）：正常流式 + 思考停顿、HTTP 429 + `Retry-After`、HTTP 200 SSE 暗藏 `rate_limit_error`、中途断流四条链路全部精准定性，服务端请求计数 `1/1/1/1`（零自动重试）。
+- 真实 OpenAI-compatible 推理模型直连体检（通过本地 gitignored `.env` 显式调用）：连接鉴权 / 思考期心跳 / SSE 完整封口 / 结构化 JSON 输出全部一次通过（总耗时 4.39s，`finish_reason=stop`）。
+- `openspec validate public-pr-review-mvp --type change --strict`：通过（`7/22 tasks`）。
+
+---
+
+## 九、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
 > “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”
