@@ -31,10 +31,21 @@ export async function* readUtf8Stream(
   let totalBytes = 0;
   let finished = false;
 
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  if (options.signal?.aborted) {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+    options.signal.throwIfAborted();
+  }
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
     for (;;) {
       options.signal?.throwIfAborted();
       const { done, value } = await reader.read();
+      options.signal?.throwIfAborted();
       if (done) {
         finished = true;
         break;
@@ -52,6 +63,7 @@ export async function* readUtf8Stream(
     const tail = decoder.decode();
     if (tail.length > 0) yield tail;
   } finally {
+    options.signal?.removeEventListener("abort", onAbort);
     if (!finished) {
       await reader.cancel().catch(() => {});
     }

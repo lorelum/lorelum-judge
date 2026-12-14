@@ -6,13 +6,19 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import type { ModelThinkingMode } from "../packages/core/src/index.js";
+import type {
+  ModelReasoningEffort,
+  ModelThinkingMode,
+  ModelWireApi,
+} from "../packages/core/src/index.js";
 
 export interface LocalEnvConfig {
   readonly endpoint?: string;
   readonly model?: string;
+  readonly wireApi?: ModelWireApi;
   readonly apiKey?: string;
   readonly thinkingMode?: ModelThinkingMode;
+  readonly reasoningEffort?: ModelReasoningEffort;
   readonly githubToken?: string;
   readonly loadedFrom?: string;
 }
@@ -49,19 +55,42 @@ export function loadLocalDotEnv(envPath: string = DEFAULT_ENV_PATH): LocalEnvCon
 
   const endpoint = values.get("LORELUM_MODEL_ENDPOINT");
   const model = values.get("LORELUM_MODEL_NAME");
+  const rawWire = values.get("LORELUM_WIRE_API");
+  const wireApi: ModelWireApi | undefined =
+    rawWire === "responses"
+      ? "responses"
+      : rawWire === "chat_completions"
+        ? "chat_completions"
+        : undefined;
   const apiKey = values.get("LORELUM_MODEL_API_KEY");
   const rawThinking = values.get("LORELUM_THINKING_MODE");
   const thinkingMode: ModelThinkingMode | undefined =
     rawThinking === "disabled" ? "disabled" : rawThinking === "default" ? "default" : undefined;
+  const rawEffort = values.get("LORELUM_REASONING_EFFORT");
+  const validEfforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
+  const reasoningEffort: ModelReasoningEffort | undefined =
+    rawEffort && validEfforts.has(rawEffort) ? (rawEffort as ModelReasoningEffort) : undefined;
   const githubToken = values.get("GITHUB_TOKEN");
 
-  if (!endpoint && !model && !apiKey && !thinkingMode && !githubToken) return {};
+  if (
+    !endpoint &&
+    !model &&
+    !wireApi &&
+    !apiKey &&
+    !thinkingMode &&
+    !reasoningEffort &&
+    !githubToken
+  ) {
+    return {};
+  }
 
   return {
     ...(endpoint ? { endpoint } : {}),
     ...(model ? { model } : {}),
+    ...(wireApi ? { wireApi } : {}),
     ...(apiKey ? { apiKey } : {}),
     ...(thinkingMode ? { thinkingMode } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(githubToken ? { githubToken } : {}),
     loadedFrom: envPath,
   };

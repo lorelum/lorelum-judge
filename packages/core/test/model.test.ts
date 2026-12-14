@@ -240,4 +240,166 @@ describe("callOpenAiModel", () => {
       }),
     ).rejects.toMatchObject({ code: "cancelled" });
   });
+
+  test("Responses API 流式解析、思考隔离、incomplete/failed 分类与单 JSON 兼容", async () => {
+    const heartbeats: ModelStreamHeartbeat[] = [];
+    let capturedUrl = "";
+    let capturedBody: Record<string, unknown> | undefined;
+
+    const sseBody = streamOf([
+      'event: response.reasoning_summary_text.delta\ndata: {"type":"response.reasoning_summary_text.delta","delta":"绝密内部思考"}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"{\\"ok\\":"}\n\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"true}"}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}}\n\n',
+    ]);
+
+    const res = await callOpenAiModel({
+      endpoint: "https://llm.example.test/v1",
+      model: "gpt-6.3-astra",
+      wireApi: "responses",
+      reasoningEffort: "medium",
+      messages: [
+        { role: "system", content: "系统指令" },
+        { role: "user", content: "你好" },
+      ],
+      onHeartbeat: (hb) => heartbeats.push(hb),
+      fetch: asFetch((url, init) => {
+        capturedUrl = url;
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(sseBody, {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "x-request-id": "req-resp-1" },
+        });
+      }),
+    });
+
+    expect(capturedUrl).toBe("https://llm.example.test/v1/responses");
+    expect(capturedBody?.instructions).toBe("系统指令");
+    expect(capturedBody?.reasoning).toEqual({ effort: "medium" });
+    expect(capturedBody?.store).toBe(false);
+    expect(res.content).toBe('{"ok":true}');
+    expect(res.finishReason).toBe("stop");
+    expect(res.usage).toEqual({ promptTokens: 20, completionTokens: 5, totalTokens: 25 });
+    expect(JSON.stringify(heartbeats)).not.toContain("绝密内部思考");
+
+    // response.incomplete (max_output_tokens) 映射为 finishReason=length
+    const incompleteBody = streamOf([
+      'data: {"type":"response.output_text.delta","delta":"{\\"part"}\n\n',
+      'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n',
+    ]);
+    const incRes = await callOpenAiModel({
+      endpoint: "https://llm.example.test/v1",
+      model: "gpt-6.3-astra",
+      wireApi: "responses",
+      messages: [{ role: "user", content: "hi" }],
+      fetch: asFetch(
+        () =>
+          new Response(incompleteBody, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+      ),
+    });
+    expect(incRes.finishReason).toBe("length");
+
+    // response.failed + rate_limit_exceeded 识别为 rate_limited
+    const failedBody = streamOf([
+      'data: {"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded"}}}\n\n',
+    ]);
+    await expect(
+      callOpenAiModel({
+        endpoint: "https://llm.example.test/v1",
+        model: "gpt-6.3-astra",
+        wireApi: "responses",
+        messages: [{ role: "user", content: "hi" }],
+        fetch: asFetch(
+          () =>
+            new Response(failedBody, {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            }),
+        ),
+      }),
+    ).rejects.toMatchObject({ code: "rate_limited", upstreamCode: "rate_limit_exceeded" });
+
+    // 单 JSON 响应兼容
+    const jsonRes = await callOpenAiModel({
+      endpoint: "https://llm.example.test/v1",
+      model: "gpt-6.3-astra",
+      wireApi: "responses",
+      messages: [{ role: "user", content: "hi" }],
+      fetch: asFetch(
+        () =>
+          new Response(
+            JSON.stringify({
+              status: "completed",
+              output: [
+                { type: "message", content: [{ type: "output_text", text: '{"ok":true}' }] },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+      ),
+    });
+    expect(jsonRes.format).toBe("JSON");
+    expect(jsonRes.content).toBe('{"ok":true}');
+    expect(jsonRes.finishReason).toBe("stop");
+  });
+
+  test("idleTimeoutMs 仅在流真正静默时超时，持续吐帧时不误杀", async () => {
+    const enc = new TextEncoder();
+    // 1. 持续每 20ms 吐一帧，总计 60ms > idleTimeoutMs(45ms)，应正常成功
+    const activeStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(enc.encode(": keep-alive\n\n"));
+        await Bun.sleep(20);
+        controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"alive"}}]}\n\n'));
+        await Bun.sleep(20);
+        controller.enqueue(
+          enc.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'),
+        );
+        controller.enqueue(enc.encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    });
+    const okRes = await callOpenAiModel({
+      endpoint: "https://llm.example.test/v1",
+      model: "m",
+      idleTimeoutMs: 45,
+      timeoutMs: 500,
+      messages: [{ role: "user", content: "hi" }],
+      fetch: asFetch(
+        () =>
+          new Response(activeStream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+      ),
+    });
+    expect(okRes.content).toBe("alive");
+
+    // 2. 收到首帧后彻底静默超过 idleTimeoutMs(40ms)，即使总 timeoutMs 很大也应快速报静默超时
+    const silentStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(enc.encode(": keep-alive\n\n"));
+        // 永不 close，模拟真卡死
+      },
+    });
+    await expect(
+      callOpenAiModel({
+        endpoint: "https://llm.example.test/v1",
+        model: "m",
+        idleTimeoutMs: 40,
+        timeoutMs: 5_000,
+        messages: [{ role: "user", content: "hi" }],
+        fetch: asFetch(
+          () =>
+            new Response(silentStream, {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            }),
+        ),
+      }),
+    ).rejects.toMatchObject({ code: "timeout", stage: "stream" });
+  });
 });

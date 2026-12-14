@@ -1,6 +1,8 @@
 import { decodeSseEvents, readUtf8Stream } from "./sse.js";
 
 export type ModelThinkingMode = "default" | "disabled";
+export type ModelWireApi = "chat_completions" | "responses";
+export type ModelReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export interface ModelMessage {
   readonly role: "system" | "user" | "assistant";
@@ -67,14 +69,21 @@ export interface ModelCallOptions {
   /** Base URL，例如 https://api.example.com/v1（末尾斜杠自动规范化） */
   readonly endpoint: string;
   readonly model: string;
+  /** 上游协议族：chat_completions（/chat/completions，默认）或 responses（/responses） */
+  readonly wireApi?: ModelWireApi;
   /** 仅放在 Authorization 请求头，永不落盘或写入错误对象 */
   readonly apiKey?: string;
   /** 独立于审查档位的思考模式；默认沿用服务商默认行为 */
   readonly thinkingMode?: ModelThinkingMode;
+  /** 可选推理强度（用于支持 reasoning.effort 的 Responses API 模型，例如 low / medium / high） */
+  readonly reasoningEffort?: ModelReasoningEffort;
   readonly messages: readonly ModelMessage[];
   readonly temperature?: number;
   readonly maxTokens?: number;
+  /** 总耗时硬上限（毫秒），防止失控无限思考 */
   readonly timeoutMs?: number;
+  /** 静默无数据超时（毫秒）；只要持续收到响应头或字节流就会重置，专用于快速识别真卡死连接 */
+  readonly idleTimeoutMs?: number;
   readonly signal?: AbortSignal;
   /** 测试注入点，默认使用系统 fetch */
   readonly fetch?: typeof globalThis.fetch;
@@ -181,8 +190,8 @@ function parseUsage(raw: unknown): ModelUsage | undefined {
   if (!isRecord(raw)) return undefined;
   const okInt = (v: unknown): number | undefined =>
     typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
-  const promptTokens = okInt(raw.prompt_tokens);
-  const completionTokens = okInt(raw.completion_tokens);
+  const promptTokens = okInt(raw.prompt_tokens) ?? okInt(raw.input_tokens);
+  const completionTokens = okInt(raw.completion_tokens) ?? okInt(raw.output_tokens);
   const totalTokens = okInt(raw.total_tokens);
   if (promptTokens === undefined && completionTokens === undefined && totalTokens === undefined) {
     return undefined;
@@ -192,6 +201,35 @@ function parseUsage(raw: unknown): ModelUsage | undefined {
     ...(completionTokens !== undefined ? { completionTokens } : {}),
     ...(totalTokens !== undefined ? { totalTokens } : {}),
   };
+}
+
+function extractResponsesOutputText(responseObj: Record<string, unknown>): string {
+  if (typeof responseObj.output_text === "string" && responseObj.output_text.length > 0) {
+    return responseObj.output_text;
+  }
+  const output = Array.isArray(responseObj.output) ? responseObj.output : [];
+  const parts: string[] = [];
+  for (const item of output) {
+    if (!isRecord(item) || item.type !== "message" || !Array.isArray(item.content)) continue;
+    for (const block of item.content) {
+      if (isRecord(block) && block.type === "output_text" && typeof block.text === "string") {
+        parts.push(block.text);
+      }
+    }
+  }
+  return parts.join("");
+}
+
+function mapResponsesFinishReason(responseObj: Record<string, unknown>): string | undefined {
+  const status = typeof responseObj.status === "string" ? responseObj.status : undefined;
+  if (status === "completed") return "stop";
+  if (status === "incomplete") {
+    const details = isRecord(responseObj.incomplete_details)
+      ? responseObj.incomplete_details
+      : undefined;
+    return details?.reason === "max_output_tokens" ? "length" : "incomplete";
+  }
+  return status;
 }
 
 function classifyUpstreamError(
@@ -234,12 +272,56 @@ function classifyUpstreamError(
   );
 }
 
+function buildRequestTarget(
+  endpoint: string,
+  model: string,
+  options: ModelCallOptions,
+): { url: string; body: Record<string, unknown>; wireApi: ModelWireApi } {
+  const wireApi: ModelWireApi = options.wireApi ?? "chat_completions";
+
+  if (wireApi === "responses") {
+    const systemParts: string[] = [];
+    const inputItems: Array<{ role: "user" | "assistant"; content: string }> = [];
+    for (const msg of options.messages) {
+      if (msg.role === "system") systemParts.push(msg.content);
+      else inputItems.push({ role: msg.role, content: msg.content });
+    }
+    const body: Record<string, unknown> = {
+      model,
+      input: inputItems,
+      stream: true,
+      store: false,
+    };
+    if (systemParts.length > 0) body.instructions = systemParts.join("\n\n");
+    if (options.reasoningEffort) {
+      body.reasoning = { effort: options.reasoningEffort };
+    } else if (options.thinkingMode === "disabled") {
+      body.reasoning = { effort: "none" };
+    }
+    if (options.temperature !== undefined) body.temperature = options.temperature;
+    if (options.maxTokens !== undefined) body.max_output_tokens = options.maxTokens;
+    return { url: `${endpoint}/responses`, body, wireApi };
+  }
+
+  const body: Record<string, unknown> = {
+    model,
+    messages: options.messages.map((m) => ({ role: m.role, content: m.content })),
+    stream: true,
+    stream_options: { include_usage: true },
+  };
+  if (options.thinkingMode === "disabled") body.thinking = { type: "disabled" };
+  if (options.reasoningEffort) body.reasoning_effort = options.reasoningEffort;
+  if (options.temperature !== undefined) body.temperature = options.temperature;
+  if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+  return { url: `${endpoint}/chat/completions`, body, wireApi };
+}
+
 /**
- * 发起一次 OpenAI-compatible 流式 Chat Completions 请求。
+ * 发起一次 OpenAI-compatible 流式模型请求（支持 Chat Completions 与 Responses API 两种协议）。
  * 规则：
  * - 绝不在内部自动重试（尤其遇到 HTTP 429 立即停下并向上报告 retryAfterSeconds）；
- * - 实时通过 onHeartbeat 回调只读脱敏计数（即使模型处于思考静默期也能区分活着还是断流）；
- * - 严格隔离私有思考字段（reasoning_content / reasoning）和 API 密钥。
+ * - 区分“连接静默超时（idleTimeoutMs）”与“总耗时上限（timeoutMs）”，避免误杀稳定吐帧的推理模型；
+ * - 实时通过 onHeartbeat 回调只读脱敏计数，严格隔离私有思考字段和 API 密钥。
  */
 export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelCallResult> {
   const endpoint = normalizeModelEndpoint(options.endpoint);
@@ -254,7 +336,7 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const startedAt = Date.now();
   const controller = new AbortController();
-  let timedOut = false;
+  let timeoutReason: "total" | "idle" | undefined;
 
   const onExternalAbort = () => controller.abort();
   if (options.signal?.aborted) {
@@ -262,13 +344,25 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
   }
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-  const timer =
+  const totalTimer =
     options.timeoutMs !== undefined && options.timeoutMs > 0
       ? setTimeout(() => {
-          timedOut = true;
+          timeoutReason = "total";
           controller.abort();
         }, options.timeoutMs)
       : undefined;
+
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdleTimer = () => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    if (options.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0) {
+      idleTimer = setTimeout(() => {
+        timeoutReason = "idle";
+        controller.abort();
+      }, options.idleTimeoutMs);
+    }
+  };
+  resetIdleTimer();
 
   let bytesReceived = 0;
   let sseEventCount = 0;
@@ -292,15 +386,7 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
   };
 
   try {
-    const body: Record<string, unknown> = {
-      model,
-      messages: options.messages.map((m) => ({ role: m.role, content: m.content })),
-      stream: true,
-      stream_options: { include_usage: true },
-    };
-    if (options.thinkingMode === "disabled") body.thinking = { type: "disabled" };
-    if (options.temperature !== undefined) body.temperature = options.temperature;
-    if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+    const { url, body, wireApi } = buildRequestTarget(endpoint, model, options);
 
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -310,7 +396,7 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
 
     let response: Response;
     try {
-      response = await fetchImpl(`${endpoint}/chat/completions`, {
+      response = await fetchImpl(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -318,8 +404,14 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
         signal: controller.signal,
       });
     } catch (error) {
-      if (timedOut) {
-        throw new ModelClientError("timeout", "connect", "连接模型服务超时，未收到响应头。");
+      if (timeoutReason) {
+        throw new ModelClientError(
+          "timeout",
+          "connect",
+          timeoutReason === "idle"
+            ? "模型服务长时间未返回响应头（连接静默超时）。"
+            : "连接模型服务超过总耗时上限，未收到响应头。",
+        );
       }
       if (options.signal?.aborted) {
         throw new ModelClientError("cancelled", "connect", "模型请求已取消。");
@@ -331,6 +423,7 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
       );
     }
 
+    resetIdleTimer();
     firstHeaderMs = Math.max(0, Date.now() - startedAt);
     const requestId = readHeaderRequestId(response.headers, options.apiKey);
     const mediaType = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
@@ -390,6 +483,7 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
     const chunks = readUtf8Stream(response.body, {
       signal: controller.signal,
       onChunk: (n) => {
+        resetIdleTimer();
         bytesReceived += n;
         emitHeartbeat("chunk");
       },
@@ -418,6 +512,7 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
 
         for await (const frame of decodeSseEvents(firstText, chunks)) {
           controller.signal.throwIfAborted();
+          resetIdleTimer();
           sseEventCount++;
           emitHeartbeat("sse_event");
 
@@ -462,8 +557,70 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
             );
           }
           if (!isRecord(parsed)) continue;
-          if (parsed.usage !== undefined) usage = parseUsage(parsed.usage) ?? usage;
 
+          if (wireApi === "responses") {
+            const eventType =
+              typeof parsed.type === "string" && parsed.type ? parsed.type : frame.event;
+
+            if (eventType === "response.output_text.delta" && typeof parsed.delta === "string") {
+              if (parsed.delta.length > 0) {
+                if (firstTextMs === undefined) firstTextMs = Math.max(0, Date.now() - startedAt);
+                contentParts.push(parsed.delta);
+                publicTextChars += parsed.delta.length;
+                emitHeartbeat("public_text");
+              }
+              continue;
+            }
+            if (
+              eventType === "response.output_text.done" &&
+              contentParts.length === 0 &&
+              typeof parsed.text === "string" &&
+              parsed.text.length > 0
+            ) {
+              if (firstTextMs === undefined) firstTextMs = Math.max(0, Date.now() - startedAt);
+              contentParts.push(parsed.text);
+              publicTextChars += parsed.text.length;
+              emitHeartbeat("public_text");
+              continue;
+            }
+            if (eventType === "response.failed") {
+              const respObj = isRecord(parsed.response) ? parsed.response : parsed;
+              throw classifyUpstreamError(
+                respObj,
+                response.status,
+                "stream",
+                requestId,
+                undefined,
+                options.apiKey,
+              );
+            }
+            if (eventType === "response.completed" || eventType === "response.incomplete") {
+              const respObj = isRecord(parsed.response) ? parsed.response : undefined;
+              if (respObj) {
+                usage = parseUsage(respObj.usage) ?? usage;
+                finishReason = mapResponsesFinishReason(respObj) ?? finishReason;
+                if (contentParts.length === 0) {
+                  const fallback = extractResponsesOutputText(respObj);
+                  if (fallback.length > 0) {
+                    if (firstTextMs === undefined)
+                      firstTextMs = Math.max(0, Date.now() - startedAt);
+                    contentParts.push(fallback);
+                    publicTextChars += fallback.length;
+                    emitHeartbeat("public_text");
+                  }
+                }
+              } else {
+                finishReason = eventType === "response.completed" ? "stop" : "incomplete";
+              }
+              doneMarkerSeen = true;
+              break;
+            }
+            // 其他事件（如 response.reasoning_summary_text.delta / response.in_progress）只计心跳，绝不透出思考原文
+            continue;
+          }
+
+          // Chat Completions SSE 帧解析
+          if (parsed.usage !== undefined) usage = parseUsage(parsed.usage) ?? usage;
           const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
           const firstChoice = choices[0];
           if (!isRecord(firstChoice)) continue;
@@ -549,10 +706,23 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
           options.apiKey,
         );
       }
-      const firstChoice = Array.isArray(payload.choices) ? payload.choices[0] : undefined;
-      const message =
-        isRecord(firstChoice) && isRecord(firstChoice.message) ? firstChoice.message : undefined;
-      const content = typeof message?.content === "string" ? message.content : "";
+
+      let content = "";
+      let finishReason: string | undefined;
+      if (wireApi === "responses") {
+        content = extractResponsesOutputText(payload);
+        finishReason = mapResponsesFinishReason(payload);
+      } else {
+        const firstChoice = Array.isArray(payload.choices) ? payload.choices[0] : undefined;
+        const message =
+          isRecord(firstChoice) && isRecord(firstChoice.message) ? firstChoice.message : undefined;
+        content = typeof message?.content === "string" ? message.content : "";
+        finishReason =
+          isRecord(firstChoice) && typeof firstChoice.finish_reason === "string"
+            ? firstChoice.finish_reason
+            : undefined;
+      }
+
       if (content.length === 0) {
         throw new ModelClientError("empty_response", "parse", "模型回复缺少非空文本正文。", {
           httpStatus: response.status,
@@ -562,10 +732,6 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
       firstTextMs = Math.max(0, Date.now() - startedAt);
       publicTextChars = content.length;
       emitHeartbeat("public_text");
-      const finishReason =
-        isRecord(firstChoice) && typeof firstChoice.finish_reason === "string"
-          ? firstChoice.finish_reason
-          : undefined;
       const usage = parseUsage(payload.usage);
 
       return {
@@ -581,11 +747,18 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
       };
     } catch (error) {
       if (error instanceof ModelClientError) throw error;
-      if (timedOut) {
-        throw new ModelClientError("timeout", "stream", "接收模型流式响应超时，未能收完回复。", {
-          httpStatus: response.status,
-          ...(requestId ? { requestId } : {}),
-        });
+      if (timeoutReason) {
+        throw new ModelClientError(
+          "timeout",
+          "stream",
+          timeoutReason === "idle"
+            ? "模型响应流长时间无任何新数据（静默断流超时）。"
+            : "接收模型流式响应超过总耗时上限，未能收完回复。",
+          {
+            httpStatus: response.status,
+            ...(requestId ? { requestId } : {}),
+          },
+        );
       }
       if (options.signal?.aborted) {
         throw new ModelClientError("cancelled", "stream", "模型请求已取消。", {
@@ -606,7 +779,8 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
       await chunks.return();
     }
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    if (totalTimer !== undefined) clearTimeout(totalTimer);
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }

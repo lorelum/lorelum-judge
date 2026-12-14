@@ -70,8 +70,8 @@
 | **阶段 0** | Monorepo 基础设施、边界检查、OpenSpec 目录与统一 `validate` 门禁 | **已完成（commit `eeca810`）** | 2026-12-12 |
 | **阶段 1** | 按准则编写 MVP 的 OpenSpec（产品体验说明 + 正式验收规矩 + 设计 + 任务） | **已完成（commit `9bdfd5a`）** | 2026-12-14 |
 | **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | **已完成（commit `2abeb63`）** | 2026-12-14 |
-| **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | **已完成（待审阅提交）** | 2026-12-14 |
-| **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | 待开始 | — |
+| **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | **已完成（commit `59364f8`）** | 2026-12-14 |
+| **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | **已完成（待审阅提交）** | 2026-12-14 |
 | **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | 待开始 | — |
 | **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | 待开始 | — |
 | **阶段 7** | 两阶段真环境验收（本地可控真浏览器 + 授权真模型）与正式文档归档 | 待开始 | — |
@@ -215,7 +215,7 @@
 - [scripts/load-local-env.ts](../scripts/load-local-env.ts) 与 [.env.example](../.env.example)：项目级本地 `.env` 显式读取器与模板（`.env` 已被 `.gitignore` 忽略；仅返回局部变量，不读不改系统/终端全局环境变量）。
 - [scripts/demo-model.ts](../scripts/demo-model.ts)：终端三步模型体检脚本（显式读取项目根目录 `.env`，支持 `--model` 临时切模型，拒绝命令行明文传密钥，支持 `--no-dotenv` 隔离测试）。
 
-### 阶段 3 实测验证记录（2026-12-14）
+### 阶段 3 实测验证记录（2026-12-14，commit `59364f8`）
 - `bun run validate`：Biome 23 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` 20/20 通过（73 断言，73ms）。
 - Node ESM 编译产物实测：`normalizeModelEndpoint('https://api.example.com/v1/')` 返回 `https://api.example.com/v1`，真实 Node ESM 加载通过。
 - 本机回环四故障场景实测（`127.0.0.1` 真实 HTTP/SSE）：正常流式 + 思考停顿、HTTP 429 + `Retry-After`、HTTP 200 SSE 暗藏 `rate_limit_error`、中途断流四条链路全部精准定性，服务端请求计数 `1/1/1/1`（零自动重试）。
@@ -224,7 +224,83 @@
 
 ---
 
-## 九、换新对话如何无缝续接
+## 九、阶段 4 详细复盘：模块 3 — 语义主题审查引擎与四层同源报告（2026-12-14）
+
+### 这个模块落地的 6 块 AI Agent 领域核心机制
+如果说模块 1 是 **Perception（感知取材）**、模块 2 是 **Model Transport & Observability（推理传输与可观测）**，模块 3 则集中落地了生产级 Agent 的 6 块关键工程领域：
+
+1. **Context Engineering & Dependency-Aware Chunking（上下文工程与依赖感知分块）** — `projection.ts`、`themes.ts`
+   - 对抗 **Context Rot（长上下文注意力退化）** 与机械切块切断跨文件依赖：大文件改用 ±25 行上下文的 **Diff Hunk Projection** 并记录精确 `visibleRanges`；多模块 PR 用并查集 + 静态 `import` 边局部性排序（BFS）做 **Zero-LLM Deterministic Planning**；预算按包含系统提示词、PR 说明与 `focus` 的 **Compiled Context Budget** 核算，超限文件不静默截断，明文记入 `uncovered`。
+2. **Prompt Steering & Epistemic Honesty（意图引导与认知诚实约束）** — `prompt.ts`
+   - 用 **Structured Output Contract（单 JSON 契约）** 把输出变成可校验数据；用 **Explicit Steering** 置顶保留用户 `focus` 防 **Goal Drift**；通过允许空数组 `issues: []` 与独立 `authorDecisions` **Abstention Channel**，抑制大模型常见的凑数式过报（Over-reporting）。
+3. **Grounding & Deterministic Guardrails（证据锚定与确定性护栏）** — `verify.ts`
+   - 落地 **Generate-Then-Verify**：校验路径精确匹配（不做 `trim` 模糊折叠）且行号落入本主题实际展示的连续 `visibleRanges` 内；任一条目越界即触发 **Fail-Closed Rejection**（整组拒收、计 0 覆盖）；通过后由代码直接从固定快照截取原文作为 **Ground-Truth Quote**，不信模型复述。
+4. **Map-Reduce Orchestration & Deterministic Reducer（分治归并编排与确定性归约）** — `execute.ts`、`report.ts`
+   - Map 阶段每个主题为独立无状态推理节点（**Stateless Worker Invocation**）且严格串行（**Sequential Rate-Limit Control**）防并发打爆限流；Reduce 阶段故意不用二次 LLM 汇总，而用 **Deterministic Reducer** 做精准去重（位置重叠 + 标题一致才合并）、严重度排序、诚实覆盖核算与同源四层报告序列化。
+5. **Checkpointing & Execution Identity（可恢复检查点与执行身份绑定）** — `execute.ts`
+   - 支撑 **Durable Execution（断点续跑）**：`ReviewCheckpoint` 强制绑定 `snapshotKey + tier + planFingerprint + focus`，版本/档位/分组/关注点任一变化即失效拒收，防 **Stale State Reuse**；并在模型返回到提交前二次检查 `AbortSignal` 守住 **Cancellation Safety**。
+6. **Scoped Session Memory（受限作用域会话记忆）** — `prompt.ts`（`buildFollowUpMessages`）
+   - 防 **Memory Bleed（记忆串台）** 与历史无限膨胀：审后追问仅注入当前固定版本已校验报告 + 最近最多 8 条追问消息，并在指令中锁死未运行测试/未读本机磁盘边界。
+
+### GPT（`gpt-6.2-sol` / `xhigh`）独立架构复审采纳记录
+本阶段完成后按约定做了只读独立复审，共收 8 项有效发现（1 P1 / 6 P2 / 1 P3），全部核验为真实问题并已逐条修复加测：
+1. **P1 续跑检查点身份绑定**：用绑定 `snapshotKey / tier / planFingerprint / focus` 的 `ReviewCheckpoint` 替代裸 `existingOutcomes`，跨版本或换计划复用直接拒绝，且续跑自动继承原 `focus`。
+2. **P2 大文件远距离修改不丢旧侧**：LCS 超过 40 万单元时回退为同时展示新旧双侧全文，由单文件预算决定是否可审或归入 `uncovered`，绝不静默隐藏旧侧。
+3. **P2 仅改 EOF 换行定位到末尾**：单独比较新旧末尾 `\n`，展示文件最后 20 行并明示换行变化，不再误标成文件头权限变更。
+4. **P2 精准去重不误删独立缺陷/待确认**：问题去重同时要求位置重叠且标题一致，避免同位置两条不同 Bug 被误合并；待确认项按 `question + reason` 组合去重。
+5. **P2 末次心跳取消竞态**：`callOpenAiModel` 返回后提交前复核 `signal?.aborted`，已取消绝不记为完成。
+6. **P2 按真实编译后总字符控预算**：通过 `estimateThemePromptOverheadChars` 扣除系统提示、PR 说明与 `focus` 开销，实测每组真实消息总长严格不超过上限。
+7. **P2 超限连通分量拆组保依赖局部性**：拆组前按静态导入边做确定性 BFS 排序，优先把直接调用方和被调方装进同一组。
+8. **P3 精确路径匹配**：路径校验去掉 `trim()`，防止带尾空格的合法 Git 路径被折叠错配。
+
+### 核心引擎 7 步全链路与排障速查表
+
+```text
+用户粘贴公开 PR 链接（+ 可选 focus）
+  ▼ ① Perception（感知取材）：source/github.ts + classify.ts → 产出 PrSnapshot（错报 SourceError）
+  ▼ ② Context Engineering（上下文规划 · 0 模型）：review/projection.ts + themes.ts → 产出带指纹的 ReviewPlan
+  ▼ ③ Prompt Steering（意图与 JSON 契约）：review/prompt.ts → 产出单主题 Working Context
+  ▼ ④ Model Transport（双协议流式 + 脱敏心跳）：model/client.ts + sse.ts → 错报 ModelClientError [code @ stage]
+  ▼ ⑤ Deterministic Guardrails（确定性硬校验）：review/verify.ts → 错报 verify + sanitizedReasons（0 覆盖）
+  ▼ ⑥ Map-Reduce & Checkpointing（串行归约 + 续跑）：review/execute.ts + report.ts → 产出四层报告 + ReviewCheckpoint
+  ▼ ⑦ Scoped Memory（受限审后追问）：review/prompt.ts（buildFollowUpMessages）→ 仅限当前固定版本报告
+```
+
+| 现象 / 报错 | 对应环节 | 首选排查文件 |
+| --- | --- | --- |
+| PR 404 / 配额耗尽 / 版本漂移 / 漏文件 | ① Perception | `packages/core/src/source/github.ts`、`classify.ts` |
+| 分组过碎/过大 / 文件归入 uncovered | ② Context Engineering | `packages/core/src/review/projection.ts`、`themes.ts` |
+| 审得水 / 凑数 / 忽略 focus | ③ Prompt Steering | `packages/core/src/review/prompt.ts` |
+| 一直等 / 404 / 401 / 429 / 断流 / 超时 | ④ Model Transport | `packages/core/src/model/client.ts`、`sse.ts`（看 `code @ stage` 与心跳计数） |
+| 报 `invalid_json` / `invalid_evidence` / `truncated_output` | ⑤ Guardrails | `packages/core/src/review/verify.ts`（看 `sanitizedReasons`） |
+| 问题误合并 / 覆盖率不对 / 续跑检查点不匹配 | ⑥ Map-Reduce & Checkpointing | `packages/core/src/review/execute.ts`、`report.ts` |
+| 追问串台或越界脑补 | ⑦ Scoped Memory | `packages/core/src/review/prompt.ts`（`buildFollowUpMessages`） |
+
+### 阶段 4 产出文件
+- [packages/core/src/review/projection.ts](../packages/core/src/review/projection.ts)：行级 diff 投影、可见行区间记录与固定快照原文截取。
+- [packages/core/src/review/themes.ts](../packages/core/src/review/themes.ts)：确定性语义主题聚类、导入局部性排序、编译预算装箱与计划指纹。
+- [packages/core/src/review/prompt.ts](../packages/core/src/review/prompt.ts)：单主题审查 Prompt、开销估算与固定版本追问消息构造。
+- [packages/core/src/review/verify.ts](../packages/core/src/review/verify.ts)：确定性 JSON / 路径 / 可见行区间硬校验。
+- [packages/core/src/review/report.ts](../packages/core/src/review/report.ts)：跨主题去重排序、诚实覆盖统计与四层同源报告序列化。
+- [packages/core/src/review/execute.ts](../packages/core/src/review/execute.ts)：顺序有界执行器、增量报告回调与身份绑定检查点续跑。
+- [packages/core/test/review.test.ts](../packages/core/test/review.test.ts)：覆盖上述全部边界与 8 项复审回归测试。
+- [scripts/demo-review.ts](../scripts/demo-review.ts)：模块 1+2+3 端到端终端演示脚本（显式读本地 `.env` 与本机 `gh` 登录态）。
+
+### 阶段 4 实测验证记录（2026-12-14）
+- `bun run validate`：Biome 31 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` **28/28 通过**（153 断言，189ms）。
+- 模块 2 传输层顺手补齐的 3 项真机实测改进（均含离线回归单测）：
+  1. **双协议支持（`wireApi: "chat_completions" | "responses"` + `reasoningEffort`）**：除 `/chat/completions` 外，同时原生支持 OpenAI `/responses` 流式与 JSON 响应（隔离 `response.reasoning_summary_text.delta`，识别 `response.incomplete` 与 `response.failed`）。
+  2. **静默超时与总上限分离（`idleTimeoutMs` vs `timeoutMs`）**：只要流持续收到字节或 SSE 帧就重置 `idleTimeoutMs`，避免误杀正常深度思考的推理模型；连接真卡死无数据时在 `idleTimeoutMs` 内快速报错。
+  3. **Web Streams 卡死即时中止（`sse.ts`）**：将 `AbortSignal` 显式绑定到 `reader.cancel()`，保证超时或用户按 Esc 时能立刻唤醒并释放阻塞中的 `reader.read()`。
+- **真实公开 PR 端到端实测（`scripts/demo-review.ts` → `lorelum/lorelum#314`，`deepseek-v4.1-flash`，标准档）**：
+  - 1 个变更文件（7,482 字符，1 组主题），心跳每 5 秒稳定记录思考帧（178.5s 时 4,053 帧），**183.7s 开始吐出公开正文，188.3s 完整结束并通过确定性硬校验**（证明拆分 `idleTimeoutMs` 与 `timeoutMs` 直接解决了此前 180s 误杀）；
+  - 产出高质量四层同源报告：精准定位 `packages/backend/src/runtime/windows-process.ts:47-48`（新增 `SYNCHRONIZE` 权限掩码后 `OpenProcess` 返回 `NULL` 未区分 `ERROR_ACCESS_DENIED` 与进程已退出），并将依赖未展示调用方的 2 处边界疑问诚实归入「需要作者确认」，覆盖统计 `采集 1/1、经校验已审 1/1`。
+- Node ESM 产物加载：`packages/core/dist/index.js` 正常导出 `buildReviewPlan`、`formatDeveloperReportMarkdown` 与 `callOpenAiModel`。
+- `openspec validate public-pr-review-mvp --type change --strict`：通过（`11/22 tasks`）。
+
+---
+
+## 十、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
 > “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”

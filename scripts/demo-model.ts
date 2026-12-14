@@ -13,14 +13,18 @@ import { createInterface } from "node:readline/promises";
 import {
   callOpenAiModel,
   ModelClientError,
+  type ModelReasoningEffort,
   type ModelThinkingMode,
+  type ModelWireApi,
 } from "../packages/core/src/index.js";
 import { loadLocalDotEnv } from "./load-local-env.js";
 
 interface CliArgs {
   endpoint?: string;
   model?: string;
+  wireApi?: ModelWireApi;
   thinkingMode?: ModelThinkingMode;
+  reasoningEffort?: ModelReasoningEffort;
   noKey: boolean;
   keyStdin: boolean;
   noDotEnv: boolean;
@@ -42,6 +46,21 @@ function parseArgs(argv: readonly string[]): CliArgs {
     } else if (arg === "--model") {
       const value = argv[++i]?.trim();
       if (value) result.model = value;
+    } else if (arg === "--api") {
+      const value = argv[++i]?.trim();
+      if (value !== "chat_completions" && value !== "responses") {
+        console.error("--api 只支持 chat_completions 或 responses。");
+        process.exit(2);
+      }
+      result.wireApi = value;
+    } else if (arg === "--effort") {
+      const value = argv[++i]?.trim();
+      const allowed = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
+      if (!value || !allowed.has(value)) {
+        console.error("--effort 只支持 none / minimal / low / medium / high / xhigh。");
+        process.exit(2);
+      }
+      result.reasoningEffort = value as ModelReasoningEffort;
     } else if (arg === "--thinking") {
       const value = argv[++i]?.trim();
       if (value !== "default" && value !== "disabled") {
@@ -144,7 +163,9 @@ const localEnv = args.noDotEnv ? {} : loadLocalDotEnv();
 
 let endpoint = args.endpoint ?? localEnv.endpoint;
 let model = args.model ?? localEnv.model;
+const wireApi: ModelWireApi = args.wireApi ?? localEnv.wireApi ?? "chat_completions";
 const thinkingMode: ModelThinkingMode = args.thinkingMode ?? localEnv.thinkingMode ?? "default";
+const reasoningEffort = args.reasoningEffort ?? localEnv.reasoningEffort;
 
 if ((!endpoint || !model) && !process.stdin.isTTY) {
   console.error(
@@ -183,7 +204,7 @@ if (args.noKey) {
 }
 
 console.log(
-  `模型体检：${model}（思考模式：${thinkingMode}） -> ${endpoint}${
+  `模型体检：${model}（协议：${wireApi}，思考模式：${thinkingMode}${reasoningEffort ? `，强度：${reasoningEffort}` : ""}） -> ${endpoint}${
     localEnv.loadedFrom ? " [配置来源：项目 .env]" : ""
   }`,
 );
@@ -195,8 +216,11 @@ try {
   const result = await callOpenAiModel({
     endpoint,
     model,
+    wireApi,
     ...(apiKey ? { apiKey } : {}),
     thinkingMode,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    idleTimeoutMs: 45_000,
     timeoutMs: 60_000,
     messages: [
       { role: "system", content: '只返回严格 JSON：{"ok":true,"note":"一句简短中文"}' },
