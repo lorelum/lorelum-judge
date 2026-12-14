@@ -24,10 +24,10 @@
 
 ## 阶段 5：模块 4 — 本机服务与诊断后端（`apps/workspace/src/server/`）
 
-- [ ] 5.1 实现 `server/state.ts` 与 `server/http.ts`：仅监听 `127.0.0.1` 的 Bun 服务，校验 `Host / Origin / Sec-Fetch-Site / X-CSRF-Token`，内存保存模型配置（含独立思考模式）与凭据，提供状态快照与 SSE 实时事件流。
-- [ ] 5.2 实现 `server/runner.ts`：零拦截公开 PR 直审调度、节流心跳推送、每组通过校验后增量更新报告、按接收方强制执行 429 `Retry-After` 冷却门禁、「从中断处继续」复用固定快照不重拉 GitHub，以及审后固定版本报告上下文追问。
-- [ ] 5.3 实现 `server/diagnostics.ts`：三灯一键模型体检（严格沿用当前模型与思考模式，不发送用户数据）、最近 20 条脱敏运行记录读写（`GET /api/runs`）与磁盘写失败安静隔离。
-- [ ] 5.4 编写服务端集成测试（含 CSRF、429 冷却拒发、续跑 0 GitHub 调用、审后追问、三灯体检、写盘失败隔离）并做并发/安全边界复审，通过 `bun run validate`。
+- [x] 5.1 实现 `server/state.ts` 与 `server/http.ts`：仅监听 `127.0.0.1` 的 Bun 服务，校验 `Host / Origin / Sec-Fetch-Site / X-CSRF-Token`，内存保存模型配置（含独立思考模式）与凭据，提供状态快照与 SSE 实时事件流。
+- [x] 5.2 实现 `server/runner.ts`：零拦截公开 PR 直审调度、节流心跳推送、每组通过校验后增量更新报告、按接收方强制执行 429 `Retry-After` 冷却门禁、「从中断处继续」复用固定快照不重拉 GitHub，以及审后固定版本报告上下文追问。
+- [x] 5.3 实现 `server/diagnostics.ts`：三灯一键模型体检（严格沿用当前模型与思考模式，不发送用户数据）、最近 20 条脱敏运行记录读写（`GET /api/runs`）与磁盘写失败安静隔离。
+- [x] 5.4 编写服务端集成测试（含 CSRF、429 冷却拒发、续跑 0 GitHub 调用、审后追问、三灯体检、写盘失败隔离）并做并发/安全边界复审，通过 `bun run validate`。
 
 ## 阶段 6：模块 5 — 面向开发者的前端工作区（`apps/workspace/src/web/`）
 

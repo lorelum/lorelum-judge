@@ -71,8 +71,8 @@
 | **阶段 1** | 按准则编写 MVP 的 OpenSpec（产品体验说明 + 正式验收规矩 + 设计 + 任务） | **已完成（commit `9bdfd5a`）** | 2026-12-14 |
 | **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | **已完成（commit `2abeb63`）** | 2026-12-14 |
 | **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | **已完成（commit `59364f8`）** | 2026-12-14 |
-| **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | **已完成（待审阅提交）** | 2026-12-14 |
-| **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | 待开始 | — |
+| **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | **已完成（commit `d59b08c`）** | 2026-12-14 |
+| **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | **已完成（待审阅提交）** | 2026-12-14 |
 | **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | 待开始 | — |
 | **阶段 7** | 两阶段真环境验收（本地可控真浏览器 + 授权真模型）与正式文档归档 | 待开始 | — |
 
@@ -286,7 +286,7 @@
 - [packages/core/test/review.test.ts](../packages/core/test/review.test.ts)：覆盖上述全部边界与 8 项复审回归测试。
 - [scripts/demo-review.ts](../scripts/demo-review.ts)：模块 1+2+3 端到端终端演示脚本（显式读本地 `.env` 与本机 `gh` 登录态）。
 
-### 阶段 4 实测验证记录（2026-12-14）
+### 阶段 4 实测验证记录（2026-12-14，commit `d59b08c`）
 - `bun run validate`：Biome 31 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` **28/28 通过**（153 断言，189ms）。
 - 模块 2 传输层顺手补齐的 3 项真机实测改进（均含离线回归单测）：
   1. **双协议支持（`wireApi: "chat_completions" | "responses"` + `reasoningEffort`）**：除 `/chat/completions` 外，同时原生支持 OpenAI `/responses` 流式与 JSON 响应（隔离 `response.reasoning_summary_text.delta`，识别 `response.incomplete` 与 `response.failed`）。
@@ -300,7 +300,48 @@
 
 ---
 
-## 十、换新对话如何无缝续接
+## 十、阶段 5 详细复盘：模块 4 — 本机 loopback 服务、状态机与独立诊断后端（2026-12-14）
+
+### 这个模块落地的 5 块 Agent Runtime / Service 工程机制
+前面阶段 2–4 造好了纯逻辑的核心引擎（`@judge/core`），模块 4 则是套在核心引擎外面的 **Agent Runtime Service（运行时调度与控制平面）**，核心解决「安全边界、单活流控、断点续跑、实时可观测与辅助故障隔离」：
+
+1. **Trust Boundary & Credential Isolation（信任边界与凭据隔离）** — `server/http.ts`、`server/state.ts`
+   - 仅绑定 `127.0.0.1` loopback，对全部 `/api/*` 校验 `Host / Origin / Sec-Fetch-Site`（防 DNS 重绑定和跨站请求），全部写操作及敏感读接口强制校验随机 `X-CSRF-Token`；
+   - API Key 与 GitHub Token 仅存内存私有字段，任何对外状态快照、SSE 事件和磁盘日志均经白名单投影，绝不出现明文；切换接收方端点时自动清空旧密钥防跨接收方外泄。
+2. **Single-Flight Control Loop & Recipient Cooldown Gate（单活控制环与接收方冷却门禁）** — `server/runner.ts`、`server/state.ts`
+   - PR 审查、断点续跑、审后追问与一键体检共享同一把进程内互斥锁（Single-Flight），避免并发打爆上游限流额度；
+   - 按规范化接收方维护 `cooldownByRecipient`，在入口与每次主题发请求前双重守住 `Retry-After` 冷却期，冷却期内返回 429 且发出 **0 次**上游请求。
+3. **Session Checkpointing & Zero-Refetch Resume（会话检查点与零重拉续跑）** — `server/runner.ts`
+   - 中断时在进程内存保留 `ResumeBundle`（固定 `PrSnapshot` + `ReviewPlan` + `ReviewCheckpoint` + `ModelRunIdentity` + `runId`）；点击「从中断处继续」时强校验模型、协议、思考模式、档位与 `runId` 一致，直接补跑剩余主题且 **0 次 GitHub 请求**；一旦切换模型或发新 PR，旧检查点与追问上下文立即失效。
+4. **Coalesced Real-Time SSE Observability（带背压合并的实时 SSE 推送）** — `server/http.ts`、`server/runner.ts`
+   - 推送心跳按阶段变化或 600ms 节流；`ReadableStream` 遵循 `desiredSize` 背压信号，遇到慢消费者只标 `dirty` 合并中间态并在 `pull()` 时补发最新快照，杜绝全量状态帧无界积压。
+5. **Independent Diagnostics & Fault Isolation（独立三灯体检与辅助故障隔离）** — `server/diagnostics.ts`
+   - 一键三灯体检严格沿用当前配置的模型、协议与思考模式，不发任何用户数据、不向界面裸贴样例代码；
+   - 最近 20 条脱敏运行记录（`RunJournalStore`）任何磁盘读写异常均被安静捕获，标记 `journalUnavailable` 并退回内存列表，绝不阻断主审查。
+
+### GPT（`gpt-6.3-astra` / `medium`）并发与安全复审采纳记录
+本阶段独立只读复审共找出 **5 项真实安全/并发问题（2 高危 / 3 中危）**，全部核验成立并修复加测：
+1. **F-01 高危（跨接收方密钥泄露）**：切换 `endpoint` 且未传新密钥时强制清空旧 `apiKey`，绝不把接收方 A 的密钥发给接收方 B。
+2. **F-02 高危（体检与审查并发绕过 429 冷却）**：`POST /api/diagnostics/health` 接入共享 `beginOperation()` 互斥锁（运行中返回 409），同时在 `runThemesLoop` 每次发模型请求前增加一层 `cooldownGuardedFetch` 兜底检查。
+3. **F-03 中危（运行中切模型后旧任务写回过期检查点）**：旧任务结束发布 `canResume` / `resumeBundle` / `followUpContext` 前复核当前 `modelIdentity` 是否仍一致，已切换则禁止写回。
+4. **F-04 中危（旧标签页续跑误操作另一份 PR）**：`POST /api/review/resume` 支持并校验 `runId`，与当前中断任务不匹配时返回 `409 stale_run_id` 且 0 上游请求。
+5. **F-05 中危（SSE 慢消费者无背压积压）**：`/api/events` 引入 `desiredSize <= 0` 的 `dirty` 合并 + `pull()` 补发最新快照策略，背压期间跳过保活帧。
+
+### 阶段 5 产出文件
+- [apps/workspace/src/server/state.ts](../apps/workspace/src/server/state.ts)：内存状态容器、白名单公开投影、接收方冷却表与密钥隔离。
+- [apps/workspace/src/server/diagnostics.ts](../apps/workspace/src/server/diagnostics.ts)：三灯一键体检与最近 20 条脱敏运行记录（写盘异常隔离）。
+- [apps/workspace/src/server/runner.ts](../apps/workspace/src/server/runner.ts)：用户输入意图解析、零拦截直审调度、节流心跳、0 GitHub 续跑与固定版本追问。
+- [apps/workspace/src/server/http.ts](../apps/workspace/src/server/http.ts)：`127.0.0.1` loopback HTTP/SSE 服务、`Host/Origin/Sec-Fetch-Site/CSRF` 校验与静态资源托管。
+- [apps/workspace/test/server.test.ts](../apps/workspace/test/server.test.ts)：端到端服务端集成测试（覆盖全部安全边界、429 冷却续跑、审后追问、三灯体检、不可写日志隔离及 F-01～F-05 回归）。
+
+### 阶段 5 实测验证记录（2026-12-14）
+- `bun run validate`：Biome 36 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` **32/32 通过**（214 断言，238ms）。
+- Node ESM 产物加载：`apps/workspace/dist/index.js` 正常导出 `workspaceInfo` 与 `parseUserIntent`。
+- `openspec validate public-pr-review-mvp --type change --strict`：通过（`15/22 tasks`）。
+
+---
+
+## 十一、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
 > “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”
