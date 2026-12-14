@@ -4,10 +4,10 @@
 
 ## 阶段 2：模块 1 — PR 取材与零模型画像（`packages/core/src/source/`）
 
-- [ ] 2.1 在 `packages/core/src/types.ts` 定义清晰的 PR 快照、文件分类、主题计划、主题结果与四层报告纯类型结构。
-- [ ] 2.2 实现 `source/github.ts`：解析公开 GitHub PR URL、校验仓库公开可见、固定读取 `base / head / merge-base` 树与双侧 blob（含 Git SHA-1 校验与读取后版本漂移核验），区分 404 与配额耗尽错误。
-- [ ] 2.3 实现 `source/classify.ts`：零模型文件分类（`core / test / docs_config`）、模块归组键提取与静态相对导入扫描。
-- [ ] 2.4 编写离线单测 + 一个可直接运行的终端演示脚本，打印真实 PR 标题、短 SHA、文件分类统计与模块列表，通过 `bun run validate`。
+- [x] 2.1 在 `packages/core/src/types.ts` 定义清晰的 PR 快照、文件分类、主题计划、主题结果与四层报告纯类型结构。
+- [x] 2.2 实现 `source/github.ts`：解析公开 GitHub PR URL、校验仓库公开可见、固定读取 `base / head / merge-base` 树与双侧 blob（含 Git SHA-1 校验与读取后版本漂移核验），区分 404 与配额耗尽错误。
+- [x] 2.3 实现 `source/classify.ts`：零模型文件分类（`core / test / docs_config`）、模块归组键提取与静态相对导入扫描。
+- [x] 2.4 编写离线单测 + 一个可直接运行的终端演示脚本，打印真实 PR 标题、短 SHA、文件分类统计与模块列表，通过 `bun run validate`。
 
 ## 阶段 3：模块 2 — 模型通道与真实流式心跳（`packages/core/src/model/`）
 

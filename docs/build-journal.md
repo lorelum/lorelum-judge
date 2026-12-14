@@ -68,8 +68,8 @@
 | 阶段 | 内容 | 状态 | 记录日期 |
 | --- | --- | --- | --- |
 | **阶段 0** | Monorepo 基础设施、边界检查、OpenSpec 目录与统一 `validate` 门禁 | **已完成（commit `eeca810`）** | 2026-12-12 |
-| **阶段 1** | 按准则编写 MVP 的 OpenSpec（产品体验说明 + 正式验收规矩 + 设计 + 任务） | **已完成** | 2026-12-14 |
-| **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | 待开始 | — |
+| **阶段 1** | 按准则编写 MVP 的 OpenSpec（产品体验说明 + 正式验收规矩 + 设计 + 任务） | **已完成（commit `9bdfd5a`）** | 2026-12-14 |
+| **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | **已完成（待审阅提交）** | 2026-12-14 |
 | **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | 待开始 | — |
 | **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | 待开始 | — |
 | **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | 待开始 | — |
@@ -133,14 +133,57 @@
 4. **[tasks.md](../openspec/changes/public-pr-review-mvp/tasks.md)（按阶段推进的 22 项任务清单）**
    - 直接与阶段 2 到阶段 7 逐项对应，每做完一个模块就地勾选并验证。
 
-### 阶段 1 实测验证记录（2026-12-14）
+### 阶段 1 实测验证记录（2026-12-14，commit `9bdfd5a`）
 - `openspec list`：识别到 `public-pr-review-mvp`（`0/22 tasks`）。
 - `openspec validate public-pr-review-mvp --type change --strict`：`Change 'public-pr-review-mvp' is valid`。
 - `bun run validate`：全仓格式、边界、构建、类型检查与测试全部通过。
 
 ---
 
-## 七、换新对话如何无缝续接
+## 七、阶段 2 详细复盘：模块 1 — PR 取材与零模型画像（2026-12-14）
+
+### 这个模块在 Agent 架构里管什么？
+它承担 **感知层（Perception）+ 前置确定性规划输入**：在调用任何大模型之前，把一个动态变化、可能含二进制/大文件/私有库的 GitHub PR，收敛成一份**不可变、可校验、已分类、带静态引用关系的本地快照（`PrSnapshot`）**。
+
+### Git 底层核心名词速查（模块 1 为什么用 `tree + blob + merge-base`）
+- **`blob`（文件正文快照）**：单个文件的纯内容，Git 用 `sha1("blob <字节数>\0<内容>")` 算 40 位指纹；内容改一个空格指纹就变，同一指纹的内容永远不可变。
+- **`tree`（目录清单）**：不存代码正文，只记录「文件路径 → `blob` 指纹」的目录表；对比旧 `tree` 和新 `tree` 就能确定性找出全部新增/修改/删除文件。
+- **`commit`（提交快照）**：指向唯一一棵根 `tree` 的提交记录。
+- **`merge-base`（共同祖先）**：PR 分支从目标分支（`base`）分叉出来的那次提交；对比 `merge-base` 和 `head`（而不是直接比 `base` 和 `head`），才不会把别人后来合进 `main` 的无关提交误算进本 PR。
+
+### 关键工程设计与防坑点
+1. **严格 URL 入口校验（`parsePublicPrUrl`）**
+   - 只接受 `https://github.com/<owner>/<repo>/pull/<正整数>`，自动兼容并剥离 `/files`、`/commits`、`?w=1`、`#discussion_r123`，同时拒绝非 github 域名、带 `user:pass@` 凭据的链接以及 `..` 路径穿越。
+2. **锁定固定版本 + 双重版本漂移核验（`fetchPublicPrSnapshot`）**
+   - 先拉 PR 元数据，**硬性校验基础仓库和来源仓库都为 `private === false`**；
+   - 再拉 `compare/{base}...{head}` 确定精确 `mergeBaseSha`（支持跨 fork 的 `owner:sha` 语法）；
+   - 按 `mergeBaseSha` 与 `headSha` 拉取两侧完整递归树，逐路径比对 `sha` 与 `mode` 找出全部 `added / modified / deleted` 文件，**立刻通过 `onOverview` 回调发出零模型快速画像**（不需等正文下完）；
+   - 通过 **6 路有界并发**按不可变 blob SHA 拉取源码，并用原始槽位收集确保输出顺序 100% 确定性（不依赖网络返回先后）；
+   - 读取全部文件后**再拉一次 PR 元数据核对 `headSha` 与 `baseSha`**——只要读取期间作者 push 了新提交，立刻抛出 `SourceError("version_changed", { oldHead, newHead })`，绝不把新旧版本拼在一起送给模型。
+3. **Git Blob SHA-1 完整性校验与诚实遗漏记录**
+   - 每个从 `/git/blobs/{sha}` 拿回来的文件内容，用 `sha1("blob " + byteLength + "\0" + bytes)` 现场复算一次，防内容篡改或损坏（`integrity_mismatch`）；
+   - 遇到二进制文件（含 NUL 字节 / 非 UTF-8）、超过单文件上限（默认 256 KB）或超过文件数上限（默认 150 个）的文件，**绝不静默丢弃、也不拖垮整轮读取**，而是统一写入 `snapshot.omitted` 并附清晰中文原因，保证后续报告的覆盖率数字绝对诚实。
+4. **零模型分类与静态导入扫描（`source/classify.ts`）**
+   - 确定性分为 `core / test / docs_config`，提取稳定的 `moduleKey`（例如 `packages/engine/src/query/cache.ts` → `packages/engine/query`），并用轻量正则解析相对导入路径，为阶段 4 的“按模块与调用链聚合主题”铺平道路。
+   - 特别注意 `countLines`：末尾的单个换行符不额外算空行，确保后续模型行号硬校验与编辑器看到的行号完全一致。
+
+### 阶段 2 产出文件
+- [packages/core/src/types.ts](../packages/core/src/types.ts)：全核心共享纯类型（PR 快照、主题、四层报告，零框架/SDK 依赖）。
+- [packages/core/src/source/classify.ts](../packages/core/src/source/classify.ts)：零模型分类、模块键提取、静态相对导入扫描与精确行数统计。
+- [packages/core/src/source/github.ts](../packages/core/src/source/github.ts)：固定版本 GitHub PR 取材器与结构化 `SourceError`。
+- [packages/core/test/source.test.ts](../packages/core/test/source.test.ts)：10 项离线单测（覆盖 URL 规范化/拦截、分类与导入、双侧变更与超限/二进制归入 `omitted`、私有库拒收、404 与配额耗尽区分、SHA-1 篡改拦截、版本漂移拦截）。
+- [scripts/demo-source.ts](../scripts/demo-source.ts)：终端演示脚本（`bun run scripts/demo-source.ts <公开 PR 链接>`），几秒内直观看到零模型 PR 画像。
+
+### 阶段 2 实测验证记录（2026-12-14）
+- `bun run validate`：Biome 18 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` 12/12 通过（43 断言，43ms，含乱序并发保序与早于正文触发 `onOverview` 校验）。
+- 真实公开 PR 实测（`scripts/demo-source.ts`，零模型调用）：
+  - 小 PR `lorelum/lorelum#314`（1 文件）：5.22 秒（7 次 GitHub API）。
+  - 大 PR `lorelum/lorelum#272`（62 文件，94 次 GitHub API）：优化前串行耗时 **47.22 秒**；接入早期 `onOverview` + 6 路有界并发后，**4.14 秒**即输出完整 PR 画像，全部 62 文件正文采集压缩至 **12.27 秒**（提速近 4 倍）。
+- `openspec validate public-pr-review-mvp --type change --strict`：通过（`4/22 tasks`）。
+
+---
+
+## 八、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
 > “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”
