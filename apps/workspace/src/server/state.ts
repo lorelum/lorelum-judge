@@ -138,6 +138,64 @@ export interface PublicWorkspaceState {
   readonly journalUnavailable: boolean;
 }
 
+export type HealthLightStatus = "pass" | "fail" | "skipped";
+
+export interface HealthLightItem {
+  readonly status: HealthLightStatus;
+  readonly summary: string;
+  readonly durationMs?: number;
+}
+
+export interface ModelHealthCheckReport {
+  readonly ok: boolean;
+  readonly checkedAt: number;
+  readonly model: string;
+  readonly endpoint: string;
+  readonly wireApi: ModelWireApi;
+  readonly thinkingMode: ModelThinkingMode;
+  readonly reasoningEffort?: ModelReasoningEffort;
+  readonly lights: {
+    readonly auth: HealthLightItem;
+    readonly stream: HealthLightItem;
+    readonly structured: HealthLightItem;
+  };
+  readonly requestId?: string;
+  readonly errorCode?: string;
+}
+
+export interface SanitizedRunRecord {
+  readonly runId: string;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly durationMs: number;
+  readonly prNumber: number;
+  readonly prTitle: string;
+  readonly pullUrl: string;
+  readonly shortRange: string;
+  readonly tier: ReviewTier;
+  readonly model: string;
+  readonly wireApi: ModelWireApi;
+  readonly thinkingMode: ModelThinkingMode;
+  readonly endpoint: string;
+  readonly badge: DeveloperReport["badge"];
+  readonly totalChangedPaths: number;
+  readonly collectedPaths: number;
+  readonly reviewedPaths: number;
+  readonly issueCount: number;
+  readonly githubRequestCount: number;
+  readonly modelRequestCount: number;
+  readonly failure?: {
+    readonly code: string;
+    readonly stage: string;
+    readonly httpStatus?: number;
+    readonly upstreamCode?: string;
+    readonly requestId?: string;
+    readonly retryAfterSeconds?: number;
+    readonly sanitizedReasons?: readonly string[];
+  };
+  readonly copyableText: string;
+}
+
 export function sameModelIdentity(a: ModelRunIdentity, b: ModelRunIdentity): boolean {
   return (
     a.endpoint === b.endpoint &&

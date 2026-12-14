@@ -878,7 +878,7 @@ export class ReviewRunner {
     readonly issueCount: number;
     readonly githubRequestCount: number;
     readonly modelRequestCount: number;
-    readonly failure?: import("./diagnostics.js").SanitizedRunRecord["failure"];
+    readonly failure?: import("./state.js").SanitizedRunRecord["failure"];
   }): void {
     this.journal.recordRun({
       runId: input.runId,

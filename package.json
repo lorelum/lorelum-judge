@@ -16,8 +16,9 @@
     "format": "biome check --write .",
     "check:format": "biome check .",
     "check:boundaries": "bun run scripts/check-boundaries.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p apps/workspace/tsconfig.web.json --noEmit",
     "test": "bun test",
+    "start": "bun run apps/workspace/src/cli.ts",
     "build": "bun run --filter '@judge/core' build && bun run --filter '@judge/workspace' build",
     "validate": "bun run check:format && bun run check:boundaries && bun run build && bun run typecheck && bun run test"
   },

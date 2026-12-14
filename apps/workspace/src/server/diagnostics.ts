@@ -5,72 +5,17 @@ import {
   callOpenAiModel,
   type ModelCallOptions,
   ModelClientError,
-  type ModelReasoningEffort,
-  type ModelThinkingMode,
-  type ModelWireApi,
-  type ReviewTier,
   type ThemeFailureInfo,
-  type VerdictBadge,
 } from "@judge/core";
-import type { WorkspaceStateStore } from "./state.js";
+import type {
+  HealthLightItem,
+  HealthLightStatus,
+  ModelHealthCheckReport,
+  SanitizedRunRecord,
+  WorkspaceStateStore,
+} from "./state.js";
 
-export type HealthLightStatus = "pass" | "fail" | "skipped";
-
-export interface HealthLightItem {
-  readonly status: HealthLightStatus;
-  readonly summary: string;
-  readonly durationMs?: number;
-}
-
-export interface ModelHealthCheckReport {
-  readonly ok: boolean;
-  readonly checkedAt: number;
-  readonly model: string;
-  readonly endpoint: string;
-  readonly wireApi: ModelWireApi;
-  readonly thinkingMode: ModelThinkingMode;
-  readonly reasoningEffort?: ModelReasoningEffort;
-  readonly lights: {
-    readonly auth: HealthLightItem;
-    readonly stream: HealthLightItem;
-    readonly structured: HealthLightItem;
-  };
-  readonly requestId?: string;
-  readonly errorCode?: string;
-}
-
-export interface SanitizedRunRecord {
-  readonly runId: string;
-  readonly startedAt: number;
-  readonly finishedAt: number;
-  readonly durationMs: number;
-  readonly prNumber: number;
-  readonly prTitle: string;
-  readonly pullUrl: string;
-  readonly shortRange: string;
-  readonly tier: ReviewTier;
-  readonly model: string;
-  readonly wireApi: ModelWireApi;
-  readonly thinkingMode: ModelThinkingMode;
-  readonly endpoint: string;
-  readonly badge: VerdictBadge;
-  readonly totalChangedPaths: number;
-  readonly collectedPaths: number;
-  readonly reviewedPaths: number;
-  readonly issueCount: number;
-  readonly githubRequestCount: number;
-  readonly modelRequestCount: number;
-  readonly failure?: {
-    readonly code: string;
-    readonly stage: string;
-    readonly httpStatus?: number;
-    readonly upstreamCode?: string;
-    readonly requestId?: string;
-    readonly retryAfterSeconds?: number;
-    readonly sanitizedReasons?: readonly string[];
-  };
-  readonly copyableText: string;
-}
+export type { HealthLightItem, HealthLightStatus, ModelHealthCheckReport, SanitizedRunRecord };
 
 const MAX_RECENT_RUNS = 20;
 

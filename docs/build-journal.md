@@ -72,8 +72,8 @@
 | **阶段 2** | 模块 1：PR 取材与零模型画像（`packages/core/src/source/`） | **已完成（commit `2abeb63`）** | 2026-12-14 |
 | **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | **已完成（commit `59364f8`）** | 2026-12-14 |
 | **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | **已完成（commit `d59b08c`）** | 2026-12-14 |
-| **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | **已完成（待审阅提交）** | 2026-12-14 |
-| **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | 待开始 | — |
+| **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | **已完成（commit `853e4d7`）** | 2026-12-14 |
+| **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | **已完成（待审阅提交）** | 2026-12-14 |
 | **阶段 7** | 两阶段真环境验收（本地可控真浏览器 + 授权真模型）与正式文档归档 | 待开始 | — |
 
 ---
@@ -334,14 +334,43 @@
 - [apps/workspace/src/server/http.ts](../apps/workspace/src/server/http.ts)：`127.0.0.1` loopback HTTP/SSE 服务、`Host/Origin/Sec-Fetch-Site/CSRF` 校验与静态资源托管。
 - [apps/workspace/test/server.test.ts](../apps/workspace/test/server.test.ts)：端到端服务端集成测试（覆盖全部安全边界、429 冷却续跑、审后追问、三灯体检、不可写日志隔离及 F-01～F-05 回归）。
 
-### 阶段 5 实测验证记录（2026-12-14）
+### 阶段 5 实测验证记录（2026-12-14，commit `853e4d7`）
 - `bun run validate`：Biome 36 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ 两包构建通过 → `tsc --noEmit` 0 错误 → `bun test` **32/32 通过**（214 断言，238ms）。
 - Node ESM 产物加载：`apps/workspace/dist/index.js` 正常导出 `workspaceInfo` 与 `parseUserIntent`。
 - `openspec validate public-pr-review-mvp --type change --strict`：通过（`15/22 tasks`）。
 
 ---
 
-## 十一、换新对话如何无缝续接
+## 十一、阶段 6 详细复盘：模块 5 — 面向开发者的网页工作区（2026-12-14）
+
+### 这个模块在 Agent 架构里管什么？
+它对应 Agent 系统的 **Human-in-the-Loop 操作台（人机协同界面）**：把阶段 5 实时推送的画像、心跳、增量发现、四层同源报告、冷却倒计时和独立诊断抽屉，用最克制、清晰、无遮挡的方式交给人类开发者操作——**前端不藏任何业务猜测或模型密钥，纯消费服务端单一事实源**。
+
+### 核心体验与布局落点（严格对应 `product-experience.md` 全部 5 份样板）
+1. **单一主滚动视口（零双滚动条、零底部遮挡）** — `web/style.css`
+   - 顶栏与底部输入区固定（`flex-shrink: 0`），中间 `.main-scroll` 占满 `flex: 1 1 auto; min-height: 0; overflow-y: auto` 成为唯一滚动容器；审查进入 `completed` / `partial` 时自动滚动定位到报告顶部。
+2. **零门槛发起与随时熔断** — `web/Composer.tsx`、`web/App.tsx`
+   - 未配置模型时顶栏醒目标识 + 引导横幅 + 禁用发送；配置后顶栏展示模型就绪态与 GitHub 匿名提示；
+   - 粘贴公开 PR 链接立刻浮出轻量识别条 + 「标准审查（默认）」/「快速速览」切换，按回车或点发送立刻清空输入直接开审，绝不弹窗二次确认；运行中随时按 `Esc` 或点「停止」熔断。
+3. **实时心跳进度卡 + 四层同源报告 + 单一故障卡** — `web/PrProgressCard.tsx`、`web/PrReportView.tsx`
+   - 进度卡实时展示真实 PR 标题、短 SHA、文件分类计数、主题列表与真实连接心跳（`X 秒前收到响应`，绝不编造假百分比或 ETA），底层请求细节默认折在「运行详情」；
+   - 四层报告直接渲染服务端结构化对象，「复制报告」直接复制服务端同源 `reportMarkdown`；原始代码引用与底部完整 40 位 SHA / 逐文件覆盖默认收起；
+   - 故障卡展示 429 冷却倒计时与「从中断处继续」按钮，底层错误码和请求 ID 收在可复制的「技术详情」。
+4. **独立设置弹窗与顶栏诊断抽屉** — `web/ModelSettings.tsx`、`web/DiagnosticsDrawer.tsx`
+   - 模型设置支持端点、模型名、接口协议（`Chat Completions` / `Responses API`）、独立思考模式、可选推理强度、内存密钥与 GitHub 访问方式（匿名 / 本机 `gh` / 手动 Token）；
+   - 诊断抽屉展示「连接与鉴权 / 流式传输 / 结构化输出」三盏灯（不裸贴样例代码），以及最近 20 条脱敏运行记录的一键展开复制和写盘不可用温和提示。
+
+### 阶段 6 产出文件
+- 构建与启动：[apps/workspace/vite.config.ts](../apps/workspace/vite.config.ts)、[apps/workspace/tsconfig.web.json](../apps/workspace/tsconfig.web.json)、[apps/workspace/src/cli.ts](../apps/workspace/src/cli.ts)（根命令 `bun run start`）。
+- 前端应用：[apps/workspace/src/web/index.html](../apps/workspace/src/web/index.html)、[main.tsx](../apps/workspace/src/web/main.tsx)、[api.ts](../apps/workspace/src/web/api.ts)、[style.css](../apps/workspace/src/web/style.css)、[App.tsx](../apps/workspace/src/web/App.tsx)、[Composer.tsx](../apps/workspace/src/web/Composer.tsx)、[PrProgressCard.tsx](../apps/workspace/src/web/PrProgressCard.tsx)、[PrReportView.tsx](../apps/workspace/src/web/PrReportView.tsx)、[ModelSettings.tsx](../apps/workspace/src/web/ModelSettings.tsx)、[DiagnosticsDrawer.tsx](../apps/workspace/src/web/DiagnosticsDrawer.tsx)。
+
+### 阶段 6 实测验证记录（2026-12-14）
+- `bun run validate`：Biome 49 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ `@judge/core` + `@judge/workspace`（含 Vite 生产打包 `dist/web/`，耗时 544ms）构建通过 → 后端与前端两套 `tsc --noEmit` 0 错误 → `bun test` **32/32 通过**（214 断言，232ms）。
+- `openspec validate public-pr-review-mvp --type change --strict`：通过（`19/22 tasks`）。
+
+---
+
+## 十二、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
 > “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”

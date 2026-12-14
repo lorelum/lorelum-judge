@@ -12,5 +12,10 @@
     "apps/*/src/**/*.tsx",
     "apps/*/test/**/*.ts"
   ],
-  "exclude": ["**/dist/**", "**/node_modules/**"]
+  "exclude": [
+    "**/dist/**",
+    "**/node_modules/**",
+    "apps/workspace/src/web/**",
+    "apps/workspace/vite.config.ts"
+  ]
 }
