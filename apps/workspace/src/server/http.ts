@@ -221,67 +221,85 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
           let cleanup: (() => void) | undefined;
           let flushDirty: (() => void) | undefined;
 
-          const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
-              let closed = false;
-              let dirty = false;
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                let closed = false;
+                let dirty = false;
+                let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-              const enqueueLatest = () => {
-                if (closed) return;
-                if ((controller.desiredSize ?? 0) <= 0) {
-                  // 慢消费者背压：仅合并标记 dirty，绝不无限堆积历史全量快照
-                  dirty = true;
-                  return;
-                }
-                dirty = false;
-                try {
-                  const data = JSON.stringify(store.getPublicSnapshot());
-                  controller.enqueue(encoder.encode(`event: state\ndata: ${data}\n\n`));
-                } catch {
-                  closeNow();
-                }
-              };
+                const scheduleRetry = () => {
+                  if (closed || retryTimer !== undefined) return;
+                  retryTimer = setTimeout(() => {
+                    retryTimer = undefined;
+                    if (dirty && !closed) enqueueLatest();
+                  }, 50);
+                };
 
-              flushDirty = () => {
-                if (dirty && !closed) enqueueLatest();
-              };
+                const enqueueLatest = () => {
+                  if (closed) return;
+                  if ((controller.desiredSize ?? 0) <= 0) {
+                    // 慢消费者背压：仅合并标记 dirty 并短延迟复查，绝不无限堆积历史全量快照
+                    dirty = true;
+                    scheduleRetry();
+                    return;
+                  }
+                  dirty = false;
+                  if (retryTimer !== undefined) {
+                    clearTimeout(retryTimer);
+                    retryTimer = undefined;
+                  }
+                  try {
+                    const data = JSON.stringify(store.getPublicSnapshot());
+                    controller.enqueue(encoder.encode(`event: state\ndata: ${data}\n\n`));
+                  } catch {
+                    closeNow();
+                  }
+                };
 
-              const unsubscribe = store.subscribe(enqueueLatest);
-              const keepAlive = setInterval(() => {
-                if (closed || (controller.desiredSize ?? 0) <= 0) return;
-                try {
-                  controller.enqueue(encoder.encode(": keep-alive\n\n"));
-                } catch {
-                  closeNow();
-                }
-              }, 15_000);
+                flushDirty = () => {
+                  if (dirty && !closed) enqueueLatest();
+                };
 
-              const closeNow = () => {
-                if (closed) return;
-                closed = true;
-                dirty = false;
-                clearInterval(keepAlive);
-                unsubscribe();
-                sseClients.delete(closeNow);
-                try {
-                  controller.close();
-                } catch {
-                  /* 已关闭 */
-                }
-              };
+                const unsubscribe = store.subscribe(enqueueLatest);
+                const keepAlive = setInterval(() => {
+                  if (closed || (controller.desiredSize ?? 0) <= 0) return;
+                  try {
+                    controller.enqueue(encoder.encode(": keep-alive\n\n"));
+                  } catch {
+                    closeNow();
+                  }
+                }, 15_000);
 
-              cleanup = closeNow;
-              sseClients.add(closeNow);
-              req.signal.addEventListener("abort", closeNow, { once: true });
-              enqueueLatest();
+                const closeNow = () => {
+                  if (closed) return;
+                  closed = true;
+                  dirty = false;
+                  if (retryTimer !== undefined) clearTimeout(retryTimer);
+                  clearInterval(keepAlive);
+                  unsubscribe();
+                  sseClients.delete(closeNow);
+                  try {
+                    controller.close();
+                  } catch {
+                    /* 已关闭 */
+                  }
+                };
+
+                cleanup = closeNow;
+                sseClients.add(closeNow);
+                req.signal.addEventListener("abort", closeNow, { once: true });
+                enqueueLatest();
+              },
+              pull() {
+                flushDirty?.();
+              },
+              cancel() {
+                cleanup?.();
+              },
             },
-            pull() {
-              flushDirty?.();
-            },
-            cancel() {
-              cleanup?.();
-            },
-          });
+            new CountQueuingStrategy({ highWaterMark: 16 }),
+          );
 
           return new Response(stream, {
             status: 200,
@@ -391,14 +409,15 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
             );
           }
           store.beginOperation();
+          let report: Awaited<ReturnType<typeof runModelHealthCheck>>;
           try {
-            const report = await runModelHealthCheck(store, {
+            report = await runModelHealthCheck(store, {
               ...(options.modelFetch ? { fetch: options.modelFetch } : {}),
             });
-            return jsonResponse({ report, state: store.getPublicSnapshot() });
           } finally {
             store.endOperation();
           }
+          return jsonResponse({ report, state: store.getPublicSnapshot() });
         }
 
         // 9. 顶栏诊断：获取最近 20 条脱敏运行记录

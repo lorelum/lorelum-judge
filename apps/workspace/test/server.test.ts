@@ -385,7 +385,7 @@ describe("本机 loopback 服务安全边界、429 冷却续跑、追问与诊�
       expect(followRes.status).toBe(200);
       expect(ghCounter.calls).toBe(ghCallsAfterFirstRun);
 
-      // 5. 三灯一键体检
+      // 5. 三灯一键体检（完成后响应中的 state.busy 必须已恢复为 false）
       const healthRes = await fetch(`${srv.url}/api/diagnostics/health`, {
         method: "POST",
         headers,
@@ -401,8 +401,10 @@ describe("本机 loopback 服务安全边界、429 冷却续跑、追问与诊�
             structured: { status: string };
           };
         };
+        state: { busy: boolean };
       };
       expect(healthData.report.ok).toBe(true);
+      expect(healthData.state.busy).toBe(false);
       expect(healthData.report.lights.auth.status).toBe("pass");
       expect(healthData.report.lights.stream.status).toBe("pass");
       expect(healthData.report.lights.structured.status).toBe("pass");

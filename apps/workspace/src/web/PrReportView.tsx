@@ -58,6 +58,7 @@ export function PrReportView({ run, busy, cooldownUntilMs, onResume }: PrReportV
       : 0;
 
   useEffect(() => {
+    setNowMs(Date.now());
     if (!effectiveCooldownUntil || effectiveCooldownUntil <= Date.now()) return;
     const id = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);

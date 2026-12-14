@@ -73,8 +73,8 @@
 | **阶段 3** | 模块 2：模型通道与真实流式心跳（`packages/core/src/model/`） | **已完成（commit `59364f8`）** | 2026-12-14 |
 | **阶段 4** | 模块 3：语义主题审查引擎、硬校验与四层同源报告（`packages/core/src/review/`） | **已完成（commit `d59b08c`）** | 2026-12-14 |
 | **阶段 5** | 模块 4：本机 HTTP/SSE 服务、断点续跑与独立诊断后端（`apps/workspace/src/server/`） | **已完成（commit `853e4d7`）** | 2026-12-14 |
-| **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | **已完成（待审阅提交）** | 2026-12-14 |
-| **阶段 7** | 两阶段真环境验收（本地可控真浏览器 + 授权真模型）与正式文档归档 | 待开始 | — |
+| **阶段 6** | 模块 5：面向开发者的前端工作区与诊断抽屉（`apps/workspace/src/web/`） | **已完成（commit `0176167`）** | 2026-12-14 |
+| **阶段 7** | 两阶段真环境验收（本地可控真浏览器 + 授权真模型）与正式文档归档 | **阶段 7.1 通过（待 7.2 授权真模型验收与归档）** | 2026-12-14 |
 
 ---
 
@@ -364,13 +364,37 @@
 - 构建与启动：[apps/workspace/vite.config.ts](../apps/workspace/vite.config.ts)、[apps/workspace/tsconfig.web.json](../apps/workspace/tsconfig.web.json)、[apps/workspace/src/cli.ts](../apps/workspace/src/cli.ts)（根命令 `bun run start`）。
 - 前端应用：[apps/workspace/src/web/index.html](../apps/workspace/src/web/index.html)、[main.tsx](../apps/workspace/src/web/main.tsx)、[api.ts](../apps/workspace/src/web/api.ts)、[style.css](../apps/workspace/src/web/style.css)、[App.tsx](../apps/workspace/src/web/App.tsx)、[Composer.tsx](../apps/workspace/src/web/Composer.tsx)、[PrProgressCard.tsx](../apps/workspace/src/web/PrProgressCard.tsx)、[PrReportView.tsx](../apps/workspace/src/web/PrReportView.tsx)、[ModelSettings.tsx](../apps/workspace/src/web/ModelSettings.tsx)、[DiagnosticsDrawer.tsx](../apps/workspace/src/web/DiagnosticsDrawer.tsx)。
 
-### 阶段 6 实测验证记录（2026-12-14）
+### 阶段 6 实测验证记录（2026-12-14，commit `0176167`）
 - `bun run validate`：Biome 49 文件 0 错误 0 警告 → 包边界检查通过（2 包）→ `@judge/core` + `@judge/workspace`（含 Vite 生产打包 `dist/web/`，耗时 544ms）构建通过 → 后端与前端两套 `tsc --noEmit` 0 错误 → `bun test` **32/32 通过**（214 断言，232ms）。
 - `openspec validate public-pr-review-mvp --type change --strict`：通过（`19/22 tasks`）。
 
 ---
 
-## 十二、换新对话如何无缝续接
+## 十二、阶段 7.1 详细复盘：构建产物 + 真实浏览器 7 条核心路径验收（2026-12-14）
+
+### 为什么规范要求必须跑真实浏览器，不能只看单测全绿？
+这轮真浏览器验收直接给出了最硬的证据——**32 项单测全绿之后，真实浏览器依然当场抓出了 3 个真实生产缺陷 + 2 处真实布局瑕疵**：
+
+1. **体检接口假忙碌缺陷（`server/http.ts`）**：`POST /api/diagnostics/health` 在 `finally { store.endOperation(); }` 执行前就调用了 `store.getPublicSnapshot()`，导致体检结束后返回 `busy: true`、顶栏一直卡在「审查中」 → 改为释放互斥锁后再生成响应快照并补回归断言。
+2. **SSE 极速连推终态未刷出（`server/http.ts`）**：默认 `highWaterMark=1` 下，3ms 内连发多帧状态会触发 `desiredSize=0` 合并为 `dirty`，但 Bun HTTP 响应泵未再主动回调 `pull()` 刷出最终态 → 改为显式 `CountQueuingStrategy({ highWaterMark: 16 })` + `dirty` 50ms 合并复查定时器，兼顾有界防积压与 100% 终态实时送达。
+3. **冷却倒计时首帧跳闪（`web/PrReportView.tsx`）**：跨 PR 复用组件时 `nowMs` 停留在上次挂载时间，刚命中 429 时按钮首帧闪现虚高秒数 → 在 `useEffect` 入口立刻 `setNowMs(Date.now())`。
+4. **诊断抽屉卡片纵向压缩与按钮折行（`web/style.css`）**：`.drawer-scroll > *` 增加 `flex-shrink: 0`、`.btn` 增加 `white-space: nowrap; flex-shrink: 0`，修复第 3 盏灯被裁剪和「开始体检」折行。
+
+### 修复后第二轮真实浏览器全量复验结果（7/7 全通过，零手动刷新，零控制台报错）
+- **路径 1（冷启动引导 & 配置）**：未配置态顶栏提示 + 禁用发送；保存配置后立刻切为 `demo-flash · 就绪` + GitHub 匿名提示，DOM 零密钥泄露。
+- **路径 2（小 PR 主链路 + 单一滚动区无遮挡 + 审后追问）**：贴链接即时识别 + 零确认直审；四层报告完整，原始依据与底部范围默认收起；`htmlHeight (800) <= viewportHeight (800)` 无双滚动条，滚到底部 `innerBottom (642.77) <= composerTop (678.83)` 零遮挡；审后追问基于当前固定报告作答。
+- **路径 3 & 4（多主题心跳 + 429 冷却 + 0 GitHub 续跑）**：第 1 组阻塞卡片完整保留且无私有思考泄露；冷却结束点击「从中断处继续」补齐为「存在阻塞（2 项问题，`采集 2/2 · 已审 2/2`）」。
+- **路径 5（SSE 中途断流）**：保留第 1 组卡片并标「部分完成」，故障卡明确提示流式中断并提供续跑。
+- **路径 6（行号越界硬校验拒收）**：999 行幻觉被拒，问题数 0、`采集 1/1 · 已审 0/1`，折叠「技术详情」清晰展示 `invalid_evidence` 越界行区间。
+- **路径 7（顶栏诊断抽屉 + 不可写日志隔离）**：三盏灯完整无裁剪全部通过、顶栏保持「就绪」；不可写日志目录显示温和提示且内存中完整展示 `#404/#303/#202/#101` 记录及「复制诊断」按钮。
+
+### 当前状态与归档门禁
+- `bun run validate` 32/32 通过（215 断言），`openspec validate public-pr-review-mvp --type change --strict` 通过（`20/22 tasks`）。
+- 严格遵守《产品方案与规格编写通用准则》第五条：**尚未**将草稿规格合入 `openspec/specs/` 或对外文档，待你单独授权完成 **阶段 7.2（真实模型 + 真实公开 PR 浏览器验收）** 后再正式归档。
+
+---
+
+## 十三、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
 > “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”
