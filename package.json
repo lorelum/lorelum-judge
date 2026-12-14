@@ -1,0 +1,29 @@
+{
+  "name": "lorelum-judge-v2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "engines": {
+    "bun": ">=1.4.4",
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "format": "biome check --write .",
+    "check:format": "biome check .",
+    "check:boundaries": "bun run scripts/check-boundaries.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "build": "bun run --filter '@judge/core' build && bun run --filter '@judge/workspace' build",
+    "validate": "bun run check:format && bun run check:boundaries && bun run build && bun run typecheck && bun run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.5.14",
+    "@types/bun": "1.4.2",
+    "typescript": "5.8.3"
+  }
+}
