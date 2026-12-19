@@ -10,7 +10,12 @@ import {
   normalizeModelEndpoint,
   type ReviewTier,
 } from "@judge/core";
-import { RunJournalStore, runModelHealthCheck } from "./diagnostics.js";
+import {
+  loadWorkspacePrefs,
+  RunJournalStore,
+  runModelHealthCheck,
+  saveWorkspacePrefsBestEffort,
+} from "./diagnostics.js";
 import { ReviewRunner, RunnerHttpError } from "./runner.js";
 import { type GitHubAuthSource, WorkspaceStateStore } from "./state.js";
 
@@ -18,6 +23,10 @@ export interface WorkspaceServerOptions {
   /** 默认 0（由系统分配空闲端口），严格只允许绑定 127.0.0.1 */
   readonly port?: number;
   readonly journalPath?: string;
+  /** 可选：非敏感模型/GitHub 偏好落盘路径（绝不存 API Key 或手动 Token） */
+  readonly prefsPath?: string;
+  /** 可选：自定义本机 CSRF 令牌（默认每次启动随机生成 192-bit 令牌） */
+  readonly csrfToken?: string;
   readonly staticDir?: string;
   readonly now?: () => number;
   readonly modelFetch?: ModelCallOptions["fetch"];
@@ -122,6 +131,44 @@ async function readJsonBody(req: Request, maxBytes = 64 * 1024): Promise<Record<
 export function startWorkspaceServer(options: WorkspaceServerOptions = {}): RunningWorkspaceServer {
   const store = new WorkspaceStateStore(options.now);
   const journal = new RunJournalStore(options.journalPath);
+
+  // 若启用了非敏感偏好路径，启动时自动恢复上次选择的端点/模型/协议/思考模式与 gh 方式（绝不含密钥）
+  if (options.prefsPath) {
+    const saved = loadWorkspacePrefs(options.prefsPath);
+    if (saved.endpoint && saved.model) {
+      try {
+        store.setModelConfig({
+          endpoint: normalizeModelEndpoint(saved.endpoint),
+          model: saved.model,
+          wireApi: saved.wireApi ?? "chat_completions",
+          thinkingMode: saved.thinkingMode ?? "default",
+          ...(saved.reasoningEffort ? { reasoningEffort: saved.reasoningEffort } : {}),
+        });
+      } catch {
+        /* 忽略损坏的旧偏好 */
+      }
+    }
+    if (saved.githubSource) {
+      store.setGitHubAuth(saved.githubSource);
+    }
+  }
+
+  const persistCurrentPrefs = () => {
+    if (!options.prefsPath) return;
+    const snap = store.getPublicSnapshot();
+    saveWorkspacePrefsBestEffort(options.prefsPath, {
+      ...(snap.model.configured
+        ? {
+            endpoint: snap.model.endpoint,
+            model: snap.model.model,
+            wireApi: snap.model.wireApi,
+            thinkingMode: snap.model.thinkingMode,
+            ...(snap.model.reasoningEffort ? { reasoningEffort: snap.model.reasoningEffort } : {}),
+          }
+        : {}),
+      githubSource: snap.github.source === "gh-cli" ? "gh-cli" : "none",
+    });
+  };
   const runner = new ReviewRunner({
     store,
     journal,
@@ -138,7 +185,10 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
     ...(options.maxThemeChars !== undefined ? { maxThemeChars: options.maxThemeChars } : {}),
   });
 
-  const csrfToken = randomBytes(24).toString("hex");
+  const csrfToken =
+    options.csrfToken && options.csrfToken.length >= 32
+      ? options.csrfToken
+      : randomBytes(24).toString("hex");
   const sseClients = new Set<() => void>();
   const resolvedStaticDir = options.staticDir ? resolve(options.staticDir) : undefined;
   let boundPort = options.port ?? 0;
@@ -178,14 +228,28 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
 
     let filePath = candidate;
     if (!existsSync(filePath) || statSync(filePath).isDirectory()) {
+      if (relPath.startsWith("assets/")) {
+        return new Response("Not Found", { status: 404 });
+      }
       filePath = resolve(resolvedStaticDir, "index.html");
     }
     if (!existsSync(filePath)) return new Response("Not Found", { status: 404 });
 
-    const mime = CONTENT_TYPE_BY_EXT[extname(filePath).toLowerCase()] ?? "application/octet-stream";
+    const ext = extname(filePath).toLowerCase();
+    const mime = CONTENT_TYPE_BY_EXT[ext] ?? "application/octet-stream";
+    const cacheControl =
+      ext === ".html"
+        ? "no-store"
+        : relPath.startsWith("assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache";
     return new Response(Bun.file(filePath), {
       status: 200,
-      headers: { "content-type": mime, "x-content-type-options": "nosniff" },
+      headers: {
+        "content-type": mime,
+        "cache-control": cacheControl,
+        "x-content-type-options": "nosniff",
+      },
     });
   };
 
@@ -193,7 +257,7 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
     hostname: "127.0.0.1",
     port: options.port ?? 0,
     idleTimeout: 120,
-    async fetch(req) {
+    async fetch(req, srv) {
       const url = new URL(req.url);
       const { pathname } = url;
 
@@ -212,10 +276,11 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
           return jsonResponse({ csrfToken, state: store.getPublicSnapshot() });
         }
 
-        // 2. 实时状态 SSE 流（同源校验，每 15 秒发保活注释）
+        // 2. 实时状态 SSE 流（同源校验，每 15 秒发保活注释；关闭单连接超时防止长任务在 120s 被切断）
         if (pathname === "/api/events" && req.method === "GET") {
           const denied = verifySameOriginBoundary(req, false);
           if (denied) return denied;
+          srv.timeout(req, 0);
 
           const encoder = new TextEncoder();
           let cleanup: (() => void) | undefined;
@@ -352,6 +417,7 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
             ...(apiKey ? { apiKey } : {}),
             clearApiKey,
           });
+          persistCurrentPrefs();
           return jsonResponse({ ok: true, state: store.getPublicSnapshot() });
         }
 
@@ -362,6 +428,7 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
             body.source === "manual" || body.source === "gh-cli" ? body.source : "none";
           const token = typeof body.token === "string" ? body.token.trim() : undefined;
           store.setGitHubAuth(source, token);
+          persistCurrentPrefs();
           return jsonResponse({ ok: true, state: store.getPublicSnapshot() });
         }
 
@@ -377,9 +444,12 @@ export function startWorkspaceServer(options: WorkspaceServerOptions = {}): Runn
           );
         }
 
-        // 6. 停止当前审查/追问（Esc）
+        // 6. 停止当前审查/追问（Esc）：等待中止收尾后再返回最终状态，避免前端短暂停留在 running
         if (pathname === "/api/review/stop" && req.method === "POST") {
           const res = runner.stopCurrent();
+          if (res.stopped) {
+            await store.waitUntilIdle(1500);
+          }
           return jsonResponse({ ...res, state: store.getPublicSnapshot() });
         }
 

@@ -35,7 +35,15 @@ export function PrProgressCard({ run, busy, onStop }: PrProgressCardProps) {
         <div style={{ minWidth: 0 }}>
           <h3 className="pr-title">{ov ? ov.title : "正在读取公开 PR 信息…"}</h3>
           <div className="pr-meta">
-            <span>{ov ? `${ov.owner}/${ov.repo}#${ov.number}` : run.pullUrl}</span>
+            <a
+              className="pr-link"
+              href={run.pullUrl}
+              target="_blank"
+              rel="noreferrer"
+              title={run.pullUrl}
+            >
+              {ov ? `${ov.owner}/${ov.repo}#${ov.number}` : run.pullUrl}
+            </a>
             <span>·</span>
             <span className="mono">{shortRange}</span>
             <span>·</span>
@@ -122,7 +130,11 @@ export function PrProgressCard({ run, busy, onStop }: PrProgressCardProps) {
         <div className="card-body" style={{ color: "var(--text-muted)", fontSize: "13px" }}>
           {run.status === "fetching"
             ? "正在从 GitHub 锁定固定版本并采集变更文件（零模型调用）…"
-            : "本轮未生成可送审的审查主题。"}
+            : run.status === "failed"
+              ? "PR 读取或准备未完成，尚未进入主题审查。"
+              : run.status === "cancelled"
+                ? "审查已在读取阶段停止。"
+                : "本轮未生成可送审的审查主题。"}
         </div>
       )}
 

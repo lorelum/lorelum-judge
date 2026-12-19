@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { formatModuleTitle, stemWithoutExtension } from "../source/classify.js";
+import {
+  formatModuleTitle,
+  getDefaultSkipReason,
+  stemWithoutExtension,
+} from "../source/classify.js";
 import type { PrFileCategory, PrSnapshot, ReviewTier, ThemePlanItem } from "../types.js";
 import { type ProjectedFileSlice, projectChangedFile } from "./projection.js";
 import { estimateThemePromptOverheadChars } from "./prompt.js";
@@ -33,9 +37,9 @@ export interface BuildReviewPlanOptions {
   readonly focus?: string;
 }
 
-const DEFAULT_MAX_THEME_CHARS = 56_000;
-const DEFAULT_MAX_SINGLE_FILE_CHARS = 46_000;
-const DEFAULT_MAX_FILES_PER_THEME = 16;
+const DEFAULT_MAX_THEME_CHARS = 24_000;
+const DEFAULT_MAX_SINGLE_FILE_CHARS = 20_000;
+const DEFAULT_MAX_FILES_PER_THEME = 8;
 
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -221,6 +225,16 @@ export function buildReviewPlan(
       continue;
     }
 
+    const defaultSkip = getDefaultSkipReason(file.path);
+    if (defaultSkip) {
+      uncovered.push({
+        path: file.path,
+        category: file.category,
+        reason: defaultSkip,
+      });
+      continue;
+    }
+
     const slice = projectChangedFile(file);
     const sliceCost = slice.charCount + slice.path.length + 24;
     if (sliceCost > maxSingleFileChars) {
@@ -365,45 +379,8 @@ export function buildReviewPlan(
     }
   }
 
-  const leftoverTests: ProjectedFileSlice[] = [];
-  if (testSlices.length > 0) {
-    const coreThemeByStem = new Map<string, number>();
-    for (let t = 0; t < themeGroups.length; t++) {
-      const group = themeGroups[t];
-      if (!group) continue;
-      for (const slice of group.slices) {
-        coreThemeByStem.set(stemWithoutExtension(slice.path), t);
-      }
-    }
-
-    for (const testSlice of testSlices) {
-      const imports = importsByPath.get(testSlice.path) ?? [];
-      let targetThemeIdx: number | undefined;
-      for (const imp of imports) {
-        const hit = coreThemeByStem.get(imp);
-        if (hit !== undefined) {
-          targetThemeIdx = hit;
-          break;
-        }
-      }
-
-      const target = targetThemeIdx !== undefined ? themeGroups[targetThemeIdx] : undefined;
-      if (target) {
-        const targetCost = target.slices.reduce(
-          (sum, s) => sum + s.charCount + s.path.length + 24,
-          0,
-        );
-        const addCost = testSlice.charCount + testSlice.path.length + 24;
-        if (targetCost + addCost <= maxCodeChars && target.slices.length + 1 <= maxFilesPerTheme) {
-          target.slices.push(testSlice);
-          continue;
-        }
-      }
-      leftoverTests.push(testSlice);
-    }
-  }
-
-  const nonCoreRemaining = [...leftoverTests, ...docsSlices].sort((a, b) =>
+  // 非核心文件（测试与剩余配置）单独按预算成组，绝不挤占核心代码首组预算
+  const nonCoreRemaining = [...testSlices, ...docsSlices].sort((a, b) =>
     compareText(a.path, b.path),
   );
   if (nonCoreRemaining.length > 0) {

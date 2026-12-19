@@ -299,6 +299,15 @@ body,
   align-items: center;
 }
 
+.pr-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.pr-link:hover {
+  text-decoration: underline;
+}
+
 .mono {
   font-family: var(--font-mono);
   font-size: 12.5px;
@@ -623,6 +632,42 @@ details.disclosure summary:hover {
   align-self: stretch;
   background: var(--surface);
   border: 1px solid var(--border);
+  white-space: normal;
+}
+
+.md-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.md-heading {
+  margin: 4px 0 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.md-para {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.md-list {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inline-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
 }
 
 /* 底部固定输入区 */
@@ -852,9 +897,30 @@ details.disclosure summary:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-family: inherit;
   font-size: 12.5px;
+}
+
+.run-record-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.run-record-title {
+  font-size: 13px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.run-record-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
 }
 
 .run-record-btn:hover {

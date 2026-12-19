@@ -748,17 +748,16 @@ export async function callOpenAiModel(options: ModelCallOptions): Promise<ModelC
     } catch (error) {
       if (error instanceof ModelClientError) throw error;
       if (timeoutReason) {
-        throw new ModelClientError(
-          "timeout",
-          "stream",
+        const msg =
           timeoutReason === "idle"
             ? "模型响应流长时间无任何新数据（静默断流超时）。"
-            : "接收模型流式响应超过总耗时上限，未能收完回复。",
-          {
-            httpStatus: response.status,
-            ...(requestId ? { requestId } : {}),
-          },
-        );
+            : publicTextChars === 0 && sseEventCount > 0
+              ? `模型持续思考超过总耗时上限仍未输出正文（已收到 ${sseEventCount} 条流式帧）；建议在模型设置中降低推理强度、关闭深度思考或切换更快的模型。`
+              : "接收模型流式响应超过总耗时上限，未能收完回复。";
+        throw new ModelClientError("timeout", "stream", msg, {
+          httpStatus: response.status,
+          ...(requestId ? { requestId } : {}),
+        });
       }
       if (options.signal?.aborted) {
         throw new ModelClientError("cancelled", "stream", "模型请求已取消。", {

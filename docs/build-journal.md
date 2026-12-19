@@ -394,7 +394,38 @@
 
 ---
 
-## 十三、换新对话如何无缝续接
+## 十三、阶段 7.2 详细复盘：真实模型 + 真实公开 PR 浏览器验收与系统性打磨（2026-12-19）
+
+本阶段在真实本机环境（`http://127.0.0.1:4173`、真实 GitHub 公开 PR `#314` 与 `#272`、真实流式推理模型）连续暴露并彻底修复了 6 类只有真机实测才会触发的工程与体验问题：
+
+1. **Context Compression（Diff-First 变更聚焦重构）** — `packages/core/src/review/{projection.ts,themes.ts}`、`source/classify.ts`
+   - **根因**：此前对 ≤220 行修改文件直接灌入全文，且把数据库迁移快照（`migrations/**/meta/*.json`）与大段规划文档也塞进大 PR 主题，导致 `#272` 总投影达 45.4 万字符、单组达 5.4 万字符，推理模型思考极久。
+   - **修复**：全部 `modified` 文件统一采用带 `±5` 行上下文的紧凑 diff hunk 投影，删除文件上限 40 行预览；机器快照与纯文档诚实归入 `uncovered` 不混入代码审查主题；单主题预算收紧至 24,000 字符、测试文件不再强塞核心代码主题。
+   - **实测效果**：`#272` 总投影下降 41%（454K → 266K），核心主题降到 14K–23K；`#314` 端到端实测从 188 秒缩短至 **37 秒**（模型耗时 27.3 秒），`#272` 第 1 组 92.6 秒产出经行号硬校验的真实发现。
+2. **非敏感偏好持久保留 + `.env` 启动自动就绪** — `apps/workspace/src/{cli.ts,server/diagnostics.ts,server/http.ts}`
+   - **修复**：将端点、模型名、协议、思考模式、推理强度及 `gh-cli` 选项按白名单落盘到 `~/.lorelum-judge/workspace-prefs.json`（`0600`），同时启动时显式读取项目根目录 `.env` 自动载入进程内存 API Key（绝不把任何密钥写进偏好文件或前端状态）。
+3. **只读 GitHub GET 瞬时网络抖动有限重试 + 故障卡一键重试** — `packages/core/src/source/github.ts`、`apps/workspace/src/web/{PrReportView.tsx,PrProgressCard.tsx,App.tsx}`
+   - **修复**：blob 下载并发由 6 降为 4，仅在未收到任何 HTTP 响应的瞬时网络异常时重试最多 2 次（300ms / 900ms，严禁重试 403/404/429）；不可续跑的取材失败卡增加「重新审查该 PR」一键按钮，进度卡 PR 编号改为真实外链。
+4. **Bun SSE 120 秒断推 + 停止竞态修复** — `apps/workspace/src/server/{http.ts,state.ts}`
+   - **根因**：`Bun.serve({ idleTimeout: 120 })` 在第 120 秒切断 `/api/events` 长连接，同时 `POST /api/review/stop` 未等待取消收尾就返回了旧的 `busy: true` 状态。
+   - **修复**：对 `/api/events` 调用 `srv.timeout(req, 0)` 解除长连接超时切断；`WorkspaceStateStore.waitUntilIdle(1500)` 让 `/api/review/stop` 等待中止收尾后直接返回最终 `busy: false` 状态。
+5. **本机固定随机 CSRF 令牌 + `index.html` 禁缓存 + 前端三道自愈** — `apps/workspace/src/{cli.ts,server/diagnostics.ts,server/http.ts,web/api.ts,web/App.tsx}`
+   - **根因**：重启服务端会轮换内存 CSRF 令牌，而无 `no-store` 的 `index.html` 缓存与错误码拼写偏差导致页面偶发报 `缺少或无效的 X-CSRF-Token`。
+   - **修复**：本地 CLI 在 `~/.lorelum-judge/workspace-csrf.token`（`0600`）持久化本机随机 CSRF 令牌（单测仍保持隔离随机）；`index.html` 返回 `Cache-Control: no-store`；前端在空令牌预取、`pageshow`/SSE 重连刷新及 `403 invalid_csrf` 时自动刷新重试。
+6. **无外部依赖安全 Markdown 渲染与两行运行记录卡片** — `apps/workspace/src/web/{MarkdownText.tsx,PrReportView.tsx,DiagnosticsDrawer.tsx,App.tsx,style.css}`
+   - **修复**：审后追问与报告卡片内联代码/加粗改用纯 React 元素安全渲染（无 `dangerouslySetInnerHTML`），追问新增自动滚入视口，最近运行记录拆为「标题 / 时间与模型名」两行清晰卡片。
+
+### 阶段 7.2 真实环境验收证据（2026-12-19）
+- **自动化验证**：`bun run validate` 全绿（Biome 50 文件 0 错 0 警、包边界检查通过、前后端构建与双 `tsc --noEmit` 0 错、`bun test` **35/35 通过**，236 项断言）。
+- **真实浏览器全链路验证**：
+  - 一键模型体检：连接与鉴权 / 流式传输 / 结构化输出三灯全绿（3.0–3.6 秒）；
+  - 中小公开 PR `#314`（标准档）：总耗时 **37 秒**（模型 27.3 秒），产出「建议修改」报告与经行号硬校验的问题卡片（`windows-process.ts:42-52`）及作者确认项，审后追问 20 秒内作答，诊断抽屉正确落入最近运行记录；
+  - 大型公开 PR `#272`（标准档，62 个文件）：约 **20 秒**完成 62 文件固定版本采集（0 次 `network_error`），零模型拆成 15 组主题，第 1 组 92.6 秒完成并实时增量呈现问题卡片（`semantic-index-routing.ts:13 · semantic.ts:127-139`），中途停止完整保留第 1 组发现并展示「部分完成」与「从中断处继续」；
+  - 用户本机实测验收确认链路合格，准予进入阶段 7.3 正式归档。
+
+---
+
+## 十四、换新对话如何无缝续接
 
 如果以后新开一个对话继续开发本项目，只需告诉接手 Agent：
-> “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\` 下当前进行中的变更目录，然后按路线图继续下一个阶段。”
+> “请先阅读 `E:\lorelum-judge-v2\AGENTS.md`、`E:\lorelum-judge-v2\docs\build-journal.md` 以及 `E:\lorelum-judge-v2\openspec\specs\public-pr-review\spec.md`，当前 MVP（阶段 0–7）已完整验收并归档在 `main`，接下来按新需求开启下一阶段 OpenSpec 变更。”

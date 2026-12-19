@@ -17,7 +17,9 @@ import {
 
 const DEFAULT_MAX_FILES = 150;
 const DEFAULT_MAX_FILE_BYTES = 256 * 1024;
-const DEFAULT_BLOB_CONCURRENCY = 6;
+const DEFAULT_BLOB_CONCURRENCY = 4;
+const MAX_TRANSIENT_NETWORK_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 300;
 const SHA40_PATTERN = /^[a-f0-9]{40}$/i;
 const PULL_URL_PATTERN =
   /^https:\/\/github\.com\/(?!\.{1,2}\/)([\w.-]+)\/(?!\.{1,2}\/)([\w.-]+)\/pull\/([1-9]\d*)(?:\/(?:files|changes|commits|checks|conflicts)(?:\/[a-f\d]+)?)?\/?(?:[?#][^\s]*)?$/i;
@@ -113,8 +115,10 @@ export interface FetchPublicPrOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly maxFiles?: number;
   readonly maxFileBytes?: number;
-  /** 下载不可变 blob 时的有界并发度，默认 6（兼顾速度与避免触发 GitHub 二级限流） */
+  /** 下载不可变 blob 时的有界并发度，默认 4（兼顾速度与避免触发网络抖动或 GitHub 二级限流） */
   readonly concurrency?: number;
+  /** 仅用于只读 GET 瞬时网络中断的重试基础等待毫秒数，默认 300（不重试任何 HTTP 4xx/429/5xx） */
+  readonly retryDelayMs?: number;
   /** 拉完双侧目录树后立即回调，用于前 3–5 秒快速画像展示 */
   readonly onOverview?: (overview: PrOverview) => void;
   readonly onRequest?: (event: GithubRequestEvent) => void;
@@ -139,6 +143,24 @@ interface GitTreeEntry {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new SourceError("cancelled", "读取 PR 已取消。"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new SourceError("cancelled", "读取 PR 已取消。"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function verifyGitBlobSha(bytes: Buffer, expectedSha: string): boolean {
@@ -191,6 +213,7 @@ export async function fetchPublicPrSnapshot(
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const concurrency = Math.max(1, Math.min(12, options.concurrency ?? DEFAULT_BLOB_CONCURRENCY));
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
   const repoFullName = `${parsed.owner}/${parsed.repo}`;
 
   const apiGet = async (path: string): Promise<unknown> => {
@@ -202,18 +225,30 @@ export async function fetchPublicPrSnapshot(
     };
     if (options.token) headers.Authorization = `Bearer ${options.token}`;
 
-    let response: Response;
-    try {
-      response = await fetchImpl(`https://api.github.com${path}`, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        ...(signal ? { signal } : {}),
-      });
-    } catch (error) {
-      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
-        throw new SourceError("cancelled", "读取 PR 已取消。");
+    // 仅在未收到任何 HTTP 响应的瞬时网络异常时对只读 GET 重试最多 2 次；
+    // 绝不重试 403/404/429 或任何上游 HTTP 状态码。
+    let response: Response | undefined;
+    for (let attempt = 0; attempt <= MAX_TRANSIENT_NETWORK_RETRIES; attempt++) {
+      try {
+        response = await fetchImpl(`https://api.github.com${path}`, {
+          method: "GET",
+          headers,
+          redirect: "error",
+          ...(signal ? { signal } : {}),
+        });
+        break;
+      } catch (error) {
+        if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+          throw new SourceError("cancelled", "读取 PR 已取消。");
+        }
+        if (attempt < MAX_TRANSIENT_NETWORK_RETRIES) {
+          await sleepWithAbort(retryDelayMs * 3 ** attempt, signal);
+          continue;
+        }
+        throw new SourceError("network_error", "连接 GitHub API 失败，请检查网络后重试。");
       }
+    }
+    if (!response) {
       throw new SourceError("network_error", "连接 GitHub API 失败，请检查网络后重试。");
     }
 

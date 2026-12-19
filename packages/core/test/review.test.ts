@@ -132,26 +132,37 @@ function sseJsonResponse(payload: unknown, requestId = "req-1"): Response {
 }
 
 describe("projectChangedFile 与 buildReviewPlan", () => {
-  test("小型 PR 保持 1 组主题，快速速览明示跳过测试与文档", () => {
+  test("小型 PR 保持 1 组主题，标准档自动诚实跳过纯文档与机器快照，快速速览跳过测试", () => {
     const snap = makeSnapshot([
       makeFile("packages/engine/src/cache.ts", { moduleKey: "packages/engine/src" }),
       makeFile("packages/engine/test/cache.test.ts", {
         category: "test",
         moduleKey: "packages/engine/test",
       }),
+      makeFile("packages/engine/src/persistence/migrations/meta/0001_snapshot.json", {
+        category: "docs_config",
+        moduleKey: "packages/engine/persistence",
+      }),
       makeFile("README.md", { category: "docs_config", moduleKey: "root" }),
     ]);
 
     const std = buildReviewPlan(snap, "standard");
     expect(std.themes).toHaveLength(1);
-    expect(std.themes[0]?.paths).toHaveLength(3);
-    expect(std.uncovered).toHaveLength(0);
+    expect(std.themes[0]?.paths).toEqual([
+      "packages/engine/src/cache.ts",
+      "packages/engine/test/cache.test.ts",
+    ]);
+    expect(std.uncovered.map((u) => u.path)).toEqual([
+      "README.md",
+      "packages/engine/src/persistence/migrations/meta/0001_snapshot.json",
+    ]);
 
     const fast = buildReviewPlan(snap, "fast");
     expect(fast.themes).toHaveLength(1);
     expect(fast.themes[0]?.paths).toEqual(["packages/engine/src/cache.ts"]);
     expect(fast.uncovered.map((u) => u.path)).toEqual([
       "README.md",
+      "packages/engine/src/persistence/migrations/meta/0001_snapshot.json",
       "packages/engine/test/cache.test.ts",
     ]);
   });
@@ -213,7 +224,7 @@ describe("projectChangedFile 与 buildReviewPlan", () => {
   });
 
   test("大修改文件投影变更 hunk，LCS 超上限保留双侧全文，仅改 EOF 换行定位到末尾", () => {
-    // 1. 普通大文件单处修改：仅投影 hunk ±25 行
+    // 1. 普通修改文件：统一采用紧凑 Diff Hunk（±5 行），绝不为了改 1 行喂整文件
     const oldLines = Array.from({ length: 300 }, (_, i) => `const line${i + 1} = ${i + 1};`);
     const newLines = [...oldLines];
     newLines[199] = "const line200 = 999;";
@@ -226,7 +237,19 @@ describe("projectChangedFile 与 buildReviewPlan", () => {
     expect(slice.renderedText).toContain("N200: const line200 = 999;");
     expect(slice.renderedText).toContain("O200: const line200 = 200;");
     expect(slice.renderedText).not.toContain("N1: const line1 = 1;");
-    expect(slice.visibleRanges.new).toEqual([{ start: 175, end: 225 }]);
+    expect(slice.visibleRanges.new).toEqual([{ start: 195, end: 205 }]);
+
+    // 1b. 中小修改文件（50 行只改第 25 行）同样按 Diff Hunk（20..30）投影，不发整文件
+    const medOld = Array.from({ length: 50 }, (_, i) => `const m${i + 1} = ${i + 1};`);
+    const medNew = [...medOld];
+    medNew[24] = "const m25 = 999;";
+    const medSlice = projectChangedFile(
+      makeFile("packages/engine/src/med.ts", {
+        oldText: `${medOld.join("\n")}\n`,
+        newText: `${medNew.join("\n")}\n`,
+      }),
+    );
+    expect(medSlice.visibleRanges.new).toEqual([{ start: 20, end: 30 }]);
 
     // 2. 700 行首尾各改一行（700*700 > 400_000）：必须同时保留 old 侧，不静默丢弃
     const farOld = Array.from({ length: 700 }, (_, i) => `x${i + 1}`);
@@ -248,7 +271,7 @@ describe("projectChangedFile 与 buildReviewPlan", () => {
       makeFile("src/eof.ts", { oldText: `${eofText}\n`, newText: eofText }),
     );
     expect(eofSlice.renderedText).toContain("仅文件末尾换行符变化");
-    expect(eofSlice.visibleRanges.new).toEqual([{ start: 281, end: 300 }]);
+    expect(eofSlice.visibleRanges.new).toEqual([{ start: 291, end: 300 }]);
   });
 });
 

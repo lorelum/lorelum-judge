@@ -9,6 +9,25 @@ const DOCS_CONFIG_PATH_PATTERN =
 const DOCS_CONFIG_EXT_PATTERN =
   /\.(?:md|mdx|txt|rst|json|ya?ml|toml|ini|lock|svg|png|jpg|jpeg|gif|webp|ico|css\.map|js\.map)$/i;
 
+const GENERATED_SNAPSHOT_PATTERN =
+  /(?:^|\/)migrations\/(?:.+\/)?meta\/.*\.json$|(?:^|\/)(?:bun\.lock|package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$|\.(?:snap|css\.map|js\.map)$/i;
+
+const PROSE_DOC_PATTERN = /(?:^|\/)(?:openspec|docs)(?:\/|$)|\.(?:md|mdx|txt|rst)$/i;
+
+/**
+ * 识别机器生成的快照/锁文件或纯文本规划文档：
+ * 这类文件默认不送入昂贵的深度代码审查模型，但会诚实写入 uncovered 清单与原因，绝不静默伪造全覆盖。
+ */
+export function getDefaultSkipReason(path: string): string | undefined {
+  if (GENERATED_SNAPSHOT_PATTERN.test(path)) {
+    return "机器生成的快照或锁文件，默认免深度代码审查";
+  }
+  if (PROSE_DOC_PATTERN.test(path)) {
+    return "文档或规格说明文件，默认免深度代码审查";
+  }
+  return undefined;
+}
+
 /**
  * 零模型文件分类：几毫秒内确定性地把变更文件分为「核心代码 / 测试 / 文档配置」。
  */

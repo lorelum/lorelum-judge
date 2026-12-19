@@ -371,4 +371,66 @@ describe("fetchPublicPrSnapshot", () => {
       });
     }
   });
+
+  test("只读 GitHub GET 遇到瞬时网络异常时有限重试成功，但不重试 404 或 429", async () => {
+    const added = makeGitBlob("export const retryOk = true;\n");
+    let blobAttempts = 0;
+
+    const flakyFetch = asFetch((url) => {
+      const key = `${url.pathname}${url.search}`;
+      if (url.pathname === "/repos/lorelum/demo/pulls/1") {
+        return Response.json({
+          title: "transient network test",
+          body: "",
+          base: { sha: BASE_SHA, repo: { full_name: "lorelum/demo", private: false } },
+          head: { sha: HEAD_SHA, repo: { full_name: "lorelum/demo", private: false } },
+        });
+      }
+      if (url.pathname.includes("/compare/")) {
+        return Response.json({ merge_base_commit: { sha: BASE_SHA } });
+      }
+      if (key === `/repos/lorelum/demo/git/trees/${BASE_SHA}?recursive=1`) {
+        return Response.json({ tree: [] });
+      }
+      if (key === `/repos/lorelum/demo/git/trees/${HEAD_SHA}?recursive=1`) {
+        return Response.json({
+          tree: [
+            { path: "src/ok.ts", type: "blob", mode: "100644", sha: added.sha, size: added.size },
+          ],
+        });
+      }
+      if (url.pathname === `/repos/lorelum/demo/git/blobs/${added.sha}`) {
+        blobAttempts++;
+        if (blobAttempts === 1) {
+          throw new TypeError("socket reset");
+        }
+        return Response.json(added);
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const snapshot = await fetchPublicPrSnapshot("https://github.com/lorelum/demo/pull/1", {
+      fetch: flakyFetch,
+      retryDelayMs: 0,
+    });
+    expect(blobAttempts).toBe(2);
+    expect(snapshot.files).toHaveLength(1);
+
+    // HTTP 429 绝对不能被自动重试
+    let rateLimitCalls = 0;
+    const rateLimitedFetch = asFetch(() => {
+      rateLimitCalls++;
+      return new Response("rate limited", {
+        status: 429,
+        headers: { "x-ratelimit-remaining": "0" },
+      });
+    });
+    await expect(
+      fetchPublicPrSnapshot("https://github.com/lorelum/demo/pull/1", {
+        fetch: rateLimitedFetch,
+        retryDelayMs: 0,
+      }),
+    ).rejects.toMatchObject({ code: "rate_limited", httpStatus: 429 });
+    expect(rateLimitCalls).toBe(1);
+  });
 });

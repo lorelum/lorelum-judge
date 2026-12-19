@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -578,6 +578,144 @@ describe("本机 loopback 服务安全边界、429 冷却续跑、追问与诊�
       const staleJson = (await staleResume.json()) as { code: string };
       expect(staleJson.code).toBe("stale_run_id");
       expect(seenAuthByUrl.length).toBe(reqCountBeforeStale + 1); // 只发过第二次任务的第 1 组，stale 续跑发了 0 次
+    } finally {
+      srv.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("非敏感偏好跨重启自动保留，但 API Key 与手动 GitHub Token 绝不写入偏好文件", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "judge-v2-prefs-"));
+    const prefsPath = join(tmpDir, "workspace-prefs.json");
+    const journalPath = join(tmpDir, "runs.json");
+
+    const srv1 = startWorkspaceServer({ prefsPath, journalPath });
+    try {
+      const h1 = { "content-type": "application/json", "x-csrf-token": srv1.csrfToken };
+      await fetch(`${srv1.url}/api/settings/model`, {
+        method: "POST",
+        headers: h1,
+        body: JSON.stringify({
+          endpoint: "https://llm.example/v1",
+          model: "qwen4-max",
+          wireApi: "chat_completions",
+          thinkingMode: "disabled",
+          reasoningEffort: "low",
+          apiKey: "sk-must-never-touch-disk",
+        }),
+      });
+      await fetch(`${srv1.url}/api/settings/github`, {
+        method: "POST",
+        headers: h1,
+        body: JSON.stringify({ source: "gh-cli" }),
+      });
+    } finally {
+      srv1.stop();
+    }
+
+    // 检查落盘文件内容：记住全部非敏感偏好，绝不含密钥
+    const savedRaw = readFileSync(prefsPath, "utf8");
+    expect(savedRaw).toContain("qwen4-max");
+    expect(savedRaw).toContain("gh-cli");
+    expect(savedRaw).not.toContain("sk-must-never-touch-disk");
+
+    // 模拟重启服务：新实例自动恢复非敏感模型与 gh-cli 配置，且不含旧密钥
+    const srv2 = startWorkspaceServer({ prefsPath, journalPath });
+    try {
+      const snap = srv2.store.getPublicSnapshot();
+      expect(snap.model.configured).toBe(true);
+      expect(snap.model.model).toBe("qwen4-max");
+      expect(snap.model.thinkingMode).toBe("disabled");
+      expect(snap.model.reasoningEffort).toBe("low");
+      expect(snap.model.hasApiKey).toBe(false);
+      expect(snap.github.source).toBe("gh-cli");
+    } finally {
+      srv2.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("POST /api/review/stop 等待取消收尾后直接返回最终非 busy 状态，避免前端停留在运行态", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "judge-v2-stop-"));
+    const journalPath = join(tmpDir, "runs.json");
+    const ghCounter = { calls: 0 };
+    const ghFetch = makeMockGitHubFetch(
+      { "packages/auth/src/login.ts": { newText: "export const login = () => true;\n" } },
+      ghCounter,
+    );
+    let streamEntered = false;
+
+    const slowModelFetch = asFetch(async (_url, init) => {
+      streamEntered = true;
+      const signal = init?.signal;
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n\n',
+              ),
+            );
+            signal?.addEventListener(
+              "abort",
+              () => {
+                try {
+                  controller.error(new DOMException("Aborted", "AbortError"));
+                } catch {
+                  /* 已关闭 */
+                }
+              },
+              { once: true },
+            );
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    });
+
+    const srv = startWorkspaceServer({
+      journalPath,
+      githubFetch: ghFetch,
+      modelFetch: slowModelFetch,
+    });
+    try {
+      const headers = { "content-type": "application/json", "x-csrf-token": srv.csrfToken };
+      await fetch(`${srv.url}/api/settings/model`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          endpoint: "https://llm.example/v1",
+          model: "test-model",
+          wireApi: "chat_completions",
+          thinkingMode: "default",
+          apiKey: "sk-stop-test",
+        }),
+      });
+
+      const startRes = await fetch(`${srv.url}/api/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ text: "https://github.com/acme/demo/pull/42", tier: "standard" }),
+      });
+      expect(startRes.status).toBe(202);
+
+      for (let i = 0; i < 100 && !streamEntered; i++) await Bun.sleep(10);
+      expect(streamEntered).toBe(true);
+
+      const stopRes = await fetch(`${srv.url}/api/review/stop`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      expect(stopRes.status).toBe(200);
+      const stopBody = (await stopRes.json()) as {
+        stopped: boolean;
+        state: { busy: boolean; activeRun?: { status: string; failureCard?: { code: string } } };
+      };
+      expect(stopBody.stopped).toBe(true);
+      expect(stopBody.state.busy).toBe(false);
+      expect(stopBody.state.activeRun?.status).toBe("cancelled");
+      expect(stopBody.state.activeRun?.failureCard?.code).toBe("cancelled");
     } finally {
       srv.stop();
       rmSync(tmpDir, { recursive: true, force: true });

@@ -46,7 +46,14 @@ export function setCsrfToken(token: string): void {
   cachedCsrfToken = token;
 }
 
-async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
+async function requestJson<T>(
+  url: string,
+  init: RequestInit = {},
+  allowCsrfRefresh = true,
+): Promise<T> {
+  if (!cachedCsrfToken && allowCsrfRefresh && url !== "/api/bootstrap") {
+    await fetchBootstrap();
+  }
   const headers = new Headers(init.headers);
   if (cachedCsrfToken) headers.set("x-csrf-token", cachedCsrfToken);
   if (init.body && !headers.has("content-type")) {
@@ -55,6 +62,16 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(url, { ...init, headers });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    // 若本地服务重启导致页面持有的内存 CSRF 令牌过期，同源页面静默刷新一次 bootstrap 后重试，避免用户手动刷新
+    if (
+      allowCsrfRefresh &&
+      res.status === 403 &&
+      data.code === "invalid_csrf" &&
+      url !== "/api/bootstrap"
+    ) {
+      await fetchBootstrap();
+      return requestJson<T>(url, init, false);
+    }
     throw new ApiRequestError(
       res.status,
       typeof data.code === "string" ? data.code : "http_error",
@@ -66,7 +83,7 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export async function fetchBootstrap(): Promise<BootstrapPayload> {
-  const payload = await requestJson<BootstrapPayload>("/api/bootstrap");
+  const payload = await requestJson<BootstrapPayload>("/api/bootstrap", {}, false);
   cachedCsrfToken = payload.csrfToken;
   return payload;
 }

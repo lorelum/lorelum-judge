@@ -1,12 +1,15 @@
 import type { DeveloperIssueCard, DeveloperIssueLocation, VerdictBadge } from "@judge/core";
 import { useEffect, useState } from "react";
 import type { ActiveRunView } from "../server/state.js";
+import { InlineMarkdown } from "./MarkdownText.js";
 
 interface PrReportViewProps {
   readonly run: ActiveRunView;
   readonly busy: boolean;
+  readonly configured: boolean;
   readonly cooldownUntilMs?: number;
   readonly onResume: () => void;
+  readonly onRetryPr: () => void;
 }
 
 const BADGE_TEXT: Record<VerdictBadge, string> = {
@@ -46,7 +49,14 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function PrReportView({ run, busy, cooldownUntilMs, onResume }: PrReportViewProps) {
+export function PrReportView({
+  run,
+  busy,
+  configured,
+  cooldownUntilMs,
+  onResume,
+  onRetryPr,
+}: PrReportViewProps) {
   const [copiedReport, setCopiedReport] = useState(false);
   const [copiedTech, setCopiedTech] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -118,7 +128,7 @@ export function PrReportView({ run, busy, cooldownUntilMs, onResume }: PrReportV
           <p>{failureCard.summary}</p>
           <p style={{ color: "var(--text-muted)" }}>{failureCard.nextStep}</p>
           <div className="failure-actions">
-            {failureCard.canResume && (
+            {failureCard.canResume ? (
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
@@ -129,6 +139,19 @@ export function PrReportView({ run, busy, cooldownUntilMs, onResume }: PrReportV
                   ? `从中断处继续（${remainingCooldown} 秒后可用）`
                   : "从中断处继续"}
               </button>
+            ) : (
+              run.pullUrl && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy || !configured || remainingCooldown > 0}
+                  onClick={onRetryPr}
+                >
+                  {remainingCooldown > 0
+                    ? `重新审查该 PR（${remainingCooldown} 秒后可用）`
+                    : "重新审查该 PR"}
+                </button>
+              )
             )}
           </div>
           <details className="disclosure">
@@ -180,15 +203,15 @@ export function PrReportView({ run, busy, cooldownUntilMs, onResume }: PrReportV
                 <div className="issue-fields">
                   <div>
                     <span className="issue-field-label">触发条件：</span>
-                    {issue.condition}
+                    <InlineMarkdown text={issue.condition} />
                   </div>
                   <div>
                     <span className="issue-field-label">实际后果：</span>
-                    {issue.impact}
+                    <InlineMarkdown text={issue.impact} />
                   </div>
                   <div>
                     <span className="issue-field-label">处理方向：</span>
-                    {issue.direction}
+                    <InlineMarkdown text={issue.direction} />
                   </div>
                 </div>
 
@@ -215,7 +238,10 @@ export function PrReportView({ run, busy, cooldownUntilMs, onResume }: PrReportV
                 <ul>
                   {report.pending.authorDecisions.map((item) => (
                     <li key={item.id}>
-                      <strong>{item.question}</strong> — {item.reason}
+                      <strong>
+                        <InlineMarkdown text={item.question} />
+                      </strong>{" "}
+                      — <InlineMarkdown text={item.reason} />
                     </li>
                   ))}
                 </ul>

@@ -20,10 +20,10 @@ export interface ProjectedFileSlice {
   };
 }
 
-/** 小于等于该行数的修改文件直接附完整新侧代码 + 旧侧删改片段，确保上下文完整 */
-const FULL_FILE_LINE_THRESHOLD = 220;
-/** 大文件修改时，每处变更 hunk 上下各保留的上下文行数 */
-const HUNK_CONTEXT_LINES = 25;
+/** 修改文件默认按紧凑 Unified Diff（上下 5 行上下文）投影，模拟人类看 GitHub Diff，避免把整文件无关代码塞给模型 */
+const HUNK_CONTEXT_LINES = 5;
+/** 删除文件最多展示前 40 行摘要，避免删除大段旧代码白白占用上下文 */
+const DELETED_PREVIEW_MAX_LINES = 40;
 /** 超过该乘积时不做 O(N*M) LCS，避免大文件重构卡顿 */
 const MAX_LCS_CELLS = 400_000;
 
@@ -178,35 +178,29 @@ export function projectChangedFile(file: PrChangedFile): ProjectedFileSlice {
   ];
 
   if (file.status === "added") {
-    sections.push("[new 侧完整内容]");
+    sections.push("[new 侧新增文件]");
     sections.push(...renderNumberedBlock("N", newLines));
     for (let i = 1; i <= newLines.length; i++) visibleNew.push(i);
   } else if (file.status === "deleted") {
-    sections.push("[old 侧已删除内容]");
-    sections.push(...renderNumberedBlock("O", oldLines));
-    for (let i = 1; i <= oldLines.length; i++) visibleOld.push(i);
+    const previewCount = Math.min(oldLines.length, DELETED_PREVIEW_MAX_LINES);
+    sections.push(
+      oldLines.length > DELETED_PREVIEW_MAX_LINES
+        ? `[old 侧已删除文件：共 ${oldLines.length} 行，仅展示前 ${previewCount} 行摘要]`
+        : "[old 侧已删除文件]",
+    );
+    for (let i = 0; i < previewCount; i++) {
+      sections.push(`O${i + 1}: ${oldLines[i] ?? ""}`);
+      visibleOld.push(i + 1);
+    }
   } else {
     const ops = computeDiffOps(oldLines, newLines);
-    const showFullNew = newLines.length <= FULL_FILE_LINE_THRESHOLD || ops === null;
 
-    if (showFullNew) {
+    if (ops === null) {
+      // LCS 超过单元上限时同时附完整双侧，由主题字符上限决定是否可审或诚实归入 uncovered，绝不静默丢弃旧侧证据
       sections.push("[new 侧完整内容]");
       sections.push(...renderNumberedBlock("N", newLines));
       for (let i = 1; i <= newLines.length; i++) visibleNew.push(i);
-
-      if (ops) {
-        const deletedOps = ops.filter(
-          (op): op is Extract<DiffOp, { kind: "delete" }> => op.kind === "delete",
-        );
-        if (deletedOps.length > 0) {
-          sections.push("[old 侧被删除或改写的原行]");
-          for (const op of deletedOps) {
-            sections.push(`O${op.oldLine}: ${op.text}`);
-            visibleOld.push(op.oldLine);
-          }
-        }
-      } else if (oldLines.length > 0) {
-        // LCS 超过单元上限时同时附完整 old 侧，由主题字符上限决定是否可审或诚实归入 uncovered，绝不静默丢弃旧侧证据
+      if (oldLines.length > 0) {
         sections.push("[old 侧完整内容]");
         sections.push(...renderNumberedBlock("O", oldLines));
         for (let i = 1; i <= oldLines.length; i++) visibleOld.push(i);
@@ -222,7 +216,7 @@ export function projectChangedFile(file: PrChangedFile): ProjectedFileSlice {
         const oldEndsWithNl = file.oldFile?.text.endsWith("\n") ?? false;
         const newEndsWithNl = file.newFile?.text.endsWith("\n") ?? false;
         if (oldEndsWithNl !== newEndsWithNl) {
-          const tailStart = Math.max(0, newLines.length - 20);
+          const tailStart = Math.max(0, newLines.length - 10);
           sections.push(
             `[仅文件末尾换行符变化：old=${oldEndsWithNl ? "含换行" : "无换行"} → new=${newEndsWithNl ? "含换行" : "无换行"}，展示末尾 ${newLines.length - tailStart} 行]`,
           );
@@ -232,8 +226,8 @@ export function projectChangedFile(file: PrChangedFile): ProjectedFileSlice {
             visibleOld.push(i + 1);
           }
         } else {
-          const headCount = Math.min(20, newLines.length);
-          sections.push("[仅文件元信息/权限变化，展示 new 侧前 20 行]");
+          const headCount = Math.min(10, newLines.length);
+          sections.push("[仅文件元信息/权限变化，展示 new 侧前 10 行]");
           for (let i = 0; i < headCount; i++) {
             sections.push(`N${i + 1}: ${newLines[i] ?? ""}`);
             visibleNew.push(i + 1);
@@ -253,12 +247,12 @@ export function projectChangedFile(file: PrChangedFile): ProjectedFileSlice {
         }
 
         sections.push(
-          `[修改片段视图：原文件 new 侧共 ${newLines.length} 行，以下展示全部 ${windows.length} 处变更及前后 ${HUNK_CONTEXT_LINES} 行上下文]`,
+          `[Diff 视图：new 侧共 ${newLines.length} 行，以下展示 ${windows.length} 处变更及上下 ${HUNK_CONTEXT_LINES} 行上下文]`,
         );
         for (let w = 0; w < windows.length; w++) {
           const win = windows[w];
           if (!win) continue;
-          sections.push(`--- 变更片段 ${w + 1}/${windows.length} ---`);
+          sections.push(`--- Hunk ${w + 1}/${windows.length} ---`);
           for (let idx = win.start; idx <= win.end; idx++) {
             const op = ops[idx];
             if (!op) continue;

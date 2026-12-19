@@ -280,6 +280,22 @@ export class WorkspaceStateStore {
     return true;
   }
 
+  /** 等待当前运行中的任务收尾退出 busy 状态（带上限保护，避免 stop 响应返回过期的 running 快照） */
+  waitUntilIdle(timeoutMs = 1500): Promise<void> {
+    if (!this.busyFlag) return Promise.resolve();
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve();
+      };
+      const unsubscribe = this.subscribe(() => {
+        if (!this.busyFlag) done();
+      });
+      const timer = setTimeout(done, timeoutMs);
+    });
+  }
+
   setModelConfig(input: {
     readonly endpoint: string;
     readonly model: string;

@@ -193,16 +193,15 @@ export function DiagnosticsDrawer({ state, onStateUpdate, onClose }: Diagnostics
                         className="run-record-btn"
                         onClick={() => setExpandedRunId(expanded ? null : rec.runId)}
                       >
-                        <span
-                          style={{
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                        >
-                          <strong>#{rec.prNumber}</strong> {rec.prTitle} ·{" "}
-                          {formatClock(rec.finishedAt)} · <span className="mono">{rec.model}</span>
-                        </span>
+                        <div className="run-record-main">
+                          <div className="run-record-title">
+                            <strong>#{rec.prNumber}</strong> {rec.prTitle}
+                          </div>
+                          <div className="run-record-meta">
+                            {formatClock(rec.finishedAt)} ·{" "}
+                            <span className="mono">{rec.model}</span>
+                          </div>
+                        </div>
                         <span className={`badge badge-${rec.badge}`}>
                           {BADGE_LABEL[rec.badge] ?? rec.badge}
                         </span>

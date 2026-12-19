@@ -9,6 +9,7 @@ import {
 } from "./api.js";
 import { Composer } from "./Composer.js";
 import { DiagnosticsDrawer } from "./DiagnosticsDrawer.js";
+import { MarkdownText } from "./MarkdownText.js";
 import { ModelSettings } from "./ModelSettings.js";
 import { PrProgressCard } from "./PrProgressCard.js";
 import { PrReportView } from "./PrReportView.js";
@@ -21,7 +22,9 @@ export function App() {
   const [diagOpen, setDiagOpen] = useState(false);
 
   const reportAnchorRef = useRef<HTMLDivElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const prevStatusRef = useRef<string | undefined>(undefined);
+  const prevMsgCountRef = useRef<number>(0);
 
   useEffect(() => {
     let closed = false;
@@ -34,7 +37,23 @@ export function App() {
         setState(boot.state);
         setBootError(null);
 
+        let openedOnce = false;
         source = new EventSource("/api/events");
+        source.onopen = () => {
+          if (closed) return;
+          if (!openedOnce) {
+            openedOnce = true;
+            return;
+          }
+          // 本地服务重启后 SSE 自动重连时，同步刷新同源 CSRF 令牌与最新状态
+          void fetchBootstrap()
+            .then((refreshed) => {
+              if (!closed) setState(refreshed.state);
+            })
+            .catch(() => {
+              /* 下一次主动操作仍会自动兜底刷新 */
+            });
+        };
         source.addEventListener("state", (ev) => {
           if (closed) return;
           try {
@@ -51,9 +70,20 @@ export function App() {
       }
     };
 
+    const onPageShow = (ev: PageTransitionEvent) => {
+      if (ev.persisted && !closed) {
+        void fetchBootstrap()
+          .then((refreshed) => {
+            if (!closed) setState(refreshed.state);
+          })
+          .catch(() => {});
+      }
+    };
+    window.addEventListener("pageshow", onPageShow);
     void connect();
     return () => {
       closed = true;
+      window.removeEventListener("pageshow", onPageShow);
       source?.close();
     };
   }, []);
@@ -70,6 +100,16 @@ export function App() {
       reportAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }, [activeRunStatus]);
+
+  // 追问新增消息时自动滚动到最新回复位置
+  const msgCount = state?.messages.length ?? 0;
+  useEffect(() => {
+    const prev = prevMsgCountRef.current;
+    prevMsgCountRef.current = msgCount;
+    if (msgCount > prev && prev > 0) {
+      chatEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [msgCount]);
 
   const handleStop = useCallback(async () => {
     setActionError(null);
@@ -115,6 +155,19 @@ export function App() {
       setState(res.state);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "继续失败");
+    }
+  };
+
+  const handleRetryPr = async () => {
+    const run = state?.activeRun;
+    if (!run?.pullUrl) return;
+    setActionError(null);
+    const prompt = run.focus ? `${run.focus} ${run.pullUrl}` : run.pullUrl;
+    try {
+      const res = await sendMessage(prompt, run.tier);
+      setState(res.state);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "重新发起审查失败");
     }
   };
 
@@ -221,10 +274,12 @@ export function App() {
                 <PrReportView
                   run={activeRun}
                   busy={state.busy}
+                  configured={state.model.configured}
                   {...(state.cooldownUntilMs !== undefined
                     ? { cooldownUntilMs: state.cooldownUntilMs }
                     : {})}
                   onResume={() => void handleResume()}
+                  onRetryPr={() => void handleRetryPr()}
                 />
               </div>
             </>
@@ -235,9 +290,10 @@ export function App() {
               <h3 className="section-heading">审后追问</h3>
               {followUpMessages.map((msg) => (
                 <div key={msg.id} className={`chat-bubble ${msg.role}`}>
-                  {msg.text}
+                  {msg.role === "assistant" ? <MarkdownText text={msg.text} /> : msg.text}
                 </div>
               ))}
+              <div ref={chatEndRef} />
             </section>
           )}
         </div>

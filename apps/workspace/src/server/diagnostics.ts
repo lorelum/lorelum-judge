@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +22,114 @@ const MAX_RECENT_RUNS = 20;
 
 export function defaultJournalPath(): string {
   return join(homedir(), ".lorelum-judge", "recent-runs.json");
+}
+
+export function defaultPrefsPath(): string {
+  return join(homedir(), ".lorelum-judge", "workspace-prefs.json");
+}
+
+export function defaultCsrfTokenPath(): string {
+  return join(homedir(), ".lorelum-judge", "workspace-csrf.token");
+}
+
+/**
+ * 读取或生成本机专属随机 CSRF 令牌（仅限 0o600 本机文件，不跨源暴露），
+ * 避免本地工作区重启后把已打开标签页全部踢成 invalid_csrf；目录不可写时静默退回进程内存随机令牌。
+ */
+export function loadOrCreateLocalCsrfToken(filePath: string): string {
+  try {
+    if (existsSync(filePath)) {
+      const existing = readFileSync(filePath, "utf8").trim();
+      if (/^[a-f0-9]{48,128}$/i.test(existing)) {
+        return existing;
+      }
+    }
+  } catch {
+    /* 读取失败时生成新的随机令牌 */
+  }
+  const token = randomBytes(24).toString("hex");
+  try {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    writeFileSync(filePath, token, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    /* 写盘失败安静隔离，继续使用内存随机令牌 */
+  }
+  return token;
+}
+
+/** 仅保存非敏感界面偏好，绝不写入 apiKey 或手动 GitHub Token */
+export interface PersistedWorkspacePrefs {
+  readonly endpoint?: string;
+  readonly model?: string;
+  readonly wireApi?: import("@judge/core").ModelWireApi;
+  readonly thinkingMode?: import("@judge/core").ModelThinkingMode;
+  readonly reasoningEffort?: import("@judge/core").ModelReasoningEffort;
+  readonly githubSource?: "none" | "gh-cli";
+}
+
+export function loadWorkspacePrefs(filePath: string): PersistedWorkspacePrefs {
+  try {
+    if (!existsSync(filePath)) return {};
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    const endpoint =
+      typeof parsed.endpoint === "string" && parsed.endpoint.trim()
+        ? parsed.endpoint.trim()
+        : undefined;
+    const model =
+      typeof parsed.model === "string" && parsed.model.trim() ? parsed.model.trim() : undefined;
+    const wireApi =
+      parsed.wireApi === "responses" || parsed.wireApi === "chat_completions"
+        ? parsed.wireApi
+        : undefined;
+    const thinkingMode =
+      parsed.thinkingMode === "disabled" || parsed.thinkingMode === "default"
+        ? parsed.thinkingMode
+        : undefined;
+    const validEfforts = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
+    const reasoningEffort =
+      typeof parsed.reasoningEffort === "string" && validEfforts.has(parsed.reasoningEffort)
+        ? (parsed.reasoningEffort as import("@judge/core").ModelReasoningEffort)
+        : undefined;
+    const githubSource =
+      parsed.githubSource === "gh-cli" || parsed.githubSource === "none"
+        ? parsed.githubSource
+        : undefined;
+    return {
+      ...(endpoint ? { endpoint } : {}),
+      ...(model ? { model } : {}),
+      ...(wireApi ? { wireApi } : {}),
+      ...(thinkingMode ? { thinkingMode } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(githubSource ? { githubSource } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+export function saveWorkspacePrefsBestEffort(
+  filePath: string,
+  prefs: PersistedWorkspacePrefs,
+): void {
+  try {
+    // 白名单投影，彻底杜绝任何敏感字段落盘
+    const safePayload: PersistedWorkspacePrefs = {
+      ...(prefs.endpoint ? { endpoint: prefs.endpoint } : {}),
+      ...(prefs.model ? { model: prefs.model } : {}),
+      ...(prefs.wireApi ? { wireApi: prefs.wireApi } : {}),
+      ...(prefs.thinkingMode ? { thinkingMode: prefs.thinkingMode } : {}),
+      ...(prefs.reasoningEffort ? { reasoningEffort: prefs.reasoningEffort } : {}),
+      ...(prefs.githubSource ? { githubSource: prefs.githubSource } : {}),
+    };
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    writeFileSync(filePath, JSON.stringify(safePayload, null, 2), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } catch {
+    /* 辅助偏好写盘失败安静隔离，绝不阻断主流程 */
+  }
 }
 
 function formatRunCopyableText(record: Omit<SanitizedRunRecord, "copyableText">): string {
